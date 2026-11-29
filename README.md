@@ -1,4 +1,4 @@
-# TokenRouter 工具箱（注册机 + 号池网关，单端口）
+﻿# TokenRouter 工具箱（注册机 + 号池网关，单端口）
 
 ```
 app.py                    统一入口：一个端口同时提供注册机 UI 和 OpenAI 接口
@@ -6,6 +6,7 @@ start_app.cmd             双击启动（端口 8090）
 
 tokenrouter_register.py   注册核心：临时邮箱 + go-captcha 滑动 + cap.js PoW/指纹 + emailRegister
 mailapi.py                临时邮箱多后端（mailnesia / tempmail.plus / temp-mail.org / guerrillamail），含域名拉黑记忆
+tr_login.py               密码登录换 ck（builderLogin + deviceId 受信后免验证码）
 accounts.py               账号存储 + ck 复用 + 自动续 key
 tr_rotate.py              出口 IP 轮换：切 Clash 节点躲 IP 限流 + 限流记账
 clash_pipe.py             通过 mihomo 命名管道操作代理组（不走 TCP 端口）
@@ -605,6 +606,67 @@ python accounts.py status     # 每个账号 key/ck 剩余天数
 python accounts.py renew      # 手动跑一轮续期
 python accounts.py capture     # 给老账号补存 ck
 ```
+
+### 密码登录（ck 死了也能续）
+
+ck 一过期，原来的兜底只有「邮箱验证码」。现在多了一条：**邮箱 + 密码**。
+
+接口是从前端 `LoginModal` chunk 里扣出来的（`mutationLogin` 是企业版，个人版走的是这个）：
+
+```graphql
+mutation builderLogin($account: String, $password: String, $deviceId: String,
+                      $loginMethod: LoginMethod, $verificationCode: String) {
+  builderLogin(account: $account, password: $password, deviceId: $deviceId,
+               loginMethod: $loginMethod, verificationCode: $verificationCode) {
+    result status data { token isNewUser language }
+  }
+}
+```
+
+关键结论，实测出来的：
+
+| 情形 | 结果 |
+|---|---|
+| 光有密码、**新** `deviceId` | `NEED_LOGIN_VERIFICATION` / `status 1005`「Email verification is required.」 |
+| 密码 + 邮箱验证码（`purpose:"LOGIN"`） | `SUCCESS`，拿到 JWT → 换 ck |
+| **同一个 `deviceId` 再来一次，只要密码** | `SUCCESS`，不问验证码 |
+
+也就是说 **`deviceId` 是一次性信任凭证，密码是长期凭证**：第一次登录过一次邮箱码之后，
+这台「设备」就被记住了，之后续期只凭密码。
+
+所以 `deviceId` 必须按账号固定并落盘 —— 存进账号记录的 `device_id` 字段，跟着导出/导入走。
+丢了（或换机器不带它）就得重新收一次邮箱验证码。`login_devices.json` 是它的本地缓存。
+
+登录顺序（`accounts.session_for`）：
+
+```
+1. ck 还活着          → 直接复用，最快，一次请求
+2. 密码 + 已受信 deviceId → 免验证码，不用碰邮箱   ← 新增
+3. 密码 + 邮箱验证码     → 需要邮箱能读信
+4. 纯邮箱验证码(EMAIL_CODE) → 连密码都不需要，只要邮箱能读信
+```
+
+```bash
+python tr_login.py k2223anad9@olipii.com     # 走一遍，打印新 ck 和 deviceId
+python tr_login.py --dead                    # 批量刷新 ck 已过期的账号，结果写回 keys.json
+```
+
+两个真实限制：
+
+- **老账号救不回来**。那 310 个号在 temp-mail.io 上，邮箱早过期、域名也拉黑了 —— 第 3、4 步都需要
+  收得到信，收不到就卡住。它们只能靠 ck 还活着续期（所以服务别停超过 7 天）。
+- `builderLogin` **不会自己发验证码**。前端是另调 `mutationSendEmailVerificationCode(purpose:"LOGIN")`
+  的（要 go-captcha 滑动+ `captchaPoint`），代码里复用了注册那套 `send_email_code(email, "LOGIN")`。
+
+只用密码的路径跑通记录（2026-11-29，测试号 `b57jhgrty7eb@mailnesia.com`）：
+
+```
+密码登录  deviceId=02e984f7…
+纯密码登录成功（deviceId 已受信，没要验证码）
+/api/token/ HTTP 200
+ck: jwt=eyJhbGciOiJIUzI1NiIs… exp=2026-12-06 23:27
+```
+
 
 ## 临时邮箱后端（域名被拉黑怎么办）
 
