@@ -559,10 +559,11 @@ python clash_scan_more.py 55   # 扫描节点，扩充 egress_map.json
 
 ## 已知状态
 
-- 账号池 57 个 key：56 个在用（30 天 + 全放行 + 带 ck），1 个已关闭
-  （`rpw5d0117v@ruutukf.com`，永久 + 三网段 + 无 ck，邮箱验证码被限流打不动，先在 UI 里关掉了）
-- 网关号池 = 56 把（关闭的不进池）；所有 key 余额 `$0.00`：`/v1/models` 正常（161 个模型），
-  `/v1/chat/completions` 会 `403 insufficient_user_quota`
+- 号池由 `keys.json` 决定，具体数量看 `/api/openai` 或 `/admin/pool`（会随注册/续期变）
+- 每把 key 默认 30 天 + `allow_ips=""` 全放行 + 带 ck，到期前 6 天自动换新
+- 被关掉的账号（`disabled`）不进号池、不参与续期，随时可在 UI 里启用
+- 所有 key 余额 `$0.00`：`/v1/models` 正常，但付费模型会 `403 insufficient_user_quota`
+  （该 key 冷却 24h）；**free 模型可用且不耗额度**，所以网关默认只放行 free
 - 邮箱验证码有三条限流：按邮箱（实测 15 封/天后锁，换 IP 和换 purpose 都无效）、
   按 IP 的账号配额、按 IP 的验证次数
 - 单号耗时实测 **45–90s**（含换 IP），cap.js PoW 占 8–18s 是大头；
