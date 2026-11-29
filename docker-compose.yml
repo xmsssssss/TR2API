@@ -47,7 +47,7 @@ services:
       # 临时邮箱后端。留空=按 MAIL_ORDER 自动降级；被 tokenrouter 拉黑的域名
       # 会自动跳过并记在 /data/mail_sessions.json，页面「临时邮箱」卡片能看到。
       MAIL_PROVIDER: "${MAIL_PROVIDER:-}"
-      MAIL_ORDER: "${MAIL_ORDER:-temp_mail_org,tempmail_plus,mailnesia,guerrilla}"
+      MAIL_ORDER: "${MAIL_ORDER:-mailnesia,tempmail_plus,temp_mail_org,guerrilla}"
 
     volumes:
       - ./data:/data

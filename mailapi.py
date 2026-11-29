@@ -7,14 +7,14 @@
       This email domain is not supported. Please sign up with a common email provider
   ../../ 这条报错本身可以当「域名是否被拉黑」的免费探针用(见 _domainprobe.py)。
 
-实测可用(2026-11,端到端真收到 TokenRouter 验证码)
-  temp_mail_org   web2.temp-mail.org   7 个域名轮换, 建箱 ~1s, 收信 ~8s, 需 token
+实测可用(2026-11-29 用 tokenrouter 域名黑名单报错当 oracle 全量复测)
+  temp_mail_org   web2.temp-mail.org   7 个域名全过, 建箱 ~1s, 收信 ~8s, 需 token
   tempmail_plus   mailto.plus          自由命名, 收信 ~13s,    只凭地址可读
   mailnesia       mailnesia.com        自由命名, 收信 ~4s 最快, 只凭地址可读
-  guerrilla       guerrillamailblock   建箱 ~2s,   收信 ~24s,  需 sid
 
 不可用
-  temp-mail.io    API 活着但域名被 tokenrouter 拉黑
+  guerrilla       api.guerrillamail.com 只发 guerrillamailblock.com, 该域名已被拉黑
+  temp-mail.io    全线被拉黑(tanpony/gmeenramy/bwmyga/lnovic/ooynib/ruutukf/olipii)
   mail.tm         euploading.com 被拉黑
   maildrop.cc     发码通过,150s 未收到
   ethereal.email  发码通过,120s 未收到
@@ -60,8 +60,10 @@ CODE_RE = re.compile(r"\b(\d{6,8})\b")
 BODY_CODE_RE = re.compile(r"(?:code|verification)[^0-9]{0,20}?(\d{6,8})", re.I)
 
 # 默认尝试顺序。想固定后端就设 MAIL_PROVIDER=mailnesia
+# mailnesia 排头: 只凭地址可读、建箱零请求、实测收信最快, 且没遇到限流;
+# temp_mail_org 虽然域名多但建箱接口 429 很凶, 放后面当域名池用。
 ORDER = (os.environ.get("MAIL_ORDER") or
-         "temp_mail_org,tempmail_plus,mailnesia,guerrilla").split(",")
+         "mailnesia,tempmail_plus,temp_mail_org,guerrilla").split(",")
 ORDER = [x.strip() for x in ORDER if x.strip()]
 
 
@@ -115,8 +117,11 @@ class Provider:
     domains = ()        # 已知域名, 用于「全部被拉黑就别建了」
     address_only = False   # 只凭地址就能读信
 
-    def create(self):
-        """-> (email, token, ctx)"""
+    def create(self, avoid=()):
+        """-> (email, token, ctx)
+
+        avoid: 已被 tokenrouter 拉黑的域名, 建箱时尽量躲开,免得白耗一次发码配额。
+        """
         raise NotImplementedError
 
     def read(self, email, token, ctx):
@@ -135,15 +140,23 @@ class TempMailOrg(Provider):
     API = "https://web2.temp-mail.org"
     H = {"Origin": "https://temp-mail.org", "Referer": "https://temp-mail.org/"}
 
-    def create(self):
-        st, b = _req(self.API + "/mailbox", {}, self.H)
-        try:
-            d = json.loads(b)
-        except Exception:
-            raise MailError(f"http={st} {b[:160]}")
-        if "mailbox" not in d:
-            raise MailError(f"http={st} {b[:160]}")
-        return d["mailbox"], d.get("token"), {"token": d.get("token")}
+    def create(self, avoid=()):
+        # API 随机发域名, 抽到拉黑的就重抽, 最多 5 次
+        bad = {d.lower() for d in avoid}
+        last = ""
+        for _ in range(5):
+            st, b = _req(self.API + "/mailbox", {}, self.H)
+            try:
+                d = json.loads(b)
+            except Exception:
+                raise MailError(f"http={st} {b[:160]}")
+            if "mailbox" not in d:
+                raise MailError(f"http={st} {b[:160]}")
+            addr = d["mailbox"]
+            last = addr
+            if addr.split("@")[-1].lower() not in bad:
+                return addr, d.get("token"), {"token": d.get("token")}
+        raise MailError(f"抽到 5 次都是拉黑域名: {last}")
 
     def read(self, email, token, ctx):
         tok = token or (ctx or {}).get("token")
@@ -179,7 +192,7 @@ class TempMailPlus(Provider):
     BASE = "https://tempmail.plus"
     H = {"Referer": "https://tempmail.plus/"}
 
-    def create(self):
+    def create(self, avoid=()):
         addr = _rnd(12) + "@" + self.domains[0]
         st, b = _req(f"{self.BASE}/api/mails?email={addr}&first_id=0&epin=", headers=self.H)
         if st != 200 or "result" not in b:
@@ -222,7 +235,7 @@ class Mailnesia(Provider):
     domains = ("mailnesia.com",)
     address_only = True
 
-    def create(self):
+    def create(self, avoid=()):
         return _rnd(12) + "@" + self.domains[0], None, {}
 
     def read(self, email, token, ctx):
@@ -257,22 +270,35 @@ class Mailnesia(Provider):
 
 
 class Guerrilla(Provider):
-    """guerrillamail —— 需要 sid, 只在别的都不行时用"""
+    """guerrillamail —— 需要 sid, 只在别的都不行时用
+
+    2026-11 实测: 6 个前端域名(api./www.sharklasers.com/guerrillamail.info/grr.la)
+    的 ajax.php 一律只发 @guerrillamailblock.com, `site=` 参数不生效(换个值仍是
+    guerrillamailblock, 给错值还会 400)。所以能发的域名就是这一个, 它被拉黑即整条后端
+    作废 —— 不写进 domains 的话会白试 3 轮再降级。
+    """
     name = "guerrilla"
     label = "guerrillamail"
-    domains = ("guerrillamailblock.com", "sharklasers.com", "guerrillamail.info")
+    domains = ("guerrillamailblock.com",)
     API = "https://api.guerrillamail.com/ajax.php"
     agent = UA.replace(" ", "+").replace("/", "%2F")
 
-    def create(self):
-        st, b = _req(f"{self.API}?f=get_email_address&lang=en&ip=127.0.0.1&agent={self.agent}")
+    def create(self, avoid=()):
+        bad = {d.lower() for d in avoid}
+        if self.domains[0].lower() in bad:
+            raise MailError(f"{self.domains[0]} 已拉黑, 后端无域可用")
+        st, b = _req(f"{self.API}?f=get_email_address&lang=en&ip=127.0.0.1"
+                     f"&agent={self.agent}")
         try:
             d = json.loads(b)
         except Exception:
             raise MailError(f"http={st} {b[:160]}")
-        if not d.get("email_addr"):
+        addr = d.get("email_addr") or ""
+        if not addr:
             raise MailError(f"http={st} {b[:160]}")
-        return d["email_addr"], d.get("sid_token"), {"sid": d.get("sid_token")}
+        if addr.split("@")[-1].lower() in bad:
+            raise MailError(f"发到拉黑域名 {addr}")
+        return addr, d.get("sid_token"), {"sid": d.get("sid_token")}
 
     def read(self, email, token, ctx):
         sid = token or (ctx or {}).get("sid")
@@ -467,17 +493,20 @@ def new_mailbox(provider=None, exclude=(), strict=False):
             continue
         for _ in range(3):
             try:
-                email, token, ctx = p.create()
+                email, token, ctx = p.create(avoid=blocked)
             except MailError as e:
-                errs.append(f"{name}: {e}")
                 s = str(e)
-                if "429" in s or "Too Many" in s or "TooMany" in s:
-                    _mark_down(name, e)
-                time.sleep(1.0)
+                errs.append(f"{name}: {e}")
+                if "429" in s or "Too Many" in s.lower() or "TooMany" in s:
+                    _mark_down(name, e)      # 真限流: 冷却 10 分钟换下一家
+                    break
+                if "拉黑" in s or "无域可用" in s:
+                    break                    # 域名没了, 重试没意义
+                time.sleep(0.8)
                 continue
             except Exception as e:
+                # 代码/解析问题不该把后端拉去冷却 10 分钟, 只记一笔换下一家
                 errs.append(f"{name}: {type(e).__name__}: {e}")
-                _mark_down(name, e)
                 break
             _mark_up(name)
             dom = email.split("@")[-1].lower()
@@ -568,6 +597,33 @@ def status():
 
 
 # ------------------------------------------------------------------ CLI
+def _domain_table():
+    """所有能拿来注册的邮箱域名 + 当前状态。"""
+    d = _load()
+    blocked = set(d.get("blocked") or {})
+    rows = []
+    for name in ORDER + [k for k in PROVIDERS if k not in ORDER]:
+        p = PROVIDERS.get(name)
+        if not p:
+            continue
+        for dom in p.domains:
+            rows.append((dom, name, p.address_only, dom.lower() in blocked))
+    if not rows:
+        return "(没有已配置的后端)"
+    w = max(len(r[0]) for r in rows)
+    out = [f"{'#':>2}  {'域名':<{w}}  {'后端':<14}  {'读信方式':<8}  状态"]
+    out.append("-" * (34 + w))
+    ok = 0
+    for i, (dom, prov, addr_only, bad) in enumerate(rows, 1):
+        state = "已拉黑" if bad else "可用"
+        ok += 0 if bad else 1
+        out.append(f"{i:>2}  {dom:<{w}}  {prov:<14}  "
+                   f"{'仅地址' if addr_only else '需token':<8}  {state}")
+    out.append(f"\n可用 {ok} / {len(rows)}  状态文件: {STATE_FILE}")
+    out.append(f"顺序: {' -> '.join(ORDER)}   (MAIL_ORDER 可改)")
+    return "\n".join(out)
+
+
 def _main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd == "status":
@@ -579,7 +635,8 @@ def _main(argv):
             try:
                 box = new_mailbox(provider=name)
                 msgs = box.messages()
-                print(f"[OK  ] {name:14s} {box.email}  inbox={len(msgs)}")
+                fb = "" if box.provider == name else f"  (降级到 {box.provider})"
+                print(f"[OK  ] {name:14s} {box.email}  inbox={len(msgs)}{fb}")
             except Exception as e:
                 print(f"[FAIL] {name:14s} {type(e).__name__}: {str(e)[:180]}")
         return 0
@@ -596,6 +653,24 @@ def _main(argv):
             d.get("blocked", {}).pop(dom.lower(), None)
         _save(d)
         print("已解除:", argv[2:])
+        return 0
+    if cmd == "block" and len(argv) > 2:
+        d = _load()
+        for dom in argv[2:]:
+            d["blocked"][dom.lower()] = int(time.time())
+        _save(d)
+        print("已拉黑:", argv[2:])
+        return 0
+    if cmd == "up":
+        d = _load()
+        names = argv[2:] or list(d.get("down") or {})
+        for n in names:
+            (d.get("down") or {}).pop(n, None)
+        _save(d)
+        print("已解除冷却:", names or "(无)")
+        return 0
+    if cmd == "domains":
+        print(_domain_table())
         return 0
     print(__doc__)
     return 2

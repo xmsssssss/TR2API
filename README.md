@@ -5,7 +5,7 @@ app.py                    统一入口：一个端口同时提供注册机 UI �
 start_app.cmd             双击启动（端口 8090）
 
 tokenrouter_register.py   注册核心：临时邮箱 + go-captcha 滑动 + cap.js PoW/指纹 + emailRegister
-mailapi.py                临时邮箱多后端（temp-mail.org / tempmail.plus / mailnesia / guerrillamail）
+mailapi.py                临时邮箱多后端（mailnesia / tempmail.plus / temp-mail.org / guerrillamail），含域名拉黑记忆
 accounts.py               账号存储 + ck 复用 + 自动续 key
 tr_rotate.py              出口 IP 轮换：切 Clash 节点躲 IP 限流 + 限流记账
 clash_pipe.py             通过 mihomo 命名管道操作代理组（不走 TCP 端口）
@@ -620,46 +620,97 @@ This email domain is not supported. Please sign up with a common email provider 
 关键点：这句报错是个**免费的域名探针** —— 发码失败回什么错误，就说明这个域名收不收。
 不用真的建邮箱、也不用真收到信，就能批量测域名。
 
-### 实测结果
+### 实测结果（2026-11-29 全量复测）
 
-| 后端 | 域名 | 域名校验 | 真实收码 |
-|---|---|---|---|
-| `tempmail_plus` | `mailto.plus` | ✅ | ✅ ~13s |
-| `mailnesia` | `mailnesia.com` | ✅ | ✅ **~4s（最快）** |
-| `temp_mail_org` | `aluminico` / `bankours` / `dcodesign` / `epaiy` / `gotypes` / `jobkeeping` / `linuzer`（7 个轮换） | ✅ 全过 | ✅ ~8s |
-| `guerrilla` | `guerrillamailblock.com` | ✅ | ✅ ~24s |
-| — | `euploading.com`（mail.tm） | ❌ 已拉黑 | — |
-| — | temp-mail.io 全部域名 | ❌ 已拉黑 | — |
-| — | `maildrop.cc` / `ethereal.email` | ✅ 通过 | ❌ 150s 没到，弃用 |
+用 `_domainprobe.py` 拿报错当探针扫了 15 个域名，结论：
 
-已丢弃的：`dropmail.me`（`legacy_token_disabled`）、`tempmail.lol`（2026-11-26 起建箱要账号）、
-`1secmail`（服务已停）。
+| 序 | 域名 | 后端 | 读信 | 域名校验 | 真实收码 |
+|---|---|---|---|---|---|
+| 1 | `mailnesia.com` | `mailnesia` | 仅地址 | ✅ | ✅ **~4s（最快）** |
+| 2 | `mailto.plus` | `tempmail_plus` | 仅地址 | ✅ | ✅ ~13s |
+| 3 | `aluminico.com` | `temp_mail_org` | 需 token | ✅ | ✅ ~8s |
+| 4 | `bankours.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 5 | `dcodesign.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 6 | `epaiy.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 7 | `gotypes.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 8 | `jobkeeping.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 9 | `linuzer.com` | `temp_mail_org` | 需 token | ✅ | ✅ |
+| 10 | `guerrillamailblock.com` | `guerrilla` | 需 token | ❌ **已拉黑** | — |
+
+**当前可用 9 个域名。** 已拉黑、不要再用：
+
+```
+guerrillamailblock.com   tanpony.com   gmeenramy.com   bwmyga.com
+lnovic.com   ooynib.com   ruutukf.com   olipii.com   euploading.com(mail.tm)
+```
+
+两条容易踩的坑：
+
+- `sharklasers.com` / `guerrillamail.info` 这两个域名**域名校验是过的**，但 guerrilla 的 6 个前端
+  （`api.guerrillamail.com`、`www.sharklasers.com`、`guerrillamail.info`、`grr.la` …）的 `ajax.php`
+  **一律只发 `@guerrillamailblock.com`**，加 `site=` 参数不生效、给错值还 400。所以 guerrilla 这条
+  后端等于废了 —— 代码里它的 `domains` 只写 `guerrillamailblock.com`，被拉黑就整条跳过，不白试。
+- 310 个历史账号全在 temp-mail.io 域名上（`tanpony` / `gmeenramy` / `bwmyga` / `lnovic` / `ooynib` /
+  `ruutukf` / `olipii` 七个），**这些域名现在全部被拒** —— 老号只能靠 `ck` 还没过期来续期，
+  想用新邮箱接续期是接不上的。
+
+### 怎么选邮箱（决策顺序）
+
+1. **续期兜底优先 `address_only` 的后端**：`mailnesia` / `tempmail_plus` 只要地址就能读信。
+   `accounts.py` 续期时手里只有地址、没有建箱 token，只有这两个能兜住；
+2. **域名数量 = 抗拉黑能力**：`temp_mail_org` 有 7 个域名，单域名被封不影响它，但它的建箱接口
+   `429 Too Many Request` 很凶，连续建几个就冷却，所以放后面当「域名池」；
+3. **别把鸡蛋放一个域名**：所以默认顺序是 `mailnesia → tempmail_plus → temp_mail_org → guerrilla`；
+4. **长期方案是自己域名 Catch-all**，见本节最后。
+
+已丢弃的候选：`dropmail.me`（`legacy_token_disabled`）、`tempmail.lol`（2026-11-26 起建箱要账号）、
+`1secmail`（服务已停）、`maildrop.cc` / `ethereal.email`（域名过校验但 120–150s 收不到码）。
 
 ### 设计
 
 `mailapi.py` 一个文件搞定，无第三方依赖：
 
-1. **按 `MAIL_ORDER` 顺序降级**，某个后端 429 / 连不上就冷却 15 分钟跳到下一个；
+1. **按 `MAIL_ORDER` 顺序降级**，某个后端 429 / 连不上就冷却 10 分钟跳到下一个；
+   （注意：只有限流和网络错误才冷却，代码/解析异常不会把后端拉黑 10 分钟）
 2. **域名黑名单记忆**：被 tokenrouter 拒过的域名记进 `mail_sessions.json`，30 天内不再选，
    不再浪费发码配额（发码是有 IP 配额的，见下一节）；
-3. **建箱上下文落盘**：`temp_mail_org` 读信要 token，重启/迁移后靠这份记录仍能读；
-4. **`address_only` 后端优先做续期兜底**：`mailnesia` / `tempmail_plus` 只要地址就能读信 ——
+3. **建箱时躲开黑名单**：`temp_mail_org` 抽到拉黑域名会重抽最多 5 次；guerrilla 只会发一个域名，
+   被拉黑就直接跳过整条后端；
+4. **建箱上下文落盘**：`temp_mail_org` 读信要 token，重启/迁移后靠这份记录仍能读；
+5. **`address_only` 后端优先做续期兜底**：`mailnesia` / `tempmail_plus` 只要地址就能读信 ——
    `accounts.py` 续期时手里只有地址，没有建箱时的 token，只有这两个能兜住；
-5. 注册时「建箱」和「发码」绑在一起（`acquire_and_send`），因为域名是否被拉黑要发了才知道，
+6. 注册时「建箱」和「发码」绑在一起（`acquire_and_send`），因为域名是否被拉黑要发了才知道，
    被拒就自动换后端换域名重试。
 
 ```bash
-python mailapi.py status              # 后端 / 域名 / 冷却 / 黑名单状态
-python mailapi.py test                # 每个后端真建一个箱验证
+python mailapi.py domains             # 列出所有可用域名 + 拉黑状态（最常看这个）
+python mailapi.py status              # 后端 / 冷却 / 黑名单状态
+python mailapi.py test                # 每个后端真建一个箱验证（会标出是否降级）
 python mailapi.py read xx@mailnesia.com   # 直接读某个邮箱
-python mailapi.py unblock mailto.plus     # 手动解除黑名单
+python mailapi.py block bad.com       # 手动拉黑域名
+python mailapi.py unblock mailto.plus # 手动解除黑名单
+python mailapi.py up                  # 清掉后端冷却
+```
+
+`domains` 输出长这样：
+
+```
+ #  域名                      后端              读信方式      状态
+ 1  mailnesia.com           mailnesia       仅地址       可用
+ 2  mailto.plus             tempmail_plus   仅地址       可用
+ 3  aluminico.com           temp_mail_org   需token    可用
+ ...
+10  guerrillamailblock.com  guerrilla       需token    已拉黑
+
+可用 9 / 10
+顺序: mailnesia -> tempmail_plus -> temp_mail_org -> guerrilla   (MAIL_ORDER 可改)
 ```
 
 环境变量：
 
 ```bash
 MAIL_PROVIDER=mailnesia     # 只优先用某个后端（不是硬锁，挂了照样降级）
-MAIL_ORDER=temp_mail_org,tempmail_plus,mailnesia,guerrilla   # 调整顺序
+MAIL_ORDER=mailnesia,tempmail_plus,temp_mail_org,guerrilla   # 调整顺序（默认就是这个）
 ```
 
 页面 `GET /api/mail` 返回同一份状态。
@@ -760,9 +811,10 @@ python clash_scan_more.py 55   # 扫描节点，扩充 egress_map.json
 - 单号耗时实测 **45–90s**（含换 IP），cap.js PoW 占 8–18s 是大头；
   同一出口被限流时靠断点续跑只换 IP、不重头来，额外开销约 5s
 - 一个网段大约能开 **5~6 个号**，之后会在 `register` 处撞 `Too many verification attempts`
-- 临时邮箱域名会被 `tokenrouter` 陆续拉黑（`temp-mail.io` 全域名、`mail.tm` 的
-  `euploading.com` 已经废了）。`mailapi.py` 会自动跳过黑名单域名并换后端，但**域名黑名单
-  是平台在更新的**，长期得靠自有域名 Catch-all，见「临时邮箱后端」一节
+- 临时邮箱域名会被 `tokenrouter` 陆续拉黑（2026-11-29 复测：`temp-mail.io` 全线、`mail.tm` 的
+  `euploading.com`、以及 `guerrillamailblock.com` 都已废）。`mailapi.py` 会自动跳过黑名单域名
+  并换后端，但**域名黑名单是平台在更新的**，想随时核对就跑 `python mailapi.py domains`，
+  长期得靠自有域名 Catch-all，见「临时邮箱后端」一节
 - 风险提示：ck 链条一旦断掉（服务停摆 >7 天），续期就只能靠邮箱。老账号用的是
   `temp-mail.io` 域名，那些邮箱早就过期且域名已拉黑 —— 这批号续期只能等 ck 还在的时候做，
   一旦 ck 过期就救不回来了。新注册的号用 `mailnesia` / `tempmail_plus` 这类
