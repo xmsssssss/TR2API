@@ -1,0 +1,66 @@
+# TokenRouter 一体化服务（注册机 UI + 号池网关，单端口 8090）
+#
+#   mkdir -p data && docker compose up -d --build
+#   docker compose logs -f
+#
+# 数据都在 ./data，删容器不丢；想带走就复制这个目录，或者用页面上的「导出全部」。
+
+services:
+  tokenrouter:
+    build: .
+    image: tokenrouter:latest
+    container_name: tokenrouter
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8090}:8090"
+    environment:
+      PORT: "8090"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+      TZ: "${TZ:-Asia/Shanghai}"
+
+      # 上游代理。留空=直连；接了下面的 mihomo 就写 http://mihomo:7890
+      PROXY: "${PROXY:-}"
+      # key 带 allow_ips 时，出口必须落在白名单里，否则上游 403
+      NO_PROXY: "localhost,127.0.0.1,::1"
+
+      # 号池
+      KEY_LIMIT: "${KEY_LIMIT:-10}"
+      COOLDOWN: "${COOLDOWN:-86400}"
+      COOLDOWN_CODES: "429,insufficient_user_quota,ip_not_allowed"
+      HEALTH_INTERVAL: "600"
+
+      # 续期：ck 只有 7 天，所以 6 天换一把 30 天的新 key
+      RENEW_BEFORE: "6"
+      RENEW_DAYS: "30"
+      RENEW_INTERVAL: "7200"
+
+      # 换 IP：不接 mihomo 就留空，注册时跳过轮换（网关功能不受影响）
+      CLASH_API: "${CLASH_API:-}"
+      CLASH_SECRET: "${CLASH_SECRET:-set-your-secret}"
+
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8090')+'/health',timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+  # 可选：自带 mihomo 做出口轮换。
+  #   docker compose --profile proxy up -d
+  # 然后在 .env 里设
+  #   PROXY=http://mihomo:7890
+  #   CLASH_API=http://mihomo:9090
+  # 并把订阅配置放进 ./mihomo/config.yaml（里面要有 external-controller: 0.0.0.0:9090）
+  mihomo:
+    image: metacubex/mihomo:latest
+    container_name: tokenrouter-mihomo
+    profiles: ["proxy"]
+    restart: unless-stopped
+    volumes:
+      - ./mihomo:/root/.config/mihomo
+    expose:
+      - "7890"
+      - "9090"

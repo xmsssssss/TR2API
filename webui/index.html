@@ -1,0 +1,1299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TokenRouter 注册平台</title>
+<style>
+  :root{
+    --bg:#0b0f16; --panel:#121826; --panel2:#0f1521; --line:#1e2938;
+    --txt:#e6edf7; --dim:#8b9bb4; --accent:#3b82f6; --accent2:#22d3ee;
+    --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#16233a 0%,transparent 60%),
+       radial-gradient(900px 500px at 100% 0%,#122a2e 0%,transparent 55%),var(--bg);
+       color:var(--txt);font:14px/1.6 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;min-height:100vh}
+  .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 60px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px;flex-wrap:wrap}
+  h1{font-size:20px;margin:0;letter-spacing:.3px;display:flex;align-items:center;gap:10px}
+  h1 .dot{width:9px;height:9px;border-radius:50%;background:var(--accent2);box-shadow:0 0 12px var(--accent2)}
+  .sub{color:var(--dim);font-size:12.5px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);border:1px solid var(--line);
+        border-radius:14px;padding:18px}
+  .card h2{font-size:13px;margin:0 0 14px;color:var(--dim);font-weight:600;letter-spacing:.6px;text-transform:uppercase}
+  label{display:block;font-size:12.5px;color:var(--dim);margin:10px 0 6px}
+  input[type=text],input[type=password],input[type=number],select{
+    width:100%;background:#0a0f18;border:1px solid var(--line);border-radius:9px;color:var(--txt);
+    padding:10px 12px;font-size:13.5px;outline:none;transition:.15s}
+  input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,130,246,.15)}
+  .row{display:flex;gap:12px;flex-wrap:wrap}
+  .row>*{flex:1;min-width:130px}
+  .check{display:flex;align-items:center;gap:9px;margin-top:14px;font-size:13px;color:var(--txt)}
+  .check input{width:16px;height:16px;accent-color:var(--accent)}
+  .hint{color:var(--dim);font-size:12px;margin-top:8px;line-height:1.5}
+  button{cursor:pointer;border:0;border-radius:10px;padding:11px 18px;font-size:13.5px;font-weight:600;
+         color:#fff;background:linear-gradient(135deg,#3b82f6,#22d3ee);transition:.15s;letter-spacing:.2px}
+  button:hover{filter:brightness(1.08)}
+  button:disabled{opacity:.5;cursor:not-allowed;filter:none}
+  button.ghost{background:#182234;color:var(--txt);border:1px solid var(--line);font-weight:500}
+  button.mini{padding:5px 11px;font-size:12.5px;font-weight:500}
+  .actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
+  .steps{list-style:none;margin:0;padding:0}
+  .steps li{display:flex;gap:11px;align-items:flex-start;padding:7px 0;font-size:13px}
+  .steps .mark{width:18px;height:18px;border-radius:50%;border:1.5px solid var(--line);flex:0 0 auto;
+               display:flex;align-items:center;justify-content:center;font-size:10.5px;color:var(--dim);margin-top:1px}
+  .steps li.run .mark{border-color:var(--accent);color:var(--accent);animation:pulse 1.1s infinite}
+  .steps li.ok .mark{border-color:var(--ok);background:rgba(34,197,94,.12);color:var(--ok)}
+  .steps li.err .mark{border-color:var(--err);background:rgba(239,68,68,.12);color:var(--err)}
+  .steps li.run .name{color:var(--accent2)}
+  .steps li.err .name{color:var(--err)}
+  .steps .detail{color:var(--dim);font-size:12px;margin-left:4px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .log{background:#070b12;border:1px solid var(--line);border-radius:10px;padding:12px;height:300px;
+       overflow:auto;font:12px/1.65 ui-monospace,Consolas,"Cascadia Mono",monospace;color:#9fb3cc;white-space:pre-wrap}
+  .log .t{color:#4b5c73}
+  .log .e{color:var(--err)}
+  .log .s{color:var(--ok)}
+  .keybox{margin-top:14px;border:1px dashed #2a3b52;border-radius:11px;padding:13px 14px;background:#0a1018}
+  .keyline{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  code.key{font:12.5px/1.5 ui-monospace,Consolas,monospace;color:#7ee787;word-break:break-all;flex:1;min-width:200px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+  .badge.ok{border-color:rgba(34,197,94,.5);color:var(--ok);background:rgba(34,197,94,.1)}
+  .badge.warn{border-color:rgba(245,158,11,.5);color:var(--warn);background:rgba(245,158,11,.1)}
+  .badge.err{border-color:rgba(239,68,68,.5);color:var(--err);background:rgba(239,68,68,.1)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}
+  td code{font:12px ui-monospace,Consolas,monospace;color:#7ee787;word-break:break-all}
+  .muted{color:var(--dim)}
+  .toast{position:fixed;right:20px;bottom:20px;background:#16233a;border:1px solid var(--line);
+         padding:10px 14px;border-radius:10px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:99}
+  .toast.show{opacity:1;transform:none}
+
+  /* tabs */
+  .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px;flex-wrap:wrap}
+  .tabs button{background:none;color:var(--dim);font-weight:500;padding:11px 16px;border-radius:9px 9px 0 0;
+               position:relative;letter-spacing:.3px}
+  .tabs button:hover{color:var(--txt);background:#141c2b}
+  .tabs button.on{color:var(--txt);background:#141c2b}
+  .tabs button.on::after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;
+                         background:linear-gradient(90deg,#3b82f6,#22d3ee);border-radius:2px}
+  .tabs button .cnt{font-size:11px;color:var(--dim);margin-left:6px}
+  .tabpage[hidden]{display:none}
+
+  /* kpi */
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+  @media(max-width:820px){.kpis{grid-template-columns:repeat(2,1fr)}}
+  .kpi{background:#0d1420;border:1px solid var(--line);border-radius:12px;padding:14px 15px}
+  .kpi .k{font-size:11.5px;color:var(--dim);letter-spacing:.4px;text-transform:uppercase}
+  .kpi .v{font-size:26px;font-weight:700;line-height:1.25;margin-top:4px;letter-spacing:-.5px}
+  .kpi .s{font-size:11.5px;color:var(--dim);margin-top:2px}
+  .kpi.ok .v{color:var(--ok)} .kpi.err .v{color:var(--err)} .kpi.warn .v{color:var(--warn)}
+  .kpi.acc .v{color:var(--accent2)}
+  .bar{height:7px;border-radius:5px;background:#182234;overflow:hidden;display:flex}
+  .bar i{display:block;height:100%}
+  .barlist{display:flex;flex-direction:column;gap:9px}
+  .barlist .li{display:grid;grid-template-columns:110px 1fr 54px;gap:10px;align-items:center;font-size:12.5px}
+  .barlist .li .nm{color:var(--dim)}
+  .barlist .li .ct{text-align:right;color:var(--txt);font-variant-numeric:tabular-nums}
+  .reason{display:flex;justify-content:space-between;gap:12px;font-size:12.5px;padding:5px 0;
+          border-bottom:1px dashed rgba(30,41,56,.8)}
+  .reason span:first-child{color:#c9d6e8;word-break:break-word}
+  .reason span:last-child{color:var(--dim);flex:0 0 auto}
+  pre{margin:0;background:#070b12;border:1px solid var(--line);border-radius:10px;padding:12px 13px;
+      overflow:auto;font:12px/1.65 ui-monospace,Consolas,monospace;color:#9fb3cc;white-space:pre}
+  .flexhead{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .flexhead h2{margin:0}
+  .batchlist{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;padding-bottom:12px;
+             border-bottom:1px dashed rgba(30,41,56,.9)}
+  .batchlist .b{display:flex;align-items:center;gap:9px;font-size:12.5px}
+  .batchlist .b .n{width:20px;color:var(--dim);flex:0 0 auto;text-align:right}
+  .batchlist .b .e{color:var(--dim);word-break:break-all}
+  .batchlist .b.run .e{color:var(--accent2)}
+  .batchlist .b.err .e{color:var(--err)}
+  .batchlist .b.stop .e{color:var(--warn)}
+  .batchlist .bsum{font-size:12.5px;color:var(--dim);padding-bottom:2px}
+  .batchlist .bsum b{color:var(--txt)}
+  .batchlist .bmore{font-size:12px;color:var(--dim);text-align:center;padding:2px 0}
+  .pager{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:var(--dim)}
+  .pager b{color:var(--txt)}
+  .pager select{width:auto;padding:2px 6px;font-size:12px}
+  .pager button.mini{padding:2px 9px}
+  tr.off td{opacity:.5}
+  tr.off td:last-child{opacity:1}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1><span class="dot"></span>TokenRouter 注册平台</h1>
+      <div class="sub">邮箱注册 · go-captcha 滑动 · cap.js PoW · 自动建 Key · 自动续期</div>
+    </div>
+    <div style="text-align:right">
+      <div class="sub" id="health">后端：检测中…</div>
+      <div class="sub" id="poolstat">号池：—</div>
+      <div class="actions" id="authBtns" style="margin:8px 0 0;justify-content:flex-end;display:none">
+        <button class="ghost mini" onclick="changePassword()">改密码</button>
+        <button class="ghost mini" onclick="logout()">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="card" id="pwdWarn" style="display:none;border-color:#f59e0b;margin-bottom:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <div>这个站点还<b>没有设置访问密码</b> —— 任何能打开 8090 的人都能进来操作。建议现在设一个。</div>
+      <button class="mini" onclick="changePassword()">设置密码</button>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="reg" class="on">注册</button>
+    <button data-tab="stats">账号统计<span class="cnt" id="tabStatCnt"></span></button>
+    <button data-tab="keys">已生成密钥<span class="cnt" id="tabKeyCnt"></span></button>
+    <button data-tab="api">OpenAI 接口</button>
+  </nav>
+
+  <!-- ============================================================ 注册 -->
+  <div class="tabpage" id="page-reg">
+    <div class="grid">
+      <section class="card">
+        <h2>注册参数</h2>
+        <label>邮箱（留空自动用 temp-mail 生成）</label>
+        <input id="email" type="text" placeholder="留空 = 自动生成临时邮箱" autocomplete="off" />
+        <div class="row">
+          <div>
+            <label>密码</label>
+            <input id="password" type="text" value="Tr0ub4dor&amp;3xyz" autocomplete="off" />
+          </div>
+          <div style="max-width:110px">
+            <label>数量</label>
+            <input id="count" type="number" value="1" min="1" max="500" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>中间延迟 最小（秒）</label>
+            <input id="delayMin" type="number" value="15" min="0" max="3600" step="1" />
+          </div>
+          <div>
+            <label>中间延迟 最大（秒）</label>
+            <input id="delayMax" type="number" value="30" min="0" max="3600" step="1" />
+          </div>
+        </div>
+        <div class="hint">批量注册时，第 2 个账号起先随机等 [最小, 最大] 秒再开跑。两个都填 0 = 不等待。单批上限 500。</div>
+        <div class="check">
+          <input id="permanent" type="checkbox" />
+          <label for="permanent" style="margin:0;color:var(--txt)">密钥永不过期（需绑 IP 白名单）</label>
+        </div>
+        <label>allow_ips（留空 = 全放行，30 天；勾选永久时自动填出口 /24）</label>
+        <input id="allowIps" type="text" placeholder="留空 = 不限制来源 IP" autocomplete="off" />
+        <div class="hint">
+          默认 30 天 + 不绑 IP。ck（登录态）只有 7 天寿命，所以平台每 6 天用 ck 换一把新的
+          30 天 key —— 全程不需要邮箱，也不用手动干预。
+        </div>
+        <div class="actions">
+          <button id="go">开始注册</button>
+          <button id="stopBtn" class="ghost" disabled>停止本批</button>
+          <button id="stopAll" class="ghost" disabled>全部停止</button>
+          <button id="clearLog" class="ghost">清空日志</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>执行进度</h2>
+        <div id="batchList" class="batchlist" style="display:none"></div>
+        <div id="waitBox" class="hint" style="display:none;margin:0 0 10px;color:var(--warn)"></div>
+        <ul class="steps" id="steps"></ul>
+        <div class="keybox" id="result" style="display:none">
+          <div class="keyline">
+            <span class="badge" id="resBadge">key</span>
+            <code class="key" id="resKey"></code>
+            <button class="ghost mini" id="copyKey">复制</button>
+          </div>
+          <div class="hint" id="resMeta"></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="card" style="margin-top:16px">
+      <h2>运行日志</h2>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+
+  <!-- ============================================================ 账号统计 -->
+  <div class="tabpage" id="page-stats" hidden>
+    <section class="card">
+      <div class="flexhead">
+        <h2>账号统计</h2>
+        <div style="display:flex;gap:8px">
+          <button id="renewNow" class="ghost mini">立即续期</button>
+          <button id="captureCk" class="ghost mini">补存 ck</button>
+          <button id="refreshStats" class="ghost mini">刷新</button>
+        </div>
+      </div>
+      <div class="kpis" id="kpiMain"></div>
+      <div class="hint" id="statPolicy" style="margin-top:12px"></div>
+    </section>
+
+    <div class="grid" style="margin-top:16px">
+      <section class="card">
+        <h2>失败分布（按环节）</h2>
+        <div class="barlist" id="stageBars"><span class="muted">加载中…</span></div>
+        <h2 style="margin-top:20px">失败原因 Top</h2>
+        <div id="reasonList"><span class="muted">加载中…</span></div>
+      </section>
+
+      <section class="card">
+        <h2>账号资产</h2>
+        <div class="kpis" id="kpiAcct" style="grid-template-columns:1fr 1fr"></div>
+      </section>
+    </div>
+
+    <section class="card" style="margin-top:16px">
+      <h2>账号明细</h2>
+      <div id="acctWrap" class="muted">加载中…</div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h2>最近尝试</h2>
+      <div id="recentWrap" class="muted">加载中…</div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h2>导入 / 导出（账号 · key · 统计 · 网关配置）</h2>
+      <div class="hint">
+        导出文件里有 <code>api_key</code>、账号密码和 <code>ck</code> 会话 —— 拿到它等于拿到账号，别随手发。
+        脱敏版只留账号骨架（去掉密钥/密码/ck），适合迁到新机器时补元信息。
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
+        <button id="expAll" class="ghost mini">导出全部（含密钥）</button>
+        <button id="expKeys" class="ghost mini">只导出 key</button>
+        <button id="expSafe" class="ghost mini">导出（脱敏）</button>
+        <button id="impBtn" class="ghost mini">导入 JSON</button>
+        <input id="impFile" type="file" accept=".json,application/json" hidden />
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+          <input id="impReplace" type="checkbox" /> 覆盖模式（整表替换）
+        </label>
+      </div>
+      <div id="impOut" class="hint" style="margin-top:10px"></div>
+    </section>
+  </div>
+
+  <!-- ============================================================ 已生成密钥 -->
+  <div class="tabpage" id="page-keys" hidden>
+    <section class="card">
+      <div class="flexhead">
+        <h2>已生成密钥</h2>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="keySearch" type="text" placeholder="搜索邮箱 / key" style="width:200px;padding:7px 11px" />
+          <button id="refreshKeys" class="ghost mini">刷新</button>
+          <button id="copyAllKeys" class="ghost mini">复制全部</button>
+        </div>
+      </div>
+      <div id="keysWrap" class="muted">加载中…</div>
+    </section>
+  </div>
+
+  <!-- ============================================================ OpenAI 接口 -->
+  <div class="tabpage" id="page-api" hidden>
+    <section class="card">
+      <div class="flexhead">
+        <h2>OpenAI 兼容接口</h2>
+        <button id="refreshApi" class="ghost mini">刷新</button>
+      </div>
+      <div class="kpis" id="kpiApi"></div>
+      <div class="keybox" style="margin-top:14px">
+        <div class="keyline">
+          <span class="badge ok">base_url</span>
+          <code class="key" id="baseUrl">—</code>
+          <button class="ghost mini" onclick="copyText(document.getElementById('baseUrl').textContent)">复制</button>
+        </div>
+        <div class="hint" id="apiHint">—</div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
+        <h2>模型策略</h2>
+        <div class="actions" style="margin:0">
+          <input id="freePat" type="text" placeholder="关键词，逗号分隔" style="width:170px" />
+          <button id="savePolicy" class="mini">保存</button>
+        </div>
+      </div>
+      <div class="check">
+        <input id="freeOnly" type="checkbox" checked />
+        <label for="freeOnly" style="margin:0;color:var(--txt)">只放行关键词匹配的模型，其余请求直接 403</label>
+      </div>
+      <div class="hint" id="policyHint">—</div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
+        <h2>对外 key（下游调用鉴权）</h2>
+        <div class="actions" style="margin:0">
+          <input id="tokNote" type="text" placeholder="备注，可留空" style="width:150px" />
+          <button id="genToken" class="mini">生成新 key</button>
+          <button id="clearTokens" class="ghost mini">清空</button>
+        </div>
+      </div>
+      <div class="hint" id="tokenHint">—</div>
+      <div id="tokenWrap" class="muted">加载中…</div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
+        <h2>请求记录 · token 用量 · 缓存命中</h2>
+        <button id="refreshReq" class="ghost mini">刷新</button>
+      </div>
+      <div class="kpis" id="kpiReq"></div>
+      <div class="grid" style="margin-top:16px">
+        <div>
+          <div class="hint" style="margin:0 0 8px">按模型</div>
+          <div id="modelWrap" class="muted">—</div>
+        </div>
+        <div>
+          <div class="hint" style="margin:0 0 8px">按状态码</div>
+          <div id="statusWrap" class="muted">—</div>
+        </div>
+      </div>
+      <div style="margin-top:16px">
+        <div class="hint" style="margin:0 0 8px">最近请求</div>
+        <div id="reqWrap" class="muted">—</div>
+      </div>
+    </section>
+
+    <div class="grid" style="margin-top:16px">
+      <section class="card">
+        <h2>curl 示例</h2>
+        <pre id="curlBox">加载中…</pre>
+        <div class="actions"><button class="ghost mini" onclick="copyText(document.getElementById('curlBox').textContent)">复制</button></div>
+      </section>
+      <section class="card">
+        <h2>Python（openai SDK）</h2>
+        <pre id="pyBox">加载中…</pre>
+        <div class="actions"><button class="ghost mini" onclick="copyText(document.getElementById('pyBox').textContent)">复制</button></div>
+      </section>
+    </div>
+
+    <section class="card" style="margin-top:16px">
+      <h2>号池明细</h2>
+      <div id="poolWrap" class="muted">加载中…</div>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const STEP_DEFS = [
+  ["mail", "准备邮箱"],
+  ["send", "发送验证码（go-captcha）"],
+  ["code", "收取邮件验证码"],
+  ["cap", "通过 cap 验证（PoW + 指纹）"],
+  ["register", "提交注册"],
+  ["console", "建立控制台会话"],
+  ["key", "创建 API Key"],
+  ["verify", "验证密钥可用性"],
+];
+let taskIds = [], pollTimer = null, currentBatch = null;
+let KEYS_CACHE = [], STATS_CACHE = null, API_CACHE = null, REQ_CACHE = null;
+const PAGER = { acct: { page: 1, size: 10 }, keys: { page: 1, size: 10 }, req: { page: 1, size: 20 } };
+
+/* ------------------------------------------------------------ 分页 */
+function pageSlice(list, key) {
+  const p = PAGER[key];
+  const n = list.length;
+  const total = Math.max(1, Math.ceil(n / p.size));
+  if (p.page > total) p.page = total;
+  if (p.page < 1) p.page = 1;
+  const from = (p.page - 1) * p.size;
+  return { rows: list.slice(from, from + p.size), page: p.page, total, n,
+           start: n ? from + 1 : 0, end: Math.min(n, from + p.size) };
+}
+
+function pagerBar(list, key, label) {
+  const s = pageSlice(list, key);
+  if (s.n <= PAGER[key].size && s.total === 1) {
+    return `<div class="pager"><span>${label || ""}共 <b>${s.n}</b> 条</span></div>`;
+  }
+  const btn = (t, page, dis) =>
+    `<button class="ghost mini"${dis ? " disabled" : ""} onclick="setPage('${key}',${page})">${t}</button>`;
+  return `<div class="pager">
+    <span>${label || ""}共 <b>${s.n}</b> 条 · 第 ${s.start}-${s.end}</span>
+    ${btn("«", 1, s.page === 1)}${btn("‹", s.page - 1, s.page === 1)}
+    <span><b>${s.page}</b>/${s.total}</span>
+    ${btn("›", s.page + 1, s.page === s.total)}${btn("»", s.total, s.page === s.total)}
+    <select onchange="setPageSize('${key}',this.value)">
+      ${[10, 20, 50, 100].map((x) => `<option value="${x}"${x === PAGER[key].size ? " selected" : ""}>${x} / 页</option>`).join("")}
+    </select>
+  </div>`;
+}
+
+function setPage(key, page) {
+  PAGER[key].page = page;
+  if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
+  else if (key === "keys") renderKeys();
+  else if (key === "req") { if (REQ_CACHE) renderReqs(REQ_CACHE); }
+}
+function setPageSize(key, size) {
+  PAGER[key].size = Math.max(1, parseInt(size, 10) || 10);
+  PAGER[key].page = 1;
+  if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
+  else if (key === "keys") renderKeys();
+  else if (key === "req") { if (REQ_CACHE) renderReqs(REQ_CACHE); }
+}
+function fmtNum(n) {
+  const v = Number(n || 0);
+  return v >= 10000 ? (v / 1000).toFixed(1) + "k" : String(v);
+}
+
+/* ------------------------------------------------------------ 通用 */
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 1800);
+}
+function copyText(text) {
+  navigator.clipboard.writeText(text).then(() => toast("已复制"), () => toast("复制失败"));
+}
+function nowTs() {
+  return new Date().toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+/* ------------------------------------------------------------ 登录 */
+let AUTH = { enabled: false, authed: true };
+
+async function loadAuthStatus() {
+  try {
+    const d = await (await fetch("/api/auth/status")).json();
+    AUTH = d;
+    $("#authBtns").style.display = d.enabled ? "flex" : "none";
+    $("#pwdWarn").style.display = d.enabled ? "none" : "block";
+    if (d.enabled && !d.authed) location.href = "/";
+  } catch (e) { /* 网络抖动忽略 */ }
+}
+
+async function changePassword() {
+  let oldp = "";
+  if (AUTH.enabled) {
+    const v = prompt("原密码");
+    if (v === null) return;
+    oldp = v;
+  }
+  const np = prompt("新密码（至少 6 位）");
+  if (!np) return;
+  if (np.length < 6) return toast("密码至少 6 位");
+  const np2 = prompt("再输一次新密码");
+  if (np !== np2) return toast("两次输入不一致");
+  try {
+    const r = await fetch("/api/password", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old: oldp, new: np }),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "设置失败");
+    toast("密码已更新，下次访问需要登录");
+    loadAuthStatus();
+  } catch (e) {
+    toast(String(e.message || e));
+  }
+}
+
+async function logout() {
+  if (!confirm("退出登录？")) return;
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+  } catch (e) { /* 忽略 */ }
+  location.href = "/";
+}
+function fmtExp(exp) {
+  if (exp === -1) return "永久";
+  if (!exp) return "—";
+  const d = new Date(exp * 1000);
+  const left = Math.round((exp - Date.now() / 1000) / 86400);
+  return `${d.toLocaleDateString("zh-CN")}（${left} 天）`;
+}
+function fmtDur(sec) {
+  if (!sec && sec !== 0) return "—";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  return `${Math.floor(sec / 60)}m${String(Math.round(sec % 60)).padStart(2, "0")}s`;
+}
+function kpi(k, v, s, cls) {
+  return `<div class="kpi ${cls || ""}"><div class="k">${k}</div><div class="v">${v}</div>
+    ${s ? `<div class="s">${s}</div>` : ""}</div>`;
+}
+
+/* ------------------------------------------------------------ tabs */
+const TAB_LOADERS = { stats: loadStats, keys: loadKeys, api: loadApi };
+function showTab(name) {
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll(".tabpage").forEach((p) => (p.hidden = p.id !== "page-" + name));
+  try { localStorage.setItem("tr.tab", name); } catch (e) {}
+  if (TAB_LOADERS[name]) TAB_LOADERS[name]();
+}
+$("#tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tab]");
+  if (b) showTab(b.dataset.tab);
+});
+function activeTab() {
+  const b = document.querySelector("#tabs button.on");
+  return b ? b.dataset.tab : "reg";
+}
+
+/* ------------------------------------------------------------ 注册流程 */
+function renderSteps(steps) {
+  const map = {};
+  (steps || []).forEach((s) => (map[s.id] = s));
+  $("#steps").innerHTML = STEP_DEFS.map(([id, name]) => {
+    const s = map[id] || { state: "idle" };
+    const cls = s.state === "run" ? "run" : s.state === "ok" ? "ok" : s.state === "err" ? "err" : "";
+    const mark = s.state === "ok" ? "✓" : s.state === "err" ? "✕" : s.state === "run" ? "•" : "·";
+    return `<li class="${cls}"><span class="mark">${mark}</span>
+      <span><span class="name">${name}</span>
+      ${s.detail ? `<span class="detail">${escapeHtml(s.detail)}</span>` : ""}</span></li>`;
+  }).join("");
+}
+
+function appendLogs(lines) {
+  if (!lines || !lines.length) return;
+  const box = $("#log");
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  for (const l of lines) {
+    const div = document.createElement("div");
+    div.className = l.level === "err" ? "e" : l.level === "ok" ? "s" : "";
+    div.innerHTML = `<span class="t">${l.ts}</span> ${escapeHtml(l.text)}`;
+    box.appendChild(div);
+  }
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function start() {
+  const body = {
+    email: $("#email").value.trim(),
+    password: $("#password").value.trim(),
+    count: parseInt($("#count").value || "1", 10),
+    delay_min: parseFloat($("#delayMin").value || "0"),
+    delay_max: parseFloat($("#delayMax").value || "0"),
+    permanent: $("#permanent").checked,
+    allow_ips: $("#allowIps").value.trim(),
+  };
+  $("#go").disabled = true;
+  $("#result").style.display = "none";
+  $("#waitBox").style.display = "none";
+  $("#batchList").style.display = "none";
+  $("#batchList").innerHTML = "";
+  taskIds = [];
+  $("#log").innerHTML = "";
+  renderSteps([]);
+  try {
+    const r = await fetch("/api/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "启动失败");
+    taskIds = d.task_ids || [d.task_id];
+    currentBatch = d.batch || null;
+    $("#stopBtn").disabled = false;
+    $("#stopAll").disabled = false;
+    $("#batchList").style.display = taskIds.length > 1 ? "flex" : "none";
+    if (d.count > 1) {
+      appendLogs([{ ts: nowTs(), level: "info",
+        text: `已排入 ${d.count} 个任务，中间延迟 ${d.delay[0]}~${d.delay[1]}s` }]);
+    }
+    poll();
+  } catch (e) {
+    appendLogs([{ ts: nowTs(), level: "err", text: String(e.message || e) }]);
+    $("#go").disabled = false;
+  }
+}
+
+function renderBatch(snaps, total) {
+  const n = total || snaps.length;
+  const cnt = (s) => snaps.filter((t) => t.status === s).length;
+  const okN = cnt("done"), errN = cnt("error"), stopN = cnt("stopped");
+  const fin = okN + errN + stopN;
+  const pct = n ? Math.round((fin * 100) / n) : 0;
+
+  // 大批次只渲染窗口（运行中的前后各 30 条），避免几百条 DOM 拖慢刷新
+  let rows = snaps.map((t, i) => [t, i]);
+  let head = "", tail = "";
+  const MAXROW = 60;
+  if (rows.length > MAXROW) {
+    const runAt = snaps.findIndex((t) => t.status === "running");
+    const anchor = runAt >= 0 ? runAt : Math.max(0, fin - 1);
+    let from = Math.max(0, anchor - 30);
+    let to = Math.min(rows.length, from + MAXROW);
+    from = Math.max(0, to - MAXROW);
+    rows = rows.slice(from, to);
+    if (from) head = `<div class="bmore">… 前面 ${from} 条已折叠</div>`;
+    if (rows.length + from < snaps.length)
+      tail = `<div class="bmore">… 后面还有 ${snaps.length - from - rows.length} 条</div>`;
+  }
+
+  const body = rows.map(([t, i]) => {
+    const cls = t.status === "running" ? "run" : t.status === "error" ? "err"
+      : t.status === "stopped" ? "stop" : "";
+    const mark = t.status === "done" ? "✓" : t.status === "error" ? "✕"
+      : t.status === "stopped" ? "■" : t.status === "running" ? "•" : "·";
+    const badge = t.status === "done" ? "ok" : t.status === "error" ? "err"
+      : t.status === "stopped" ? "warn" : "";
+    let txt = t.email || "";
+    if (t.status === "queued") txt = t.gap ? `排队中（启动前等 ${t.gap}s）` : "排队中";
+    else if (t.status === "running") txt = (t.email || "运行中") + (t.waiting ? ` · 间隔等待 ${t.waiting}s` : "");
+    else if (t.status === "error") txt = (t.email || "—") + " · " + (t.error || "失败");
+    else if (t.status === "stopped") txt = (t.email || "—") + " · 已停止";
+    return `<div class="b ${cls}"><span class="n">${i + 1}</span>
+      <span class="badge ${badge}">${mark}</span>
+      <span class="e">${escapeHtml(String(txt).slice(0, 120))}</span></div>`;
+  }).join("");
+
+  $("#batchList").innerHTML =
+    `<div class="bsum">进度 <b>${fin}/${n}</b>（${pct}%）· 成功 <b>${okN}</b>` +
+    ` · 失败 <b>${errN}</b>${stopN ? ` · 停止 <b>${stopN}</b>` : ""}` +
+    ` · 剩余 <b>${Math.max(0, n - fin)}</b></div>` + head + body + tail;
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!taskIds.length) return;
+  try {
+    const r = await fetch(`/api/tasks?ids=${encodeURIComponent(taskIds.join(","))}`);
+    const d = await r.json();
+    const tasks = (d && d.tasks) || [];
+    if (!tasks.length) throw new Error("任务不存在");
+    tasks.forEach((t) => { appendLogs(t.logs); t.logs = []; });
+
+    // 当前展示的：优先正在跑的，否则最后一个
+    const running = tasks.find((t) => t.status === "running");
+    const cur = running || tasks[tasks.length - 1];
+    renderSteps(cur.steps);
+    if (tasks.length > 1) renderBatch(tasks, taskIds.length);
+
+    if (cur.waiting > 0) {
+      $("#waitBox").style.display = "block";
+      $("#waitBox").textContent = `自定义间隔等待中：还剩 ${cur.waiting}s（第 ${cur.seq + 1} 个）`;
+    } else {
+      $("#waitBox").style.display = "none";
+    }
+
+    const doneOnes = tasks.filter((t) => t.status === "done");
+    if (doneOnes.length) showResult(doneOnes[doneOnes.length - 1].result);
+
+    const finished = tasks.filter((t) => ["done", "error", "stopped"].includes(t.status));
+    if (finished.length === tasks.length) {
+      $("#go").disabled = false;
+      $("#stopBtn").disabled = true;
+      $("#stopAll").disabled = true;
+      $("#waitBox").style.display = "none";
+      loadKeys();
+      loadStats();
+      const bad = tasks.filter((t) => t.status === "error").length;
+      const stop = tasks.filter((t) => t.status === "stopped").length;
+      if (stop) toast(`${finished.length} 个任务结束，${stop} 个已停止${bad ? "，" + bad + " 个失败" : ""}`);
+      else if (bad) toast(`${finished.length} 个任务完成，${bad} 个失败`);
+      else toast(tasks.length > 1 ? `${tasks.length} 个账号全部完成` : "注册完成");
+      return;
+    }
+  } catch (e) {
+    appendLogs([{ ts: nowTs(), level: "err", text: String(e.message || e) }]);
+  }
+  pollTimer = setTimeout(poll, 700);
+}
+
+function showResult(res) {
+  $("#result").style.display = "block";
+  $("#resKey").textContent = "sk-" + res.api_key;
+  $("#resBadge").textContent = res.permanent ? "永久" : "30 天";
+  $("#resBadge").className = "badge " + (res.verified ? "ok" : "err");
+  $("#resMeta").innerHTML =
+    `邮箱 ${escapeHtml(res.email)} · token#${res.token_id} · ` +
+    `到期 ${fmtExp(res.expires_at ?? res.expired_time)} · ` +
+    `allow_ips=${escapeHtml(res.allow_ips || "全放行")} · ` +
+    `base_url ${escapeHtml(res.base_url)} · 模型 ${res.model_count ?? "-"}`;
+}
+
+/* ------------------------------------------------------------ 账号统计 */
+async function toggleAccount(email, disabled) {
+  const msg = disabled
+    ? `关闭 ${email}？\n\n关闭后：不参与自动续期、不进网关号池、不计入「待续期」。\n记录和 key 都保留在 keys.json，随时可以再启用。`
+    : `启用 ${email}？\n\n启用后会重新参与续期，并回到网关号池。`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await fetch("/api/account/disable", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, disabled }),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "操作失败");
+    toast(`${email} 已${disabled ? "关闭" : "启用"} · 号池 ${d.pool_keys ?? "-"} 把`);
+    loadStats();
+    loadKeys();
+    loadApi();
+  } catch (e) {
+    toast(String(e.message || e));
+  }
+}
+
+async function loadStats() {
+  try {
+    const r = await fetch("/api/stats");
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "读取失败");
+    STATS_CACHE = d;
+    renderStats(d);
+    const tot = d.totals || {};
+    $("#tabStatCnt").textContent = tot.total ? `${tot.success}/${tot.total}` : "";
+  } catch (e) {
+    $("#kpiMain").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
+function renderStats(d) {
+  const tot = d.totals || {}, today = d.today || {}, h24 = d.last24h || {}, ac = d.accounts || {};
+  const rate = d.success_rate || 0;
+  $("#kpiMain").innerHTML =
+    kpi("注册总数", tot.total || 0,
+        `自 ${(d.since || "").replace("T", " ").slice(5, 16)} 起` +
+        (d.backfilled ? ` · 含历史回填 ${d.backfilled}` : "")) +
+    kpi("成功", tot.success || 0, `今日 ${today.success || 0}`, "ok") +
+    kpi("失败", tot.failed || 0, `今日 ${today.failed || 0}`, "err") +
+    kpi("成功率", rate + "%", `近 24h ${h24.success || 0}/${h24.total || 0}`, rate >= 90 ? "ok" : rate >= 60 ? "warn" : "err");
+
+  const p = d.policy || {}, rn = d.renew || {};
+  $("#statPolicy").innerHTML =
+    `今日 ${today.total || 0} 次 · 近 24h ${h24.total || 0} 次 · ` +
+    `进行中 <b>${d.running || 0}</b> · 排队 <b>${d.queued || 0}</b> · ` +
+    `已停止 <b>${d.cancelled || 0}</b> · ` +
+    `成功平均 ${fmtDur(d.avg_seconds)}（中位 ${fmtDur(d.p50_seconds)}）<br>` +
+    `续期策略：key 或 ck 剩 ≤ ${p.before_days} 天时新建 ${p.days} 天 key，每 ${Math.round((p.interval || 0) / 3600)}h 扫一次 · ` +
+    `累计续期 <b>${rn.total || 0}</b> 次${rn.failed ? `（失败 ${rn.failed}）` : ""} · ` +
+    `上次 ${rn.last_at ? rn.last_at.replace("T", " ") : "—"}${rn.running ? " · <b>正在续期…</b>" : ""}`;
+
+  $("#kpiAcct").innerHTML =
+    kpi("在用账号", ac.active ?? ac.total ?? 0,
+        `= 密钥页 ${ac.total || 0} 把${ac.disabled ? ` · 已关闭 ${ac.disabled}` : ""}` +
+        ` · 历史替换 ${ac.history || 0}`, "acc") +
+    kpi("有 ck", ac.with_ck || 0,
+        `占在用 ${ac.active ? Math.round((ac.with_ck || 0) * 100 / ac.active) : 0}%`,
+        (ac.with_ck || 0) === (ac.active || 0) ? "ok" : "warn") +
+    kpi("待续期", ac.due || 0, "剩 ≤ 6 天（不含已关闭）", (ac.due || 0) ? "warn" : "ok") +
+    kpi("7 天内到期", ac.expiring7 || 0, "key 剩余", (ac.expiring7 || 0) ? "warn" : "ok");
+
+  // 失败环节
+  const stages = d.stages || [];
+  const stageTot = stages.reduce((a, x) => a + x.count, 0);
+  $("#stageBars").innerHTML = stages.length
+    ? stages.map((s) => `<div class="li"><span class="nm">${escapeHtml(s.label || s.stage)}</span>
+        <span class="bar"><i style="width:${stageTot ? (s.count * 100 / stageTot) : 0}%;background:linear-gradient(90deg,#ef4444,#f59e0b)"></i></span>
+        <span class="ct">${s.count}</span></div>`).join("")
+    : '<span class="muted">暂无失败记录</span>';
+
+  const reasons = d.reasons || [];
+  $("#reasonList").innerHTML = reasons.length
+    ? reasons.map((r) => `<div class="reason"><span>${escapeHtml(r.reason)}</span><span>×${r.count}</span></div>`).join("")
+    : '<span class="muted">暂无</span>';
+
+  // 账号明细（带关闭/启用 + 分页）
+  const keys = d.accounts_detail || [];
+  const ks = pageSlice(keys, "acct");
+  $("#acctWrap").innerHTML = keys.length
+    ? `<table><thead><tr><th>邮箱</th><th>Key</th><th>key 剩余</th><th>ck 剩余</th><th>状态</th><th>操作</th></tr></thead>
+       <tbody>${ks.rows.map((k) => {
+        const off = !!k.disabled;
+        const dl = k.days_left;
+        const cls = off ? "" : dl === null ? "ok" : dl <= 1 ? "err" : dl <= 6 ? "warn" : "ok";
+        const txt = dl === null ? "永久" : `${dl} 天`;
+        const ck = k.ck_days_left;
+        const ckCls = off ? "" : ck === null ? "err" : ck <= 1 ? "err" : ck <= 2 ? "warn" : "ok";
+        const ckTxt = ck === null ? "无" : `${ck} 天`;
+        const state = off ? '<span class="badge err">已关闭</span>'
+          : k.due ? '<span class="badge warn">待续</span>' : '<span class="badge ok">在用</span>';
+        return `<tr class="${off ? "off" : ""}">
+          <td>${escapeHtml(k.email)}</td>
+          <td class="muted"><code>${escapeHtml(k.key_mask)}</code></td>
+          <td><span class="badge ${cls}">${txt}</span></td>
+          <td><span class="badge ${ckCls}">${ckTxt}</span></td>
+          <td>${state}</td>
+          <td><button class="ghost mini" onclick="toggleAccount('${escapeHtml(k.email)}',${off ? "false" : "true"})">${off ? "启用" : "关闭"}</button></td>
+        </tr>`;
+      }).join("")}</tbody></table>` + pagerBar(keys, "acct")
+    : '<span class="muted">还没有账号</span>';
+
+  // 最近尝试
+  const recent = d.recent || [];
+  $("#recentWrap").innerHTML = recent.length
+    ? `<table><thead><tr><th>时间</th><th>邮箱</th><th>结果</th><th>环节</th><th>耗时</th><th>间隔</th><th>说明</th></tr></thead>
+       <tbody>${recent.map((a) => `<tr>
+        <td class="muted">${escapeHtml((a.at || "").slice(5))}</td>
+        <td>${escapeHtml(a.email || "—")}</td>
+        <td>${a.ok ? '<span class="badge ok">成功</span>'
+              : a.cancelled ? '<span class="badge warn">已停止</span>'
+              : '<span class="badge err">失败</span>'}</td>
+        <td class="muted">${escapeHtml(a.stage || "—")}</td>
+        <td class="muted">${fmtDur(a.seconds)}</td>
+        <td class="muted">${a.gap ? a.gap + "s" : "—"}</td>
+        <td class="muted">${escapeHtml((a.error || "").slice(0, 90))}</td>
+      </tr>`).join("")}</tbody></table>`
+    : '<span class="muted">还没有记录</span>';
+}
+
+/* ------------------------------------------------------------ 密钥 */
+async function loadKeys() {
+  try {
+    const r = await fetch("/api/keys");
+    const d = await r.json();
+    KEYS_CACHE = d.keys || [];
+    $("#tabKeyCnt").textContent = KEYS_CACHE.length ? String(KEYS_CACHE.length) : "";
+    renderKeys();
+  } catch (e) {
+    $("#keysWrap").textContent = "读取失败：" + e.message;
+  }
+}
+
+function renderKeys() {
+  const q = ($("#keySearch").value || "").trim().toLowerCase();
+  const all = KEYS_CACHE;
+  const keys = all.filter((k) => !q ||
+    (k.email || "").toLowerCase().includes(q) || (k.api_key || "").toLowerCase().includes(q));
+  if (!all.length) {
+    $("#keysWrap").textContent = "还没有生成过密钥";
+    return;
+  }
+  if (!keys.length) {
+    $("#keysWrap").textContent = "没有匹配的密钥";
+    return;
+  }
+  const offN = keys.filter((k) => k.disabled).length;
+  const ps = pageSlice(keys, "keys");
+  $("#keysWrap").innerHTML = `<div class="hint" style="margin:0 0 10px">
+      共 ${all.length} 把${q ? `，匹配 ${keys.length} 把` : ""}${offN ? `，其中已关闭 ${offN} 把` : ""}</div>
+    <table><thead><tr>
+      <th>时间</th><th>邮箱</th><th>Key</th><th>有效期</th><th>allow_ips</th><th>状态</th><th></th>
+    </tr></thead><tbody>${ps.rows.map((k) => `<tr class="${k.disabled ? "off" : ""}">
+      <td class="muted">${escapeHtml((k.created_at || "").replace("T", " ").slice(0, 19))}</td>
+      <td>${escapeHtml(k.email)}</td>
+      <td><code>sk-${escapeHtml(k.api_key)}</code></td>
+      <td>${k.expired_time === -1 ? '<span class="badge ok">永久</span>' : escapeHtml(fmtExp(k.expires_at ?? k.expired_time))}</td>
+      <td class="muted">${escapeHtml(k.allow_ips || "全放行")}</td>
+      <td>${k.disabled ? '<span class="badge err">已关闭</span>' : '<span class="badge ok">在用</span>'}</td>
+      <td style="white-space:nowrap">
+        <button class="ghost mini" onclick="copyText('sk-${escapeHtml(k.api_key)}')">复制</button>
+        <button class="ghost mini" onclick="toggleAccount('${escapeHtml(k.email)}',${k.disabled ? "false" : "true"})">${k.disabled ? "启用" : "关闭"}</button>
+      </td>
+    </tr>`).join("")}</tbody></table>` + pagerBar(keys, "keys", q ? "匹配 " : "");
+}
+
+/* ------------------------------------------------------------ OpenAI 接口 */
+async function loadApi() {
+  try {
+    const r = await fetch("/api/openai");
+    const d = await r.json();
+    API_CACHE = d;
+    renderApi(d);
+  } catch (e) {
+    $("#kpiApi").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  }
+  loadReqs();
+}
+
+function renderApi(d) {
+  const models = d.models || {};
+  const base = d.base_url || "—";
+  const tok = d.tokens || { enabled: false, count: 0, tokens: [] };
+  $("#baseUrl").textContent = base;
+  $("#apiHint").innerHTML =
+    (tok.enabled
+      ? `已启用对外 key <b>${tok.count}</b> 个，调 /v1 必须带 <code>Authorization: Bearer &lt;key&gt;</code>`
+      : "未设置对外 key —— 任何人都能调 /v1，在下面「对外 key」卡片生成") +
+    ` · 上游 ${escapeHtml(d.upstream || "—")} · 模型 ${models.ok
+      ? "<b>" + models.count + "</b> 个" + ((d.policy || {}).free_only ? "（仅 free）" : "")
+      : "探测失败：" + escapeHtml(models.error || "-")}`;
+  renderTokens(tok);
+  renderPolicy(d.policy || {});
+
+  $("#kpiApi").innerHTML =
+    kpi("号池可用", `${d.available ?? "—"}/${d.keys ?? "—"}`, d.cooling ? `冷却 ${d.cooling}` : "全部健康",
+        (d.available || 0) === (d.keys || 0) ? "ok" : "warn") +
+    kpi("在飞请求", d.inflight ?? 0, `每 key 上限 ${d.limit_per_key ?? "-"}`, "acc") +
+    kpi("累计请求", d.total_requests ?? 0, `成功 ${d.ok_requests ?? 0}`, "") +
+    kpi("限流 / 失败", `${d.rate_limited ?? 0} / ${d.failed ?? 0}`, `冷却 ${d.cooldown_seconds ?? "-"}s`, "");
+
+  const keyHint = tok.enabled ? ((tok.tokens[0] || {}).token || "sk-<你的对外 key>") : "sk-anything";
+  $("#curlBox").textContent =
+`curl ${base}/chat/completions \\
+  -H "Authorization: Bearer ${keyHint}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'`;
+  $("#pyBox").textContent =
+`from openai import OpenAI
+
+client = OpenAI(base_url="${base}", api_key="${keyHint}")
+r = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "hi"}],
+)
+print(r.choices[0].message.content)`;
+
+  const pool = d.pool || [];
+  $("#poolWrap").innerHTML = pool.length
+    ? `<table><thead><tr><th>Key</th><th>在飞</th><th>请求</th><th>错误</th><th>状态</th><th>最后错误</th></tr></thead>
+       <tbody>${pool.map((p) => `<tr>
+        <td><code>${escapeHtml(p.key)}</code></td>
+        <td class="muted">${p.inflight}/${p.limit}</td>
+        <td class="muted">${p.requests}</td>
+        <td class="muted">${p.errors}</td>
+        <td>${p.cooling ? `<span class="badge err">冷却 ${Math.round(p.cooldown_left / 60)}m</span>`
+                       : '<span class="badge ok">可用</span>'}</td>
+        <td class="muted">${escapeHtml(p.last_error || "—")}</td>
+      </tr>`).join("")}</tbody></table>`
+    : '<span class="muted">号池为空</span>';
+}
+
+/* ------------------------------------------------------------ 模型策略 */
+function renderPolicy(p) {
+  p = p || {};
+  $("#freeOnly").checked = !!p.free_only;
+  $("#freePat").value = (p.pattern || []).join(",");
+  $("#policyHint").innerHTML = p.free_only
+    ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
+      "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
+    : "当前<b>不限制</b>模型，任何模型都能请求。";
+}
+
+async function applyPolicy() {
+  const body = {
+    free_only: $("#freeOnly").checked,
+    pattern: ($("#freePat").value || "").trim() || "free",
+  };
+  try {
+    const r = await fetch("/api/gateway/policy", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "保存失败");
+    renderPolicy(d);
+    toast(d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制");
+    loadApi();
+  } catch (e) {
+    toast(String(e.message || e));
+  }
+}
+
+/* ------------------------------------------------------------ 对外 key */
+function renderTokens(tok) {
+  const list = (tok && tok.tokens) || [];
+  $("#tokenHint").innerHTML = list.length
+    ? `已启用 <b>${list.length}</b> 个。调用 /v1 带 <code>Authorization: Bearer &lt;key&gt;</code>；删掉最后一个就恢复「不校验」。`
+    : "当前<b>不校验</b>：任何人都能调 /v1。点「生成新 key」开启鉴权。";
+  $("#tokenWrap").innerHTML = list.length
+    ? `<table><thead><tr><th>Key</th><th>备注</th><th>创建</th><th>调用次数</th><th>最后使用</th><th></th></tr></thead>
+       <tbody>${list.map((t) => `<tr>
+        <td><code>${escapeHtml(t.token)}</code></td>
+        <td class="muted">${escapeHtml(t.note || "—")}</td>
+        <td class="muted">${escapeHtml((t.created_at || "").replace("T", " ").slice(5, 16))}</td>
+        <td class="muted">${t.uses || 0}</td>
+        <td class="muted">${escapeHtml((t.last_used || "—").replace("T", " ").slice(5, 16))}</td>
+        <td style="white-space:nowrap">
+          <button class="ghost mini" onclick="copyText('${escapeHtml(t.token)}')">复制</button>
+          <button class="ghost mini" onclick="delToken('${escapeHtml(t.token)}')">删除</button>
+        </td>
+      </tr>`).join("")}</tbody></table>`
+    : '<span class="muted">还没有对外 key</span>';
+}
+
+async function tokenAction(body, okMsg) {
+  try {
+    const r = await fetch("/api/gateway/token", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "操作失败");
+    renderTokens(d);
+    if (okMsg) toast(okMsg);
+    loadApi();
+    return d;
+  } catch (e) {
+    toast(String(e.message || e));
+    return null;
+  }
+}
+
+async function genToken() {
+  const note = ($("#tokNote").value || "").trim();
+  const d = await tokenAction({ action: "add", note });
+  if (d) {
+    $("#tokNote").value = "";
+    const last = (d.tokens || [])[d.tokens.length - 1] || {};
+    toast("已生成 " + (last.mask || "新 key") + "，记得复制");
+  }
+}
+
+async function delToken(token) {
+  if (!confirm(`删除这个对外 key？\n\n${token}\n\n带它的客户端会立刻 401。`)) return;
+  await tokenAction({ action: "remove", token }, "已删除");
+}
+
+async function clearTokens() {
+  if (!confirm("清空全部对外 key？\n\n清空后 /v1 不再校验，任何人都能调。")) return;
+  await tokenAction({ action: "clear" }, "已清空，现在不校验");
+}
+
+/* ------------------------------------------------------------ 请求记录 */
+async function loadReqs() {
+  try {
+    const r = await fetch("/api/gateway/requests?n=300");
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "读取失败");
+    REQ_CACHE = d;
+    renderReqs(d);
+  } catch (e) {
+    $("#kpiReq").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
+function renderReqs(d) {
+  const t = d.totals || {};
+  const rate = t.cache_rate || 0;
+  const srate = t.success_rate || 0;
+  $("#kpiReq").innerHTML =
+    kpi("请求总数", t.requests || 0,
+        `流式 ${t.stream || 0} · 平均 ${t.avg_seconds || 0}s`, "acc") +
+    kpi("成功 / 失败", `${t.ok || 0} / ${t.failed || 0}`, `成功率 ${srate}%`,
+        srate >= 99 ? "ok" : srate >= 90 ? "warn" : "err") +
+    kpi("输入 tokens", fmtNum(t.prompt_tokens),
+        `其中缓存 ${fmtNum(t.cached_tokens)}`, "") +
+    kpi("输出 tokens", fmtNum(t.completion_tokens),
+        `合计 ${fmtNum(t.total_tokens)}`, "") +
+    kpi("缓存命中率", `${rate}%`,
+        t.prompt_tokens ? `${fmtNum(t.cached_tokens)} / ${fmtNum(t.prompt_tokens)}`
+                        : (t.no_usage ? "上游未返回用量" : "还没有用量数据"),
+        rate >= 50 ? "ok" : rate > 0 ? "warn" : "");
+
+  const models = d.by_model || [];
+  $("#modelWrap").innerHTML = models.length
+    ? `<table><thead><tr><th>模型</th><th>请求</th><th>输入</th><th>输出</th><th>缓存</th><th>缓存率</th></tr></thead>
+       <tbody>${models.map((m) => `<tr>
+        <td><code>${escapeHtml(m.model)}</code></td>
+        <td class="muted">${m.requests}</td>
+        <td class="muted">${fmtNum(m.prompt_tokens)}</td>
+        <td class="muted">${fmtNum(m.completion_tokens)}</td>
+        <td class="muted">${fmtNum(m.cached_tokens)}</td>
+        <td class="muted">${m.prompt_tokens ? Math.round((m.cached_tokens || 0) * 100 / m.prompt_tokens) : 0}%</td>
+      </tr>`).join("")}</tbody></table>`
+    : '<span class="muted">还没有请求</span>';
+
+  const sts = d.by_status || {};
+  const stKeys = Object.keys(sts);
+  $("#statusWrap").innerHTML = stKeys.length
+    ? `<table><thead><tr><th>状态码</th><th>次数</th></tr></thead><tbody>
+       ${stKeys.map((k) => `<tr><td>${
+         String(k) === "200" ? '<span class="badge ok">200</span>'
+           : String(k) === "-" ? '<span class="badge">-</span>'
+           : `<span class="badge err">${escapeHtml(k)}</span>`
+       }</td><td class="muted">${sts[k]}</td></tr>`).join("")}</tbody></table>`
+    : '<span class="muted">还没有请求</span>';
+
+  const rows = d.recent || [];
+  const ps = pageSlice(rows, "req");
+  $("#reqWrap").innerHTML = rows.length
+    ? `<table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>耗时</th>
+         <th>输入</th><th>输出</th><th>缓存</th><th>号池 key</th><th>说明</th></tr></thead>
+       <tbody>${ps.rows.map((r) => `<tr>
+        <td class="muted">${escapeHtml(r.at || "")}</td>
+        <td><code>${escapeHtml(r.model || "—")}</code>${r.stream ? ' <span class="badge">流</span>' : ""}</td>
+        <td>${r.ok ? `<span class="badge ok">${r.status}</span>` : `<span class="badge err">${escapeHtml(String(r.status || "—"))}</span>`}</td>
+        <td class="muted">${(r.seconds || 0).toFixed ? (r.seconds || 0).toFixed(2) : r.seconds}s</td>
+        <td class="muted">${fmtNum(r.prompt_tokens)}</td>
+        <td class="muted">${fmtNum(r.completion_tokens)}</td>
+        <td class="muted">${r.cached_tokens ? `<b>${fmtNum(r.cached_tokens)}</b>` : "—"}</td>
+        <td class="muted"><code>${escapeHtml(r.key || "—")}</code></td>
+        <td class="muted">${escapeHtml((r.err || "").slice(0, 60) || (r.has_usage ? "" : "无用量"))}</td>
+      </tr>`).join("")}</tbody></table>` + pagerBar(rows, "req")
+    : '<span class="muted">还没有请求记录</span>';
+}
+
+/* ------------------------------------------------------------ 事件 */
+async function doStop(body, label) {
+  try {
+    const r = await fetch("/api/stop", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "停止失败");
+    toast(d.stopped ? `${label}：已标记 ${d.stopped} 个任务停止` : "没有在跑的任务");
+  } catch (e) {
+    toast("停止失败：" + e.message);
+    $("#stopBtn").disabled = false;
+    $("#stopAll").disabled = false;
+  }
+}
+
+$("#stopBtn").addEventListener("click", () => {
+  $("#stopBtn").disabled = true;
+  doStop(currentBatch ? { batch: currentBatch } : { all: true }, "停止本批");
+});
+$("#stopAll").addEventListener("click", () => {
+  $("#stopBtn").disabled = true;
+  $("#stopAll").disabled = true;
+  doStop({ all: true }, "全部停止");
+});
+
+$("#renewNow").addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/renew", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ before: 6, days: 30 }),
+    });
+    const d = await r.json();
+    toast(d.started ? "续期已开始，稍后刷新查看" : (d.reason || "未启动"));
+    setTimeout(() => { loadStats(); loadKeys(); }, 3000);
+  } catch (e) { toast("触发失败：" + e.message); }
+});
+
+$("#captureCk").addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/capture-ck", { method: "POST" });
+    const d = await r.json();
+    toast(d.started ? "补存 ck 已开始（后台跑）" : "未启动");
+  } catch (e) { toast("触发失败：" + e.message); }
+});
+
+/* ------------------------------------------------------------ 导入导出 */
+function exportBundle(what, secrets) {
+  const url = `/api/export?what=${encodeURIComponent(what)}&secrets=${secrets ? 1 : 0}`;
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("已开始下载");
+}
+
+$("#expAll").addEventListener("click", () => exportBundle("all", true));
+$("#expKeys").addEventListener("click", () => exportBundle("keys", true));
+$("#expSafe").addEventListener("click", () => exportBundle("all", false));
+$("#impBtn").addEventListener("click", () => $("#impFile").click());
+
+$("#impFile").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  const out = $("#impOut");
+  if (!f) return;
+  out.textContent = "读取中…";
+  let bundle;
+  try {
+    bundle = JSON.parse(await f.text());
+  } catch (err) {
+    out.textContent = "不是合法 JSON：" + err.message;
+    return;
+  }
+  let pv;
+  try {
+    const r = await fetch("/api/import", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle, dry_run: true }),
+    });
+    pv = await r.json();
+  } catch (err) { out.textContent = "预览失败：" + err.message; return; }
+  if (!pv.ok) { out.textContent = "预览失败：" + (pv.error || "未知错误"); return; }
+  const s = pv.preview || {};
+  const mode = $("#impReplace").checked ? "replace" : "merge";
+  const go = confirm(
+    `即将导入：\n` +
+    `  账号 ${s.keys || 0} 个（含 ck ${s.with_ck || 0}，已关闭 ${s.disabled || 0}）\n` +
+    `  尝试记录 ${s.attempts || 0} 条 · 对外 key ${s.tokens || 0} 个\n` +
+    `  导出时间 ${s.exported_at || "-"} · 含密钥 ${s.secrets ? "是" : "否（脱敏）"}\n` +
+    `模式：${mode === "replace" ? "覆盖（整表替换）" : "合并（按邮箱去重）"}\n\n继续？`
+  );
+  if (!go) { out.textContent = "已取消"; return; }
+  out.textContent = "导入中…";
+  try {
+    const r = await fetch("/api/import", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle, mode }),
+    });
+    const d = await r.json();
+    if (!d.ok) { out.textContent = "导入失败：" + (d.error || "未知错误"); return; }
+    const k = d.keys || {}, st = d.stats || {}, g = (d.gateway || {}).tokens || {};
+    out.innerHTML = `导入完成（${d.mode}）：账号 新增 <b>${k.added ?? 0}</b> / 更新 <b>${k.updated ?? 0}</b>`
+      + ` / 跳过 ${k.skipped ?? 0}，共 ${k.total ?? "-"} 个；尝试记录 ${st.total ?? 0} 条；`
+      + `对外 key 新增 ${g.added ?? 0}`;
+    toast("导入完成");
+    loadStats();
+    loadKeys();
+  } catch (err) { out.textContent = "导入失败：" + err.message; }
+});
+
+$("#refreshStats").addEventListener("click", loadStats);
+$("#refreshKeys").addEventListener("click", loadKeys);
+$("#refreshApi").addEventListener("click", loadApi);
+$("#refreshReq").addEventListener("click", loadReqs);
+$("#genToken").addEventListener("click", genToken);
+$("#savePolicy").addEventListener("click", applyPolicy);
+$("#clearTokens").addEventListener("click", clearTokens);
+$("#keySearch").addEventListener("input", renderKeys);
+$("#copyAllKeys").addEventListener("click", () => {
+  if (!KEYS_CACHE.length) return toast("还没有密钥");
+  const live = KEYS_CACHE.filter((k) => !k.disabled);
+  if (!live.length) return toast("全部账号都已关闭");
+  copyText(live.map((k) => "sk-" + k.api_key).join("\n"));
+  const skipped = KEYS_CACHE.length - live.length;
+  toast(`已复制 ${live.length} 把${skipped ? `（跳过 ${skipped} 把已关闭）` : ""}`);
+});
+$("#go").addEventListener("click", start);
+$("#clearLog").addEventListener("click", () => ($("#log").innerHTML = ""));
+$("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent));
+
+/* ------------------------------------------------------------ boot */
+(async function boot() {
+  renderSteps([]);
+  try {
+    const r = await fetch("/api/health");
+    const d = await r.json();
+    $("#health").textContent = `注册机：在线 · node ${d.node ? "已就绪" : "缺失"} · 出口 ${d.egress || "-"}`;
+  } catch {
+    $("#health").textContent = "注册机：离线";
+  }
+  try {
+    const r2 = await fetch("/health");
+    const g = await r2.json();
+    $("#poolstat").textContent =
+      `号池：${g.available}/${g.keys} 可用 · 在飞 ${g.inflight} · 每 key ${g.limit_per_key} 并发`;
+  } catch {
+    $("#poolstat").textContent = "号池：离线";
+  }
+  loadAuthStatus();
+  setInterval(loadAuthStatus, 60000);
+  let saved = "reg";
+  try { saved = localStorage.getItem("tr.tab") || "reg"; } catch (e) {}
+  if (!document.getElementById("page-" + saved)) saved = "reg";
+  showTab(saved);
+
+  setInterval(() => {
+    const t = activeTab();
+    if (t === "stats") loadStats();
+    else if (t === "keys") loadKeys();
+    else if (t === "api") loadApi();
+  }, 15000);
+})();
+</script>
+</body>
+</html>

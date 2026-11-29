@@ -1,0 +1,7 @@
+# 运行时依赖（Dockerfile 里已经装好，这个文件给非 Docker 的 Linux 部署用）
+#   pip install -r requirements.txt
+#
+# 只有注册流程用得到：滑动验证码要解图片（numpy + Pillow），
+# cap.js 的 instrumentation 尾部要跑 node（不在 pip 里，见 README）。
+numpy>=1.24
+pillow>=10.0

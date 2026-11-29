@@ -1,0 +1,572 @@
+# TokenRouter 工具箱（注册机 + 号池网关，单端口）
+
+```
+app.py                    统一入口：一个端口同时提供注册机 UI 和 OpenAI 接口
+start_app.cmd             双击启动（端口 8090）
+
+tokenrouter_register.py   注册核心：temp-mail + go-captcha 滑动 + cap.js PoW/指纹 + emailRegister
+accounts.py               账号存储 + ck 复用 + 自动续 key
+tr_rotate.py              出口 IP 轮换：切 Clash 节点躲 IP 限流 + 限流记账
+clash_pipe.py             通过 mihomo 命名管道操作代理组（不走 TCP 端口）
+webui/
+  server.py               注册任务队列 / REST API / 自动换 IP 重试 / 续期线程 / 统计账本
+  index.html              注册 UI（四个 tab：注册 / 账号统计 / 已生成密钥 / OpenAI 接口）
+gateway/
+  server.py               号池：OpenAI 协议透传 + 每 key 10 并发 + 429 冷却 24h + 健康体检
+  mock_upstream.py        自测用假上游
+  test_gateway.py         并发/冷却自测
+  README.md               网关细节说明
+fix_keys.py               批量修 key 的「有效期 + IP 白名单」
+migrate_30d.py            把池内所有 key 一次性迁到「30 天 + 全放行」并补 ck
+salvage_key.py            补救：账号已注册但 key 没拿到，登录后补建
+probe_register.py         单步诊断注册链路（打印原始响应）
+probe_throttle.py         判定限流维度（IP 级 vs 验证码级）
+probe_ck.py               探测 ck 的真实寿命与鉴权组合
+probe_login.py            诊断单个账号的密码/验证码登录返回
+clash_scan_more.py        扫描全部节点，找出互不相同的出口 /24
+test_resume.py            断点续跑 / 停止 的单元测试（打桩，不联网）
+test_rotate_resume.py     伪造限流，验证「换 IP 只续跑、不重头来」
+egress_map.json           扫描结果：网段 → 可用节点
+keys.json                 号池 key、账号、ck
+stats.json                注册/续期统计账本
+ip_state.json             各出口网段的限流记账
+```
+
+## 启动
+
+```bat
+start_app.cmd
+:: 或
+set PROXY=http://127.0.0.1:7897
+python app.py 8090
+```
+
+| 路径 | 用途 |
+|---|---|
+| `http://127.0.0.1:8090/` | 注册机 UI（四个 tab） |
+| `http://127.0.0.1:8090/v1` | OpenAI 接口（base_url） |
+| `http://127.0.0.1:8090/pool` | 号池监控页 |
+| `http://127.0.0.1:8090/api/keys` | 已生成 key 列表 |
+| `http://127.0.0.1:8090/api/stats` | 账号统计（成功/失败总数、失败环节、最近尝试） |
+| `http://127.0.0.1:8090/api/openai` | OpenAI 接口信息（base_url、号池、模型数、每 key 状态） |
+| `http://127.0.0.1:8090/api/accounts` | 账号、剩余天数、ck 状态、续期策略 |
+| `http://127.0.0.1:8090/api/ip` | 当前出口 IP / 节点 / 限流记账 |
+
+管理接口（POST）：`/api/renew`（立即续期）、`/api/capture-ck`（补存 ck）、
+`/api/stop`（停止任务，body 支持 `{"id":…}` / `{"batch":…}` / `{"all":true}`）、
+`/admin/reload`（热加载 keys.json）、`/admin/cooldown {"seconds":0}`（清冷却）。
+
+注册机和号池共用一个端口，按路径分流：`/v1/*`、`/pool`、`/admin/*`、`/health` 归号池，其余归注册机。
+
+## Linux / Docker 部署
+
+代码只用 Python 标准库，加注册流程要的两个包（`numpy`、`Pillow`）和一个 `node` 可执行文件。
+
+### 一条命令起
+
+```bash
+mkdir -p data
+docker compose up -d --build
+docker compose logs -f
+```
+
+打开 `http://<服务端IP>:8090/`。数据全在 `./data`：
+
+```
+data/
+├── keys.json                 账号 + 密钥 + ck
+├── stats.json                注册/续期账本
+├── tokenrouter_key.json      最近一把 key
+├── ip_state.json             被封网段记账
+├── egress_map.json           节点 → 出口网段
+├── auth.json                 网页登录密码（PBKDF2 哈希）
+└── gateway/
+    ├── gateway_tokens.json   对外 key
+    ├── policy.json           模型白名单
+    ├── requests.jsonl        请求记录
+    └── pool_state.json       冷却状态
+```
+
+删容器不丢数据；换机器把整个 `data/` 复制过去就行（或页面上的「导出全部」）。
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | `8090` | 单端口，UI 和 `/v1` 共用 |
+| `HOST` | `0.0.0.0`（镜像内） | 容器里必须 0.0.0.0，否则宿主映射不进 |
+| `DATA_DIR` | `/data` | 数据目录，挂卷到这里 |
+| `PROXY` | 空 | 上游代理。留空直连；接了 mihomo 写 `http://mihomo:7890` |
+| `KEY_LIMIT` | `10` | 每个 key 的并发上限 |
+| `COOLDOWN` | `86400` | 429 / 额度耗尽的冷却秒数 |
+| `RENEW_BEFORE` / `RENEW_DAYS` | `6` / `30` | ck 只有 7 天，所以 6 天换一把 30 天的新 key |
+| `CLASH_API` | 空 | mihomo 控制端口；不设就不做换 IP |
+| `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
+
+改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
+
+### 出口 IP 轮换在 Linux 上怎么接
+
+Windows 上靠 Clash Verge 的命名管道，Linux 没有管道，改成 HTTP 控制端口。`clash_pipe.py` 自动分流：
+
+```bash
+# 没设 CLASH_API 且不在 Windows → 直接报「没有可用的 mihomo 控制端口」
+python clash_pipe.py ping
+```
+
+想启用，把 mihomo 一起起来（compose 里已经写好，默认 `profile: proxy` 不启动）：
+
+```bash
+mkdir -p mihomo
+# 把订阅生成的 config.yaml 放进去，确认有这两行：
+#   external-controller: 0.0.0.0:9090
+#   secret: set-your-secret
+docker compose --profile proxy up -d
+```
+
+再在 `.env` 里：
+
+```env
+PROXY=http://mihomo:7890
+CLASH_API=http://mihomo:9090
+CLASH_SECRET=set-your-secret
+```
+
+不接 mihomo 也能跑，只是注册时少一层 IP 轮换：`tr_rotate.rotate()` 会打一行
+`[ip] 没有可用的 mihomo 控制端口…跳过轮换` 然后继续，**号池网关完全不受影响**。
+
+**节点清单不再是写死的**。Windows 上那份 `BASE_NODES` 只是 Clash Verge 订阅的名字；
+容器里换成另一份订阅就对不上号。所以只要控制端口通，`tr_rotate.candidates()` 就向
+mihomo 现拉订阅里的真实节点列表 —— 订阅改了、重订了、换机场，轮换池自动跟着变，
+不用改代码。硬编码那份只在控制端口不通时兜底。`DIRECT`/`REJECT` 这类非落地节点
+自动过滤掉。
+
+组名也自动探测：默认找 `PROXY`（Clash 订阅最常见），没有就退回第一个 Selector，
+`CLASH_GROUP` 可以显式指定（指错了也会自己找回）。
+
+验证（用假 mihomo 跑过一遍，含中文 + emoji 节点名）：
+
+```
+组数: 4 | 当前用: PROXY
+节点 7 个, 当前 🇭🇰 香港-优质节点
+切到 🇯🇵 日本 01: 成功  [PROXY] 204
+rotate() → [ip] 切换节点 → 🇭🇰 香港-优质节点 → 209.87.94.87 可用
+CLASH_GROUP=不存在的组 → 实际用: PROXY
+```
+
+`/api/ip` 会带上 `node_count` 和 `nodes`，UI 的出口信息里能看到订阅里现在有哪些节点。
+
+### 不用 Docker（裸 Linux）
+
+```bash
+apt-get install -y python3 python3-pip nodejs
+pip install -r requirements.txt
+export DATA_DIR=$PWD/data PROXY=http://127.0.0.1:7897
+python3 app.py 8090
+```
+
+`node` 不能少：cap.js 的 instrumentation 尾部是一段 JS，`tokenrouter_register.py`
+会在临时目录写出来用 `node` 跑（找不到会抛「找不到 node 可执行文件」）。
+
+## 网站登录密码
+
+访问 8090 的网页要密码。存 `webui/auth.json`（PBKDF2-SHA256，26 万次迭代，**不存明文**）：
+
+```json
+{"hash":"pbkdf2_sha256$260000$<salt>$<b64>","secret":"<hex32>","updated_at":"2026-11-29T00:29:12"}
+```
+
+| 路径 | 是否要登录 |
+|---|---|
+| `/`、`/api/*` | **要**（未登录返回登录页 / `401 need_login`） |
+| `/api/login`、`/api/auth/status` | 不要（登录页本身要用） |
+| `/v1/*` | 不要，走**对外 key**（另一套鉴权） |
+| `/health`、`/pool`、`/admin/*` | 不要（本地运维接口） |
+
+- 会话：cookie `tr_session`，值 `过期时间戳.HMAC-SHA256`，密钥在 `auth.json` 的 `secret`；有效期 7 天，剩余不足 6 天自动续期，改密码不会让已登录的浏览器掉线（secret 不变）
+- 登录失败 5 次锁 60 秒（进程内计数），返回 `429`
+- 没有 `auth.json` 时**不校验**，页面顶部会显示黄色提示条 + 「设置密码」按钮
+- 页面右上角常驻「改密码 / 退出」
+- 接口：`POST /api/login {password}`、`POST /api/auth/logout`、`GET /api/auth/status`、`POST /api/password {old,new}`、`POST /api/password/clear {old}`
+
+改密码也可以直接在页面上点「改密码」；忘记密码就删掉 `webui/auth.json` 重启，恢复成不校验。
+
+## UI 四个 tab
+
+| tab | 内容 |
+|---|---|
+| **注册** | 参数表单（邮箱/密码/数量/中间延迟/永久/allow_ips）+ 执行进度 + 实时日志 |
+| **账号统计** | 注册总数、成功、失败、成功率、今日/24h、平均耗时、失败环节分布、失败原因 Top、账号资产、账号明细（可关闭/启用）、最近尝试 |
+| **已生成密钥** | 全部 key，支持搜索、单条复制、一键复制全部、关闭/启用、分页 |
+| **OpenAI 接口** | base_url、号池可用/在飞/限流、模型数、curl 与 openai SDK 示例、每 key 明细 |
+
+数量单批上限 **500**（`webui/server.py` 的 `MAX_BATCH`，超出按 500 排队）。批次进度条显示 `进度 完成/总数 · 成功 · 失败 · 剩余`，超过 60 条只渲染「运行中前后各 30 条」窗口，其余折叠，避免几百条 DOM 拖慢刷新。任务快照走 `GET /api/tasks?ids=a,b,c` 一次取回，不再逐个打 `/api/task`。
+
+### 分页
+
+「账号统计 → 账号明细」和「已生成密钥」两个表都带分页：`« ‹ 1/6 › »` + `10/20/50/100 每页`。
+页码状态存在前端 `PAGER` 对象里，15s 自动刷新不会跳回第一页；搜索时页码自动归 1。
+
+### 关闭 / 启用账号
+
+账号明细和密钥列表每行都有「关闭」按钮，调用 `POST /api/account/disable` `{email, disabled}`：
+
+- 关闭后：**不参与自动续期**（`is_due()` 直接返回 False）、**不进网关号池**（`gateway/server.py` 的 `load_keys()` 跳过 `disabled`）、不计入「待续期 / 7 天内到期」
+- 记录和 key 都留在 `keys.json`，加的是 `disabled: true` + `disabled_at`，随时点「启用」还原
+- 关闭/启用后立刻热加载号池（复用 `ON_KEY` 回调），`/api/openai` 的 `keys` 数当场变化
+
+典型用途：某个号 key 用不了（例如绑了 IP 白名单而出口对不上）又暂时不想处理，关掉它就不会占着号池、也不会每天触发一次续期扫描。
+
+### 导入 / 导出（迁移、备份、换机器）
+
+「账号统计 → 导入 / 导出」卡片，或者直接调接口：
+
+```bash
+# 含密钥：整个数据的备份（api_key + 密码 + ck 会话都在里面）
+curl -b cookie.txt -OJ 'http://127.0.0.1:8090/api/export?what=all&secrets=1'
+
+# 脱敏：只留账号骨架，给新机器补元信息
+curl -b cookie.txt -OJ 'http://127.0.0.1:8090/api/export?what=all&secrets=0'
+
+# 只导出 key
+curl -b cookie.txt -OJ 'http://127.0.0.1:8090/api/export?what=keys&secrets=1'
+
+# 导入（默认合并，按邮箱去重）
+curl -b cookie.txt -H 'Content-Type: application/json' \
+     -d "{\"bundle\": $(cat tokenrouter-all-*.json), \"mode\": \"merge\"}" \
+     http://127.0.0.1:8090/api/import
+```
+
+导出文件是一份自包含 JSON：
+
+```json
+{
+  "format": "tokenrouter-export", "version": 1,
+  "exported_at": "2026-11-29T14:07:46", "secrets": true,
+  "counts": {"keys": 310, "attempts": 412},
+  "keys": [{"email": "...", "api_key": "...", "ck": {...}, "disabled": false, ...}],
+  "stats": {"attempts": [...], "renew": {...}, "since": "..."},
+  "gateway": {"tokens": [...], "policy": {"free_only": true, "pattern": ["free"]}},
+  "ip_state": {"ips": {"183.87.152.0/24": {"until": 1795900000}}, "dead": {}},
+  "egress_map": {"183.87.152.0/24": ["🇭🇰 香港-优质节点"]}
+}
+```
+
+导入规则：
+
+| 行为 | 说明 |
+|---|---|
+| 去重键 | `email`，没有 email 时用 `api_key` |
+| `merge`（默认） | 已有的按字段合并，新的插到列表最前面 |
+| `replace` | 整表替换成文件里的内容（页面上勾「覆盖模式」） |
+| 幂等 | 同一份文件导两次，第二次全部 `skipped`（不会翻倍） |
+| **保留关闭状态** | 本地 `disabled` / `disabled_at` 不会被导入包冲掉 —— 否则一次导入把关掉的号重新放回号池 |
+| 脱敏包 | 只补元信息；`api_key` / `ck` 被删掉的记录不会覆盖本地已有的密钥 |
+| 记账 | `attempts` 按 `(ts, email, batch)` 去重后按时间排序，最多留 5000 条 |
+| 附带 | `ip_state` 合并（同一网段的封禁取并集）、`egress_map` 合并、对外 key 按 token 去重、模型策略直接覆盖 |
+
+导入完成后自动 `reload_pool` + `_load_tokens` + `load_policy`，不用重启。
+
+页面上的流程是「选文件 → 先预览（几个账号、几个带 ck、几条记录）→ 确认 → 导入」，预览走 `{"dry_run": true}`。
+
+**导出文件等于账号凭据**：里面有 `api_key`、账号密码和 `ck`（7 天有效的控制台会话），别随手发聊天软件。
+
+### 中间延迟
+
+批量注册时，第 2 个账号起先随机等 `[最小, 最大]` 秒再开跑（表单默认 15~30s，两个都填 0 = 不等待）。
+延迟只发生在**同一个批次内部**，且是"上一个跑完 → 再等 N 秒 → 下一个开始"。
+任务快照里带 `gap`（本任务分配到的间隔）和 `waiting`（当前剩余秒数），前端据此显示倒计时。
+
+### 统计账本
+
+`stats.json` 记录每次注册尝试：`{ts, at, batch, seq, email, ok, stage, error, seconds, gap, token_id, key_mask}`，
+保留最近 5000 条。`/api/stats` 在此基础上汇总。续期次数（成功/失败）也记在同一文件里。
+注册成功或续期成功后会自动热加载号池（`ON_KEY` / `ON_RENEW` 回调），新 key 立即生效。
+
+## 停止任务
+
+三个按钮/接口，语义都是「打标记」，worker 在下一个检查点生效：
+
+| 操作 | 接口 | 作用 |
+|---|---|---|
+| 停止本批 | `POST /api/stop {"batch":"b…"}` | 当前批次的运行中 + 排队中的任务全停 |
+| 全部停止 | `POST /api/stop {"all":true}` | 所有未结束的任务 |
+| 单个 | `POST /api/stop {"id":"t…"}` | 只停一个 |
+
+- 排队中被停的：直接标 `stopped`，**不计入统计**
+- 运行中被停的：抛 `Cancelled`，记一条 `cancelled: true`，**不算成功也不算失败**，统计页单独计数
+- 检查点：每个环节开始前（准备邮箱 / 发验证码 / 等验证码 / cap / 注册 / 建会话 / 建 key）、
+  间隔等待中每秒、找节点的循环里。实测停止延迟 **1~10s**（最坏情况是正在解 cap 或正在探测出口）
+- 停完照例 `restore_home` 回香港节点，号池不受影响
+
+## 换 IP 不重头来（断点续跑）
+
+每个任务有一个 `ctx`，存已通过的环节：
+
+```
+ctx = {email, code, jwt, uid}
+```
+
+被 IP 限流时 worker 换节点，然后带着 ctx 重进 `do_one`，逐段判断：
+
+| 已有什么 | 跳过的环节 | 重新做的 |
+|---|---|---|
+| `email` | 新建邮箱 | 发码、收码 |
+| `email + code` | 新建邮箱、发码、收码 | **cap（token 可能一次性）、注册** |
+| `email + jwt` | 邮箱、发码、收码、cap、注册 | 控制台会话、建 key、验证 |
+
+进度条也会保留上一轮 `ok` 的环节（`_reset_steps(keep_ok=True)`），并标成「复用」。
+日志会明确写：`该出口被限流，换 IP 后继续（复用 code）` /
+`复用上一轮已收到的验证码 123456，跳过发码 / 收码`。
+
+两个离线测试：
+
+```bash
+python test_resume.py           # 断点续跑 / 停止 的单元测试（全打桩）
+python test_rotate_resume.py    # 伪造一次限流，验证「只换 IP、不重头来」
+```
+
+## 对外 key（下游调用鉴权）
+
+`/v1/*` 默认不校验（本地自用）。在 **OpenAI 接口 → 对外 key** 卡片点「生成新 key」就开启鉴权：
+
+- 存 `gateway/gateway_tokens.json`：`{"tokens":[{"token","note","created_at","uses","last_used"}]}`
+- 调用方带 `Authorization: Bearer <key>`（也接受 `x-api-key`），错/缺一律 `401 invalid gateway token`
+- 支持多个 key（给不同客户端分别发，方便单独吊销），删掉最后一个就恢复「不校验」
+- 每次成功鉴权会累加 `uses` 和 `last_used`，UI 里能看到哪个客户端在用
+- 老的 `GATEWAY_TOKEN` 环境变量仍兼容（逗号分隔），但**文件优先**
+- 接口：`GET/POST /api/gateway/token`（`{action: add|remove|clear, note?, token?}`）、`/admin/tokens`
+
+## 模型白名单（只放 free）
+
+默认**只放行名字里带 `free` 的模型**，其余一律拒绝。161 个上游模型里当前只有 2 个符合：
+
+```
+deepseek/deepseek-v4.1-flash-1017-free
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+```
+
+拦截发生在 `_proxy` 里**取 key 之前**，所以被拒的请求不消耗号池、不占并发：
+
+```
+非 free 模型 -> 403 {"error":{"code":"model_not_allowed","message":"model 'openai/gpt-5.2' is not allowed: this gateway only serves free models"}}
+free 模型    -> 200（正常返回，usage 照常记账）
+```
+
+`/v1/models` 也会被裁成只剩放行的模型（客户端下拉里就只有这 2 个）。为了能改写响应体，转发时固定带 `Accept-Encoding: identity`，避免上游 gzip 后解析不了。
+
+配置在 `gateway/policy.json`，改完立即生效，不用重启：
+
+```json
+{"free_only": true, "pattern": ["free"]}
+```
+
+- `free_only`：`true` 开白名单，`false` 全放开
+- `pattern`：关键词数组（子串匹配，不区分大小写），比如加 `["free","flash"]` 连 flash 一起放
+- 环境变量 `FREE_ONLY=0` 可在没有配置文件时默认放开
+- 接口：`GET/POST /api/gateway/policy {free_only, pattern}`（UI 上就是「模型策略」卡片）、`/admin/policy`
+
+## 请求记录（用量 / 缓存 / 成败）
+
+每次 `/v1` 调用都记一条，写 `gateway/requests.jsonl`（追加），内存保留最近 500 条，重启回读最后 5000 行重建聚合：
+
+| 字段 | 说明 |
+|---|---|
+| `model` / `path` / `status` / `ok` | 模型、路径、HTTP 状态、成功与否 |
+| `stream` / `seconds` | 是否流式、耗时 |
+| `prompt_tokens` / `completion_tokens` / `total_tokens` | 上游 `usage` |
+| `cached_tokens` | 缓存命中量，兼容三种写法：`prompt_tokens_details.cached_tokens`（OpenAI）、`prompt_cache_hit_tokens`（DeepSeek）、`cache_read_input_tokens`（Anthropic） |
+| `key` | 这次用的号池 key（掩码） |
+| `err` | 失败原因（`pool exhausted` / `invalid gateway token` / 上游报错） |
+
+**缓存命中率** = `cached_tokens / prompt_tokens`，按总量和按模型各算一份。
+
+流式请求会自动补 `stream_options.include_usage=true`（客户端已带就不动），否则 SSE 里没有 usage 可抓；`_pipe_stream` 边转发边从 `data:` 帧里抠最后一个非空 usage。
+
+被对外 key 挡掉的 401 也会记录，方便查客户端配错。
+
+接口：`GET /api/gateway/requests?n=300`、`/admin/requests`。UI 上分 KPI（请求/成功失败/输入/输出/缓存率）、按模型、按状态码、最近请求（可翻页）。
+
+### 缓存字段归一化（下游显示缓存为 0 的原因）
+
+上游是 vLLM/DeepSeek 风格，**根本不返回** OpenAI 的 `prompt_tokens_details`（实测是 `null`）：
+
+```json
+"usage": {
+  "prompt_tokens": 4433,
+  "prompt_cache_hit_tokens": 4352,     // 命中在这里
+  "prompt_cache_miss_tokens": 81,
+  "prompt_tokens_details": null         // OpenAI 客户端读这个 → 读不到 → 显示 0
+}
+```
+
+Cherry Studio / OpenWebUI / LobeChat 等只认 `prompt_tokens_details.cached_tokens`，所以直连时「缓存命中率」永远是 0%，而网关自己的台账（`parse_usage` 有兜底分支）却能算出真实命中率。
+
+网关在转发前把两套字段补全（`normalize_usage`），缺哪边补哪边：
+
+- **非流式**：`fix_json_body` 解析响应体 → 补字段 → 重新序列化。没有 `"usage"` 字样或非 JSON 的原样返回
+- **流式**：`_pipe_stream` 按行重组 SSE，命中 `"usage"` 的 `data:` 帧重写后再发，`[DONE]` 与注释行不变
+
+补完的效果（第 2 次同 prompt）：
+
+```json
+"usage": {
+  "prompt_tokens": 4433,
+  "completion_tokens": 8,
+  "total_tokens": 4441,
+  "prompt_cache_hit_tokens": 4352,
+  "prompt_cache_miss_tokens": 81,
+  "prompt_tokens_details": {"cached_tokens": 4352}
+}
+```
+
+反向也补：上游若只给 OpenAI 字段，会补出 `prompt_cache_hit_tokens` 并算出 `prompt_cache_miss_tokens`，DeepSeek 原生客户端同样能读。
+
+## 号池规则
+
+- 每 key 最多 **10 并发**（`KEY_LIMIT`），按在飞请求数最少挑 key
+- **429 → 该 key 冷却 86400s**，请求自动换 key 重试
+- `insufficient_user_quota` / `ip_not_allowed` 默认也冷却（`COOLDOWN_CODES`）
+- 后台每 10 分钟体检一次 `/v1/models`：业务级失败冷却 30 分钟；**传输层故障（SSL EOF/超时）不冷却**，只记日志
+- 冷却状态写 `gateway/pool_state.json`，重启继续生效
+- 全池不可用 → 立即 `429` + `Retry-After`，不阻塞客户端
+- 管理接口：`POST /admin/reload`（热加载 keys.json）、`POST /admin/cooldown {"seconds":0}`（清冷却）
+
+## key 有效期、白名单与自动续期
+
+后端策略实测（三条互斥）：
+
+| allow_ips | expired_time | 结果 |
+|---|---|---|
+| 空 | `now+30d` | **全放行，30 天**（默认走这条） |
+| 含 `/24` 或更窄 | `-1` | 永久，但只放行那几个网段 |
+| `0.0.0.0/1,128.0.0.0/1` | 被压成 `now+30d` | 等效全放行，仍只能 30 天 |
+
+`0.0.0.0/0`、`/8`、单个 `/1` 会被直接拒绝（`Only keys with an IP allowlist whose rules are all /24 or narrower can be set to never expire`）。
+
+**所以「全放行」和「永久」不能兼得**，池内统一取「全放行 + 30 天」。
+
+一次性迁移（会把所有 key 改成 30 天 + 不绑 IP，并顺手补 ck）：
+
+```bash
+python migrate_30d.py --dry    # 先看要改哪些
+python migrate_30d.py          # 执行，可断点续跑
+```
+
+老 token 会撞上「30 天从**创建时刻**起算」的上限（`now+30d > created_at+30d`），
+脚本会自动改成「新建一把 key + 删掉旧的」，拿满 30 天。
+
+### 自动续期（不用邮箱的关键）
+
+平台给每个账号存了一份 **ck**（控制台会话：JWT + session cookie），续期时直接复用，不再走邮箱验证码。
+
+实测寿命决定了续期周期：
+
+| 凭证 | 寿命 |
+|---|---|
+| ck 里的 JWT | **7 天**（`exp - iat` 精确 604800s，且无法续期） |
+| 光靠 session cookie | 无效（401，必须配 JWT） |
+| temp-mail 免费版邮件 | **1 天**（[官方说明](https://temp-mail.io/help/emails/how-long-does-temp-mail-last)） |
+
+所以「等 key 快到期（29 天后）再续」是走不通的 —— 那时 ck 和邮箱都没了。
+正确做法：**每 6 天用 ck 换一把新的 30 天 key**，周期压在 JWT 寿命内，形成不断链的循环。
+
+```
+RENEW_BEFORE=6       # 剩 ≤6 天就续（必须 <7）
+RENEW_DAYS=30        # 新 key 的有效期
+RENEW_INTERVAL=7200  # 每 2 小时扫一次
+```
+
+续期成功后会删掉账号下的旧 token，避免堆积。
+
+```bash
+python accounts.py status     # 每个账号 key/ck 剩余天数
+python accounts.py renew      # 手动跑一轮续期
+python accounts.py capture     # 给老账号补存 ck
+```
+
+## 出口 IP 轮换（关键机制）
+
+后端对**账号相关操作**按 IP 记账，跟验证码对错无关：
+
+| 触发点 | 报错 |
+|---|---|
+| `mutationSendEmailVerificationCode` | `Too many accounts attempted from this IP, try again later` |
+| `emailRegister` / `builderLogin` | `Too many verification attempts, try again later` |
+
+实测判据：拿**新邮箱 + 故意错误的验证码**打 `emailRegister`，如果返回的还是 `Too many verification attempts`，说明是 IP 闸门而不是码错了。
+
+所以每个落地 IP 能开的号有限，必须轮换。`tr_rotate.py` 负责：
+
+1. 经 mihomo 命名管道（`\\.\pipe\verge-mihomo-production-*`）切换 Clash 节点；
+2. 探测新出口 IP，把被限流的 `/24` 记进 `ip_state.json`，冷却 6 小时内不再选；
+3. 注册/续期任务开跑前 `ensure_clean()`，被限流就换；跑完 `restore_home()` 回到
+   `🇭🇰 香港-优质节点`（老 key 的白名单都覆盖它，号池不会因为换 IP 掉线）。
+
+### 找节点为什么要「带记忆」
+
+早期版本每个任务结束都回香港，而香港一旦在封禁期（6 小时），下一个任务又得从头扫一遍 ——
+一次扫 3~4 分钟，10 个账号就是半小时纯浪费。现在的四条规则：
+
+| 规则 | 作用 |
+|---|---|
+| 家节点被封就**不回归** | 保持刚验证好的出口，不在「回去→再出来」之间来回折腾 |
+| 队列里还有任务就**不回归** | 整个批次待在同一个出口，只有批次收尾才回家 |
+| 按 `egress_map.json` 的已知映射**先跳过被封段** | CF-443 / CF-2053 / 电信私优 / 移动私优 都在 `107.172.55.0/24`，不用一个个切过去才发现 |
+| 探测不到的节点记 `dead` **1 小时** | 美国-1 那种挂掉的节点，第一次 10s，之后直接跳过 |
+
+扫节点时会顺手把 `node → /24` 写回 `egress_map.json`（`_remember`），越跑越准。
+探测也从「3 轮 × 3 站点 × 12s」改成「1 轮 × 2 站点 × 5s」——死节点从 95s 降到 10s。
+
+实测效果：
+
+```
+第1次 rotate（边跑边学）  13.3s   → 日本-1
+第2次 rotate              1.8s   → 日本-2
+第3次 rotate              2.3s   → 日本-1
+（改造前：210s，且每个账号都重来一次）
+```
+
+2 个账号的批次现在 **79 秒**跑完，之前是 3~4 分钟/个。
+
+```bash
+python tr_rotate.py status     # 当前节点 / 出口 / 各段限流状态
+python tr_rotate.py rotate     # 手动换到一个干净落地
+python tr_rotate.py clear      # 清空限流记账
+python clash_pipe.py groups    # 列出代理组
+python clash_pipe.py ls PROXY  # 列出 PROXY 组所有节点
+```
+
+实测可用的独立落地：扫一遍 55 个节点就拿到 **30 个互不相同的 /24**（美国/日本/新加坡/德国/香港/台湾/韩国/法国/荷兰/意大利…），
+结果落在 `egress_map.json`，`tr_rotate` 启动时自动合并，轮换池变成 35 个节点。
+
+```bash
+python clash_scan_more.py 55   # 扫描节点，扩充 egress_map.json
+```
+
+多网段的意义：账号相关操作的限流是**按 IP 记**的，一个网段能开的号/能登录的次数有限。
+实测同一网段连续登录 4–5 个账号后就会触发 `Too many verification attempts`，换网段立刻恢复。
+另外 `mutationSendEmailVerificationCode` 和 `builderLogin` 是两个独立计数器 ——
+出现过「发码成功但登录被拒」的组合。
+
+## 容错
+
+- `Console.call` / `http()` 传输层失败自动重试 3 次，仍失败抛 `TransportError`
+- worker 对 `TransportError` 整体重试 2 次，**不切节点**（抖动不是被封）
+- 「控制台会话 → 建 key → 验证」单独重试：账号已经建好了，不能因为一次断流白扔
+- 体检遇到传输层故障、或 403 `Forbidden`（出口 IP 不在白名单）**都不冷却 key**，只记日志
+- 真的白扔了（账号在但 key 没拿到）用 `python salvage_key.py <email>` 补建
+
+## 已知状态
+
+- 账号池 57 个 key：56 个在用（30 天 + 全放行 + 带 ck），1 个已关闭
+  （`rpw5d0117v@ruutukf.com`，永久 + 三网段 + 无 ck，邮箱验证码被限流打不动，先在 UI 里关掉了）
+- 网关号池 = 56 把（关闭的不进池）；所有 key 余额 `$0.00`：`/v1/models` 正常（161 个模型），
+  `/v1/chat/completions` 会 `403 insufficient_user_quota`
+- 邮箱验证码有三条限流：按邮箱（实测 15 封/天后锁，换 IP 和换 purpose 都无效）、
+  按 IP 的账号配额、按 IP 的验证次数
+- 单号耗时实测 **45–90s**（含换 IP），cap.js PoW 占 8–18s 是大头；
+  同一出口被限流时靠断点续跑只换 IP、不重头来，额外开销约 5s
+- 一个网段大约能开 **5~6 个号**，之后会在 `register` 处撞 `Too many verification attempts`
+- 风险提示：ck 链条一旦断掉（服务停摆 >7 天），续期就只能靠邮箱，而 temp-mail 免费版邮件只存 1 天。
+  要长期稳定，建议改用能长期收信的信箱注册。

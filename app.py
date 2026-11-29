@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TokenRouter 一体化服务 —— 注册机 + 号池网关，同一个端口
+
+  python app.py                 # http://127.0.0.1:8090
+  python app.py 9000
+
+同一端口上的路径分工
+  /                      注册机 UI（网页）
+  /api/register          发起注册任务        POST
+  /api/task?id=          轮询任务            GET
+  /api/keys              已生成 key 列表      GET
+  /api/stats             账号统计            GET
+  /api/openai            OpenAI 接口/号池信息 GET
+  /api/accounts          账号与续期           GET
+  /api/health            注册机后端健康       GET
+  ------------------------------------------------------------------
+  /v1/*                  OpenAI 协议（号池）  GET/POST
+  /pool                  号池监控页           GET
+  /admin/pool            池状态 JSON          GET
+  /admin/cooldown        手动解除/设置冷却     POST
+  /admin/reload          热加载 keys.json     POST
+  /health                号池健康             GET
+
+环境变量
+  PORT=8090  HOST=127.0.0.1
+  PROXY=           上游代理（key 带 allow_ips 时必须与白名单同出口）
+  KEY_LIMIT=10  COOLDOWN=86400  GATEWAY_TOKEN=
+  KEYS_FILE=keys.json  STATE_FILE=gateway/pool_state.json
+"""
+import importlib.util
+import os
+import sys
+import threading
+import urllib.parse
+from http.server import ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, rel))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+web = _load("tr_webui", os.path.join("webui", "server.py"))
+gw = _load("tr_gateway", os.path.join("gateway", "server.py"))
+
+GW_PATHS = {"/pool", "/health", "/healthz", "/admin/pool"}
+
+
+class UnifiedHandler(web.Handler, gw.Handler):
+    """注册机 UI/API 与号池 OpenAI 接口共用一套 Handler，按路径分流。
+
+    两个 Handler 都有 _json，签名不同：
+      webui : _json(obj, code=200)
+      gateway: _json(code, obj, extra=None)
+    这里按第一个参数类型分派，避免 MRO 串味。
+    """
+
+    protocol_version = "HTTP/1.1"
+    server_version = "TRUnified/1.0"
+
+    def _json(self, *a, **kw):
+        if a and isinstance(a[0], int):
+            return gw.Handler._json(self, *a, **kw)
+        return web.Handler._json(self, *a, **kw)
+
+    def _is_gateway(self, path, method):
+        if path.startswith("/v1/"):
+            return True
+        if path in GW_PATHS or path.startswith("/admin/"):
+            return True
+        return False
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if self._is_gateway(path, "GET"):
+            return gw.Handler.do_GET(self)
+        return web.Handler.do_GET(self)
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if self._is_gateway(path, "POST"):
+            return gw.Handler.do_POST(self)
+        return web.Handler.do_POST(self)
+
+    def do_OPTIONS(self):
+        # 预检直接放过（本地服务，允许浏览器跨域调 /v1）
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8090"))
+    host = os.environ.get("HOST", "127.0.0.1")
+
+    threading.Thread(target=web.worker, daemon=True).start()
+    gw.start_health_loop(gw.POOL)
+
+    # 续期/新注册后热加载号池，新 key 立刻可用
+    web.ON_RENEW.append(lambda: gw.reload_pool(gw.POOL))
+    web.ON_KEY.append(lambda: gw.reload_pool(gw.POOL))
+    web.start_renew_loop()
+
+    srv = ThreadingHTTPServer((host, port), UnifiedHandler)
+    srv.daemon_threads = True
+
+    pool = gw.POOL
+    print(f"[*] 一体化服务启动: http://{host}:{port}", flush=True)
+    print(f"    注册机 UI      http://{host}:{port}/", flush=True)
+    print(f"    OpenAI 接口    http://{host}:{port}/v1   (base_url)", flush=True)
+    print(f"    号池监控页     http://{host}:{port}/pool", flush=True)
+    print(f"[*] 号池 {len(pool.states)} 个 key · 每 key {gw.KEY_LIMIT} 并发 · "
+          f"429 冷却 {gw.COOLDOWN}s · 上游 {gw.UPSTREAM}"
+          f"{' · 代理 ' + gw.PROXY if gw.PROXY else ''}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[*] 已停止", flush=True)
+
+
+if __name__ == "__main__":
+    main()

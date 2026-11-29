@@ -1,0 +1,45 @@
+# 构建上下文里只放运行时需要的文件。
+# 这个目录里堆了不少临时探测脚本，全发过去会让 build 慢好几倍。
+*
+!app.py
+!accounts.py
+!tokenrouter_register.py
+!tr_rotate.py
+!clash_pipe.py
+!backfill_stats.py
+!gateway
+!gateway/**
+!webui
+!webui/**
+!README.md
+!requirements.txt
+
+# 数据、缓存、日志一律不进镜像
+**/__pycache__
+**/*.pyc
+data/
+keys.json
+stats.json
+stats.json.bak
+tokenrouter_key.json
+ip_state.json
+egress_map.json
+
+# 凭据和运行态：绝不能被 COPY 进镜像
+webui/auth.json
+gateway/gateway_tokens.json
+gateway/policy.json
+gateway/requests.jsonl
+gateway/pool_state.json
+
+# 测试/模拟脚本，不进生产镜像
+gateway/mock_upstream.py
+gateway/test_gateway.py
+gateway/start_gateway.cmd
+gateway/README.md
+_start_gw.bat
+
+*.log
+*.err
+*.prev
+*.tmp

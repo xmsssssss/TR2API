@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""账号存储 + 会话复用 + 自动续 key。
+
+存储分层（都在 keys.json 里）
+  keys[]      当前在用的 key（号池只读这个）
+  history[]   已被替换掉的旧 key，留档
+  每条记录带 ck：{jwt, user_id, cookies, saved_at} —— 控制台会话，JWT 约 7 天有效
+
+续期逻辑
+  key 30 天到期前 N 天，用 ck 免验证码登录 → 新建一把 30 天 key（全放行）
+  → 新记录进 keys[]，旧记录挪进 history[] 并标记 superseded
+
+ck 失效时的兜底：走邮箱验证码（temp-mail 邮箱地址本身就是长期凭证）
+"""
+import base64
+import importlib.util
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# DATA_DIR 让容器里能把数据单独挂一个卷（代码只读，数据可写）
+DATA_DIR = os.environ.get("DATA_DIR") or HERE
+KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
+
+spec = importlib.util.spec_from_file_location("tr", os.path.join(HERE, "tokenrouter_register.py"))
+tr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tr)
+
+spec_r = importlib.util.spec_from_file_location("rot", os.path.join(HERE, "tr_rotate.py"))
+rot = importlib.util.module_from_spec(spec_r)
+spec_r.loader.exec_module(rot)
+
+DEFAULT_DAYS = 30
+# ck（控制台会话）的 JWT 只有 7 天，过了就必须重新过邮箱验证码。
+# 而 temp-mail 免费版邮件只存 1 天 —— 所以「等 key 快到期再续」根本等不到 ck。
+# 正确做法：把续期周期压到 ck 寿命以内，每 6 天用 ck 换一把新的 30 天 key。
+DEFAULT_BEFORE = 6
+DAY = 86400
+
+
+# ------------------------------------------------------------------ 存储
+def load_all():
+    try:
+        with open(KEYS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    if not isinstance(d.get("keys"), list):
+        d["keys"] = []
+    if not isinstance(d.get("history"), list):
+        d["history"] = []
+    return d
+
+
+def save_all(d):
+    tmp = KEYS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, KEYS_FILE)
+
+
+# ------------------------------------------------------------------ 关闭 / 启用
+def is_disabled(rec):
+    return bool((rec or {}).get("disabled"))
+
+
+def set_disabled(email, on=True):
+    """关闭或启用一个账号。关闭后：不参与续期扫描、不进网关号池、不进"待续期"统计。
+    记录本身留在 keys.json 里（key 也留着），随时可以再启用。返回命中的条数。"""
+    d = load_all()
+    hit = 0
+    for rec in d["keys"]:
+        if (rec.get("email") or "").lower() == (email or "").lower():
+            if on:
+                rec["disabled"] = True
+                rec["disabled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            else:
+                rec.pop("disabled", None)
+                rec.pop("disabled_at", None)
+            hit += 1
+    if hit:
+        save_all(d)
+    return hit
+
+
+def disabled_emails():
+    return {(r.get("email") or "").lower() for r in load_all()["keys"] if is_disabled(r)}
+
+
+# ------------------------------------------------------------------ 时间
+def expires_at(rec):
+    """记录的到期时间戳。expired_time=-1 视为永久，返回 0。"""
+    for k in ("expires_at", "expired_time"):
+        v = rec.get(k)
+        if isinstance(v, int):
+            return 0 if v == -1 else v
+    return 0
+
+
+def days_left(rec):
+    e = expires_at(rec)
+    if e == 0:
+        return None          # 永久
+    return (e - time.time()) / DAY
+
+
+def ck_exp(rec):
+    """ck 里 JWT 的过期时间戳（0 = 没有 ck）。"""
+    try:
+        p = (rec.get("ck") or {}).get("jwt")
+        if not p:
+            return 0
+        body = p.split(".")[1]
+        body += "=" * (-len(body) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(body)).get("exp") or 0)
+    except Exception:
+        return 0
+
+
+def ck_days_left(rec):
+    e = ck_exp(rec)
+    return None if not e else (e - time.time()) / DAY
+
+
+def is_due(rec, before_days=DEFAULT_BEFORE):
+    """key 剩余天数 或 ck 剩余天数 任一低于阈值就该续（ck 先死，所以通常由 ck 触发）。"""
+    if is_disabled(rec):
+        return False
+    lefts = [x for x in (days_left(rec), ck_days_left(rec)) if x is not None]
+    if not lefts:
+        return False
+    return min(lefts) <= before_days
+
+
+# ------------------------------------------------------------------ 会话
+def _ck_valid(rec):
+    ck = rec.get("ck") or {}
+    return bool(ck.get("jwt")) and tr.Console.ck_alive(ck)
+
+
+def login_by_code(email, log=print):
+    """邮箱验证码登录（ck 失效时的兜底）。"""
+    seen = {m.get("id") for m in tr.mailbox_messages(email)}
+    r = tr.send_email_code(email, "LOGIN")
+    if not (r.get("data") or {}).get("mutationSendEmailVerificationCode"):
+        msg = ((r.get("errors") or [{}])[0].get("message") or str(r))[:160]
+        raise RuntimeError(f"发码失败：{msg}")
+    log(f"    已发登录验证码到 {email}，等邮件…")
+    code, _ = tr.wait_code(email, seen, timeout=180)
+    if not code:
+        raise RuntimeError("180s 内没收到验证码（邮箱可能已被回收）")
+    lr = tr.gql('mutation($a:String,$v:String){builderLogin(loginMethod:EMAIL_CODE,account:$a,'
+                'verificationCode:$v){result status data}}', {"a": email, "v": code})
+    d = ((lr.get("data") or {}).get("builderLogin") or {}).get("data") or {}
+    if not d.get("token"):
+        msg = ((lr.get("errors") or [{}])[0].get("message") or str(lr))[:160]
+        raise RuntimeError(f"登录失败：{msg}")
+    con = tr.Console()
+    auth, sess = con.login(d["token"], d.get("userId") or "")
+    return con, auth, sess, d["token"]
+
+
+def session_for(rec, log=print):
+    """拿一个可用的控制台会话，优先用 ck，不行再走邮箱验证码。成功会刷新 rec['ck']。"""
+    if _ck_valid(rec):
+        try:
+            con = tr.Console()
+            auth = con.load_ck(rec["ck"])
+            st, lst = con.call("GET", f"{tr.BACKEND}/api/token/?p=1&size=100", auth=auth)
+            if lst.get("success"):
+                log("    用 ck 复用会话成功")
+                return con, auth
+            log(f"    ck 失效（{lst.get('message') or st}），改走邮箱验证码")
+        except Exception as e:
+            log(f"    ck 复用异常（{e}），改走邮箱验证码")
+
+    con, auth, sess, jwt = login_by_code(rec["email"], log=log)
+    rec["ck"] = con.dump_ck(jwt, sess["id"])
+    log(f"    验证码登录成功，已刷新 ck（控制台 id={sess['id']}）")
+    return con, auth
+
+
+# ------------------------------------------------------------------ 续期
+def renew_one(rec, days=DEFAULT_DAYS, log=print, label=None, delete_old=True):
+    """给这个账号新建一把 key，返回新记录。旧 key 可选删除（避免 token 堆积）。"""
+    log(f"  账号 {rec['email']}")
+    con, auth = session_for(rec, log=log)
+    k = con.create_key(auth, permanent=False, days=days,
+                       name=f"auto-{time.strftime('%Y%m%d-%H%M')}")
+    ok, n = tr.verify_key(k["key"])
+    log(f"    新 key token#{k['id']} 到期 {time.strftime('%Y-%m-%d', time.localtime(k['_expired_time']))}"
+        f" · /v1/models {'OK ' + str(n) if ok else 'FAIL'}")
+    if delete_old and rec.get("token_id"):
+        try:
+            dok, dr = con.delete_key(auth, rec["token_id"])
+            log(f"    旧 key token#{rec['token_id']} {'已删除' if dok else '删除失败（留着等它自己过期）'}")
+        except Exception as e:
+            log(f"    旧 key 删除异常：{e}")
+    new = {
+        "label": label or rec.get("label") or "webui",
+        "email": rec["email"],
+        "password": rec.get("password") or "Tr0ub4dor&3xyz",
+        "token_id": k["id"],
+        "api_key": k["key"],
+        "expired_time": k["_expired_time"],
+        "expires_at": k["_expired_time"],
+        "permanent": False,
+        "allow_ips": k.get("_allow_ips") or "",
+        "verified": ok,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "ck": rec.get("ck"),
+        "renewed_from": rec.get("token_id"),
+    }
+    return new
+
+
+def renew_due(before_days=DEFAULT_BEFORE, days=DEFAULT_DAYS, log=print, dry=False):
+    """扫一遍，把快到期的账号续上。返回 (续了几个, 失败列表)。"""
+    d = load_all()
+    renewed, failed = 0, []
+    for rec in list(d["keys"]):
+        if is_disabled(rec):
+            log(f"[-] {rec['email']} 已关闭，跳过续期")
+            continue
+        if not is_due(rec, before_days):
+            continue
+        kl, cl = days_left(rec), ck_days_left(rec)
+        ktxt = "永久" if kl is None else f"{kl:.1f} 天"
+        ctxt = "无" if cl is None else f"{cl:.1f} 天"
+        log(f"[*] {rec['email']} key 剩 {ktxt} / ck 剩 {ctxt}，开始续期")
+        if dry:
+            log("    （dry-run，不实际创建）")
+            continue
+        try:
+            ip, seg, _ = rot.ensure_clean(log=log)
+            log(f"    出口 {ip or '?'}")
+            new = renew_one(rec, days=days, log=log)
+            d["keys"].remove(rec)
+            rec["superseded"] = True
+            rec["superseded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            rec["replaced_by"] = new["token_id"]
+            d["history"].insert(0, rec)
+            d["keys"].append(new)
+            save_all(d)
+            renewed += 1
+        except Exception as e:
+            msg = str(e)
+            log(f"    [x] 续期失败：{msg}")
+            if rot.is_throttle_error(msg):
+                rot.mark_throttled(seg, msg)
+                rot.rotate(log=log)
+            failed.append({"email": rec["email"], "error": msg})
+        time.sleep(1.5)
+    return renewed, failed
+
+
+def capture_ck(log=print):
+    """给还没有 ck 的账号补一份会话（趁邮箱还活着）。"""
+    d = load_all()
+    done, failed = 0, []
+    for rec in d["keys"]:
+        if is_disabled(rec):
+            continue
+        if _ck_valid(rec):
+            continue
+        log(f"[*] 补 ck: {rec['email']}")
+        try:
+            rot.ensure_clean(log=log)
+            con, auth = session_for(rec, log=log)
+            save_all(d)
+            done += 1
+        except Exception as e:
+            log(f"    [x] {e}")
+            failed.append({"email": rec["email"], "error": str(e)})
+        time.sleep(1.5)
+    return done, failed
+
+
+def summary():
+    d = load_all()
+    out = []
+    for rec in d["keys"]:
+        left = days_left(rec)
+        ckleft = ck_days_left(rec)
+        out.append({
+            "email": rec["email"],
+            "label": rec.get("label"),
+            "token_id": rec.get("token_id"),
+            "key_mask": (rec.get("api_key") or "")[:6] + "…" + (rec.get("api_key") or "")[-4:],
+            "expires_at": expires_at(rec),
+            "days_left": None if left is None else round(left, 2),
+            "ck_days_left": None if ckleft is None else round(ckleft, 2),
+            "has_ck": _ck_valid(rec),
+            "ck_saved_at": (rec.get("ck") or {}).get("saved_at"),
+            "due": is_due(rec),
+            "disabled": is_disabled(rec),
+            "disabled_at": rec.get("disabled_at"),
+        })
+    return {"keys": out, "history": len(d.get("history") or []),
+            "disabled": sum(1 for k in out if k["disabled"]),
+            "before_days": DEFAULT_BEFORE, "days": DEFAULT_DAYS}
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(summary(), ensure_ascii=False, indent=2))
+    elif cmd == "capture":
+        print(capture_ck())
+    elif cmd == "renew":
+        print(renew_due())
+    else:
+        print(__doc__)

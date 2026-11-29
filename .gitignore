@@ -1,0 +1,43 @@
+# 默认全部忽略，只放行交付物。
+# 这个目录里混着大量一次性探测脚本和真实账号数据（keys.json 含 api_key / 密码 / ck），
+# 用黑名单迟早漏，所以反过来写：没被显式放行的都不进仓库。
+/*
+!/.gitignore
+!/.dockerignore
+!/Dockerfile
+!/docker-compose.yml
+!/requirements.txt
+!/README.md
+
+# --- 后端核心 ---
+!/app.py
+!/accounts.py
+!/tokenrouter_register.py
+!/tr_rotate.py
+!/clash_pipe.py
+!/backfill_stats.py
+
+# --- 号池网关 ---
+!/gateway/
+/gateway/*
+!/gateway/server.py
+!/gateway/README.md
+
+# --- 注册机 UI ---
+!/webui/
+/webui/*
+!/webui/server.py
+!/webui/auth.py
+!/webui/transfer.py
+!/webui/index.html
+!/webui/login.html
+
+# 运行时杂项（保险）
+__pycache__/
+*.pyc
+*.log
+*.err
+*.prev
+*.tmp
+.DS_Store
+Thumbs.db

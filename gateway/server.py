@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TokenRouter 号池网关 —— 对外 OpenAI 兼容协议
+
+  python gateway/server.py                 # http://127.0.0.1:8800
+  python gateway/server.py 9000
+
+特性
+  · /v1/* 全量透传（chat/completions、models、embeddings、responses…），支持 SSE 流式
+  · 号池调度：每个 key 最多 10 并发（可配），按「在飞请求数最少」挑选
+  · 命中 429 → 该 key 自动冷却 24h（可配），请求立刻换下一个 key 重试
+  · 冷却状态落盘 gateway/pool_state.json，重启后继续生效
+  · /admin/pool 查看池状态，/admin/cooldown 手动解除或设置冷却，/pool 简易监控页
+  · 可选 GATEWAY_TOKEN 校验下游调用方
+
+环境变量
+  PORT=8800  HOST=127.0.0.1  UPSTREAM=https://api.tokenrouter.com
+  KEY_LIMIT=10  COOLDOWN=86400  GATEWAY_TOKEN=  KEYS_FILE=../keys.json
+  COOLDOWN_CODES=429,insufficient_user_quota
+"""
+import collections
+import http.client
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DATA_DIR = os.environ.get("DATA_DIR") or ROOT
+GW_DATA = os.path.join(DATA_DIR, "gateway")
+try:
+    os.makedirs(GW_DATA, exist_ok=True)
+except Exception:
+    pass
+
+PORT = int(os.environ.get("PORT", "8800"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+UPSTREAM = os.environ.get("UPSTREAM", "https://api.tokenrouter.com").rstrip("/")
+KEY_LIMIT = int(os.environ.get("KEY_LIMIT", "10"))
+COOLDOWN = int(os.environ.get("COOLDOWN", str(24 * 3600)))
+GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").strip()
+PROXY = os.environ.get("PROXY", "").strip()  # 例如 http://127.0.0.1:7897；留空=直连
+KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
+STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(GW_DATA, "pool_state.json")
+TOKENS_FILE = os.environ.get("TOKENS_FILE") or os.path.join(GW_DATA, "gateway_tokens.json")
+REQ_FILE = os.environ.get("REQ_FILE") or os.path.join(GW_DATA, "requests.jsonl")
+POLICY_FILE = os.environ.get("POLICY_FILE") or os.path.join(GW_DATA, "policy.json")
+COOLDOWN_CODES = [c.strip().lower() for c in
+                  os.environ.get("COOLDOWN_CODES",
+                                 "429,insufficient_user_quota,ip_not_allowed").split(",") if c.strip()]
+HEALTH_INTERVAL = int(os.environ.get("HEALTH_INTERVAL", "600"))
+PROBE_COOLDOWN = int(os.environ.get("PROBE_COOLDOWN", "1800"))
+# IP 类拒绝（出口段被上游封）通常换个出口就好了，不用按 24h 冷却
+SHORT_COOLDOWN = int(os.environ.get("SHORT_COOLDOWN", "600"))
+IP_COOLDOWN_MARKERS = ("ip_not_allowed", "ip not allowed", "forbidden")
+
+HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+               "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
+
+
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+
+# ------------------------------------------------------------------ 对外 key
+# 下游调用 /v1/* 时要带的 key。空列表 = 不校验（任何人可调）。
+TOKENS = []          # [{"token","note","created_at","uses","last_used"}]
+_tok_lock = threading.Lock()
+_tok_dirty = False   # uses/last_used 变了还没落盘
+
+
+def _now_str():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def mask_token(tok):
+    tok = tok or ""
+    return tok if len(tok) <= 12 else tok[:8] + "…" + tok[-4:]
+
+
+def _load_tokens():
+    global TOKENS
+    items = []
+    try:
+        with open(TOKENS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        items = d.get("tokens") if isinstance(d, dict) else d
+    except Exception:
+        items = []
+    out = []
+    for t in items or []:
+        if isinstance(t, str) and t.strip():
+            out.append({"token": t.strip(), "note": "", "created_at": _now_str(),
+                        "uses": 0, "last_used": None})
+        elif isinstance(t, dict) and (t.get("token") or "").strip():
+            out.append({"token": t["token"].strip(), "note": t.get("note") or "",
+                        "created_at": t.get("created_at") or _now_str(),
+                        "uses": int(t.get("uses") or 0), "last_used": t.get("last_used")})
+    if not out and GATEWAY_TOKEN:          # 兼容老的 GATEWAY_TOKEN 环境变量（逗号分隔）
+        for x in GATEWAY_TOKEN.split(","):
+            x = x.strip()
+            if x:
+                out.append({"token": x, "note": "env", "created_at": _now_str(),
+                            "uses": 0, "last_used": None})
+    TOKENS = out
+    return TOKENS
+
+
+def _save_tokens():
+    tmp = TOKENS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tokens": TOKENS}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, TOKENS_FILE)
+    except Exception as e:
+        log("[!] 写 %s 失败: %s" % (TOKENS_FILE, e))
+
+
+def gen_token(prefix="sk-tr"):
+    return f"{prefix}-{secrets.token_urlsafe(32)}"
+
+
+def add_token(note="", token="", save=True):
+    token = (token or "").strip() or gen_token()
+    with _tok_lock:
+        if any(t["token"] == token for t in TOKENS):
+            raise ValueError("这个 key 已经存在")
+        rec = {"token": token, "note": note or "", "created_at": _now_str(),
+               "uses": 0, "last_used": None}
+        TOKENS.append(rec)
+        if save:
+            _save_tokens()
+        return dict(rec)
+
+
+def remove_token(token):
+    with _tok_lock:
+        n = len(TOKENS)
+        TOKENS[:] = [t for t in TOKENS if t["token"] != token]
+        hit = n - len(TOKENS)
+        if hit:
+            _save_tokens()
+        return hit
+
+
+def clear_tokens():
+    with _tok_lock:
+        n = len(TOKENS)
+        TOKENS[:] = []
+        _save_tokens()
+        return n
+
+
+def token_ok(tok):
+    """没配置 key 时放行（本地自用）；配置了就必须带对。"""
+    global _tok_dirty
+    if not TOKENS:
+        return True
+    tok = (tok or "").strip()
+    if not tok:
+        return False
+    with _tok_lock:
+        for t in TOKENS:
+            if secrets.compare_digest(t["token"], tok):
+                t["uses"] = int(t.get("uses") or 0) + 1
+                t["last_used"] = _now_str()
+                _tok_dirty = True
+                return True
+    return False
+
+
+def tokens_public():
+    """读取列表；顺便把攒下的 uses 落盘（鉴权时不写盘，避免每个请求都动文件）。"""
+    global _tok_dirty
+    with _tok_lock:
+        if _tok_dirty:
+            try:
+                _save_tokens()
+            except Exception:
+                pass
+            _tok_dirty = False
+        return {
+            "enabled": bool(TOKENS),
+            "count": len(TOKENS),
+            "tokens": [{"token": t["token"], "mask": mask_token(t["token"]),
+                        "note": t.get("note") or "", "created_at": t.get("created_at"),
+                        "uses": int(t.get("uses") or 0), "last_used": t.get("last_used")}
+                       for t in TOKENS],
+        }
+
+
+# ------------------------------------------------------------------ 请求记录
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens")
+
+
+def _blank_agg():
+    return {"requests": 0, "ok": 0, "failed": 0, "stream": 0, "no_usage": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            "cached_tokens": 0, "seconds": 0.0}
+
+
+class ReqLog:
+    """每次 /v1 调用的记录：模型、状态、耗时、prompt/completion token、缓存命中。"""
+
+    def __init__(self, path=REQ_FILE, mem=500):
+        self.path = path
+        self.rows = collections.deque(maxlen=mem)
+        self.lock = threading.Lock()
+        self.agg = _blank_agg()
+        self.by_model = {}
+        self.by_status = {}
+        self.started = time.time()
+
+    # --- 累加
+    @staticmethod
+    def _acc(a, rec):
+        a["requests"] += 1
+        a["ok" if rec.get("ok") else "failed"] += 1
+        if rec.get("stream"):
+            a["stream"] += 1
+        for f in USAGE_FIELDS:
+            a[f] += int(rec.get(f) or 0)
+        if not rec.get("has_usage"):
+            a["no_usage"] += 1
+        a["seconds"] += float(rec.get("seconds") or 0)
+
+    def add(self, rec):
+        rec.setdefault("ts", time.time())
+        if not rec.get("at"):
+            rec["at"] = time.strftime("%H:%M:%S", time.localtime(rec["ts"]))
+        with self.lock:
+            self.rows.append(rec)
+            self._acc(self.agg, rec)
+            m = rec.get("model") or "-"
+            bm = self.by_model.setdefault(m, _blank_agg())
+            self._acc(bm, rec)
+            s = str(rec.get("status") or "-")
+            self.by_status[s] = self.by_status.get(s, 0) + 1
+        try:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def load_history(self, max_lines=5000):
+        """重启后把落盘的记录读回来重建聚合（只读最后 max_lines 行）。"""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                lines = f.readlines()[-max_lines:]
+        except Exception:
+            return 0
+        n = 0
+        for ln in lines:
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            with self.lock:
+                self.rows.append(rec)
+                self._acc(self.agg, rec)
+                bm = self.by_model.setdefault(rec.get("model") or "-", _blank_agg())
+                self._acc(bm, rec)
+                s = str(rec.get("status") or "-")
+                self.by_status[s] = self.by_status.get(s, 0) + 1
+            n += 1
+        return n
+
+    def summary(self, recent=100):
+        with self.lock:
+            a = dict(self.agg)
+            by_model = [{"model": k, **dict(v)} for k, v in
+                        sorted(self.by_model.items(), key=lambda x: -x[1]["requests"])]
+            by_status = dict(sorted(self.by_status.items(), key=lambda x: -x[1]))
+            rows = list(self.rows)[-recent:][::-1]
+        a["success_rate"] = round(a["ok"] * 100.0 / a["requests"], 1) if a["requests"] else 0.0
+        a["cache_rate"] = round(a["cached_tokens"] * 100.0 / a["prompt_tokens"], 1) \
+            if a["prompt_tokens"] else 0.0
+        a["avg_seconds"] = round(a["seconds"] / a["requests"], 2) if a["requests"] else 0.0
+        return {"ok": True, "totals": a, "by_model": by_model, "by_status": by_status,
+                "recent": rows, "since": self.started, "file": self.path}
+
+
+REQLOG = ReqLog()
+
+
+def parse_usage(j):
+    """从上游响应体里取用量。兼容 OpenAI / DeepSeek / Anthropic 三种缓存字段。"""
+    if not isinstance(j, dict):
+        return None
+    u = j.get("usage")
+    if not isinstance(u, dict):
+        u = (j.get("response") or {}).get("usage") if isinstance(j.get("response"), dict) else None
+    if not isinstance(u, dict):
+        return None
+    out = {
+        "prompt_tokens": int(u.get("prompt_tokens") or u.get("input_tokens") or 0),
+        "completion_tokens": int(u.get("completion_tokens") or u.get("output_tokens") or 0),
+        "total_tokens": int(u.get("total_tokens") or 0),
+        "cached_tokens": 0,
+    }
+    details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+    if isinstance(details, dict):
+        out["cached_tokens"] = int(details.get("cached_tokens") or 0)
+    if not out["cached_tokens"]:
+        out["cached_tokens"] = int(u.get("prompt_cache_hit_tokens")
+                                   or u.get("cache_read_input_tokens") or 0)
+    if not out["total_tokens"]:
+        out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
+    return out
+
+
+def normalize_usage(j):
+    """把 usage 里的缓存字段补成两套都有，返回是否改动过。
+
+    上游（vLLM / DeepSeek）给的是 prompt_cache_hit_tokens，
+    而 OpenAI 兼容客户端只认 prompt_tokens_details.cached_tokens —— 不补的话
+    下游永远显示「缓存 0」。反向也补一遍，DeepSeek 原生客户端同样能读。
+    """
+    if not isinstance(j, dict):
+        return False
+    u = j.get("usage")
+    if not isinstance(u, dict) and isinstance(j.get("response"), dict):
+        u = j["response"].get("usage")
+    if not isinstance(u, dict):
+        return False
+    changed = False
+    d = u.get("prompt_tokens_details")
+    if not isinstance(d, dict):
+        d = {}
+        u["prompt_tokens_details"] = d
+        changed = True
+    hit = d.get("cached_tokens")
+    if hit is None:
+        hit = u.get("prompt_cache_hit_tokens")
+        if hit is None:
+            hit = u.get("cache_read_input_tokens")
+        d["cached_tokens"] = int(hit or 0)
+        changed = True
+    hit = int(hit or 0)
+    if "prompt_cache_hit_tokens" not in u:
+        u["prompt_cache_hit_tokens"] = hit
+        if u.get("prompt_tokens"):
+            u["prompt_cache_miss_tokens"] = max(0, int(u["prompt_tokens"]) - hit)
+        changed = True
+    return changed
+
+
+def fix_json_body(raw):
+    """非流式 JSON 响应：补完 usage 再转发。解析不了就原样返回。"""
+    if not raw or b'"usage"' not in raw:
+        return raw
+    try:
+        j = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return raw
+    if not normalize_usage(j):
+        return raw
+    return json.dumps(j, ensure_ascii=False).encode("utf-8")
+
+
+def fix_sse_line(line):
+    """SSE 单行：data: {...} 里补 usage 字段。返回 (新行, usage或None)。"""
+    s = line.strip()
+    if not s.startswith(b"data:") or b'"usage"' not in s:
+        return line, None
+    payload = s[5:].strip()
+    if not payload or payload == b"[DONE]":
+        return line, None
+    try:
+        j = json.loads(payload.decode("utf-8", "replace"))
+    except Exception:
+        return line, None
+    u = parse_usage(j)
+    if not normalize_usage(j):
+        return line, u
+    return b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"), u
+
+
+def inject_usage(body):
+    """流式请求自动补 stream_options.include_usage，否则拿不到 token 用量。"""
+    if not body:
+        return body, None
+    try:
+        j = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body, None
+    if not isinstance(j, dict) or not j.get("stream"):
+        return body, j
+    so = j.get("stream_options")
+    if isinstance(so, dict) and so.get("include_usage"):
+        return body, j
+    j["stream_options"] = {**(so if isinstance(so, dict) else {}), "include_usage": True}
+    return json.dumps(j, ensure_ascii=False).encode("utf-8"), j
+
+
+# ------------------------------------------------------------------ 模型策略
+# 默认只放行名字里带 "free" 的模型，其余一律 403（不消耗号池、不占并发）。
+_policy = {"free_only": True, "pattern": ["free"]}
+
+
+def load_policy():
+    """gateway/policy.json：{"free_only": true, "pattern": ["free"]}"""
+    global _policy
+    d = {}
+    try:
+        with open(POLICY_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    fo = d.get("free_only")
+    if fo is None:
+        env = os.environ.get("FREE_ONLY", "").strip().lower()
+        fo = env not in ("0", "false", "no", "off")
+    pat = d.get("pattern")
+    if isinstance(pat, str):
+        pat = pat.split(",")
+    if not isinstance(pat, list) or not pat:
+        pat = ["free"]
+    pats = [str(p).strip().lower() for p in pat if str(p).strip()]
+    _policy = {"free_only": bool(fo), "pattern": pats or ["free"]}
+    return _policy
+
+
+def policy():
+    return _policy
+
+
+def save_policy(free_only=None, pattern=None):
+    d = dict(_policy)
+    if free_only is not None:
+        d["free_only"] = bool(free_only)
+    if pattern is not None:
+        if isinstance(pattern, str):
+            pattern = pattern.split(",")
+        d["pattern"] = [str(p).strip().lower() for p in pattern if str(p).strip()] or ["free"]
+    try:
+        with open(POLICY_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log(f"[!] 写 {POLICY_FILE} 失败: {e}")
+    return load_policy()
+
+
+def is_free_model(name):
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    return any(p in n for p in _policy["pattern"])
+
+
+def filter_models(raw):
+    """把 /v1/models 的响应裁成只剩放行的模型。"""
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return raw
+    items = d.get("data")
+    if not isinstance(items, list):
+        return raw
+    d["data"] = [m for m in items
+                 if isinstance(m, dict) and is_free_model(m.get("id") or m.get("name"))]
+    return json.dumps(d, ensure_ascii=False).encode("utf-8")
+
+
+def model_denied(name):
+    return {"error": {
+        "message": (f"model {name!r} is not allowed: this gateway only serves "
+                    f"{'/'.join(_policy['pattern'])} models"),
+        "type": "invalid_request_error",
+        "code": "model_not_allowed",
+    }}
+
+
+def make_conn(scheme, host, port, timeout=600):
+    """建上游连接；配了 PROXY 就走 CONNECT 隧道。"""
+    if PROXY:
+        u = urllib.parse.urlsplit(PROXY if "://" in PROXY else "http://" + PROXY)
+        phost, pport = u.hostname, u.port or 8080
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        c = cls(phost, pport, timeout=timeout)
+        c.set_tunnel(host, port)
+        return c
+    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    return cls(host, port, timeout=timeout)
+
+
+def probe_key(st, path="/v1/models", timeout=15):
+    """打一次上游 /v1/models，返回 (ok, reason, is_transport_error)。
+
+    is_transport_error=True 表示本地网络/代理层的问题（SSL EOF、超时、连接重置），
+    跟 key 本身无关，调用方不应该据此冷却 key。
+    """
+    parsed = urllib.parse.urlsplit(UPSTREAM)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    last_net = None
+    for attempt in range(2):
+        conn = None
+        try:
+            conn = make_conn(parsed.scheme, host, port, timeout=timeout)
+            conn.request("GET", prefix + path, headers={"Authorization": f"Bearer {st.key}",
+                                                        "Accept": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                return True, "", False
+            reason = f"probe HTTP {resp.status}"
+            try:
+                j = json.loads(raw.decode())
+                err = j.get("error") or {}
+                reason = err.get("message") or err.get("code") or reason
+            except Exception:
+                pass
+            return False, reason, False
+        except Exception as e:
+            last_net = f"probe error: {e}"
+            if attempt == 0:
+                time.sleep(1.5)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return False, last_net or "probe error", True
+
+
+# 这些原因不该把 key 打进冷却：换节点导致的出口 IP 不在白名单里，属于环境问题
+NO_COOLDOWN_MARKERS = ("forbidden", "ip_not_allowed", "ip not allowed")
+
+
+def _should_cool(reason):
+    r = (reason or "").lower()
+    return not any(m in r for m in NO_COOLDOWN_MARKERS)
+
+
+def cool_seconds(code, reason):
+    """IP 类拒绝只冷却 SHORT_COOLDOWN，其余用默认值（24h）。"""
+    blob = f"{code or ''} {reason or ''}".lower()
+    if any(m in blob for m in IP_COOLDOWN_MARKERS):
+        return SHORT_COOLDOWN
+    return None
+
+
+def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
+    """定期体检：不可用的 key 冷却一段时间，出口恢复后自动放回池子。
+
+    传输层故障（SSL EOF / 超时 / 连接重置）和「出口 IP 不在白名单」都不冷却 key ——
+    那通常是代理换节点，冷却了只会误伤整个池子。
+    """
+    if first:
+        time.sleep(1.0)
+    while True:
+        for s in list(pool.states):
+            if s.cooling() and s.cool_until - time.time() > interval:
+                continue
+            ok, reason, is_net = probe_key(s)
+            if ok:
+                if s.cooling():
+                    with pool.cond:
+                        s.cool_until = 0.0
+                        s.last_error = ""
+                        pool.cond.notify_all()
+                    pool._save_state()
+                    log(f"key {s.masked} 体检通过，已放回池子")
+            elif is_net:
+                log(f"key {s.masked} 体检遇到网络故障（不冷却）：{reason}")
+            elif not _should_cool(reason):
+                log(f"key {s.masked} 体检被拒（不冷却，多半是出口 IP 不在白名单）：{reason}")
+            else:
+                pool.cooldown(s, reason, PROBE_COOLDOWN)
+        time.sleep(interval)
+
+
+def reload_pool(pool=None):
+    """按 keys.json 重建池子，保留已有 key 的冷却/统计状态。"""
+    pool = pool or POOL
+    keys = load_keys(KEYS_FILE)
+    if not keys:
+        return 0
+    with pool.cond:
+        old = {s.key: s for s in pool.states}
+        new = []
+        for k in keys:
+            new.append(old.get(k) or KeyState(k, pool.limit))
+        pool.states = new
+        pool.cond.notify_all()
+    return len(keys)
+
+
+def start_health_loop(pool):
+    t = threading.Thread(target=health_loop, args=(pool,), daemon=True)
+    t.start()
+    return t
+
+
+# ------------------------------------------------------------------ 号池
+class NoKeyAvailable(RuntimeError):
+    def __init__(self, msg, retry_after=60):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+class KeyState:
+    def __init__(self, key, limit=KEY_LIMIT):
+        self.key = key
+        self.limit = limit
+        self.sem = threading.Semaphore(limit)
+        self.inflight = 0
+        self.lock = threading.Lock()
+        self.cool_until = 0.0
+        self.cooldown_count = 0
+        self.requests = 0
+        self.errors = 0
+        self.last_error = ""
+        self.last_used = 0.0
+
+    @property
+    def masked(self):
+        k = self.key
+        return k[:6] + "…" + k[-4:] if len(k) > 12 else k
+
+    def cooling(self, now=None):
+        return self.cool_until > (now or time.time())
+
+    def snapshot(self):
+        now = time.time()
+        return {
+            "key": self.masked,
+            "limit": self.limit,
+            "inflight": self.inflight,
+            "cooling": self.cooling(now),
+            "cooldown_left": max(0, int(self.cool_until - now)),
+            "cooldown_count": self.cooldown_count,
+            "requests": self.requests,
+            "errors": self.errors,
+            "last_error": self.last_error,
+            "last_used": int(self.last_used) if self.last_used else 0,
+        }
+
+
+class Pool:
+    def __init__(self, keys, limit=KEY_LIMIT, cooldown=COOLDOWN):
+        self.limit = limit
+        self.cooldown_secs = cooldown
+        self.states = [KeyState(k, limit) for k in keys]
+        self.cond = threading.Condition()
+        self.total = 0
+        self.ok = 0
+        self.rate_limited = 0
+        self.failed = 0
+        self._load_state()
+
+    # --- 状态持久化
+    def _load_state(self):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            return
+        now = time.time()
+        for s in self.states:
+            rec = (d.get("keys") or {}).get(s.key)
+            if not rec:
+                continue
+            until = float(rec.get("cool_until") or 0)
+            if until > now:
+                s.cool_until = until
+            s.cooldown_count = int(rec.get("cooldown_count") or 0)
+            s.last_error = rec.get("last_error") or ""
+        log(f"载入冷却状态：{sum(1 for s in self.states if s.cooling())} 个 key 仍在冷却")
+
+    def _save_state(self):
+        d = {"saved_at": int(time.time()), "keys": {}}
+        for s in self.states:
+            if s.cooldown_count or s.cool_until:
+                d["keys"][s.key] = {
+                    "cool_until": s.cool_until,
+                    "cooldown_count": s.cooldown_count,
+                    "last_error": s.last_error,
+                }
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            log("状态落盘失败:", e)
+
+    # --- 调度
+    def acquire(self, timeout=120.0):
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                now = time.time()
+                avail = [s for s in self.states if not s.cooling(now)]
+                if not avail:
+                    # 全部冷却：只有在很快恢复（≤5s）时才等一下，否则立刻 429
+                    wait = min(s.cool_until for s in self.states) - now
+                    if wait <= 5 and time.time() < deadline:
+                        self.cond.wait(max(wait, 0.05) + 0.02)
+                        continue
+                    raise NoKeyAvailable(f"所有 key 均在冷却中，{int(max(wait, 0))}s 后恢复",
+                                         retry_after=max(1, int(wait)))
+                for s in sorted(avail, key=lambda x: (x.inflight, x.requests)):
+                    if s.sem.acquire(blocking=False):
+                        with s.lock:
+                            s.inflight += 1
+                            s.requests += 1
+                            s.last_used = time.time()
+                        return s
+                if time.time() >= deadline:
+                    raise NoKeyAvailable("所有 key 并发已满", retry_after=5)
+                self.cond.wait(0.05)
+
+    def release(self, s):
+        try:
+            s.sem.release()
+        except Exception:
+            pass
+        with self.cond:
+            with s.lock:
+                s.inflight = max(0, s.inflight - 1)
+            self.cond.notify_all()
+
+    def cooldown(self, s, reason, seconds=None):
+        seconds = self.cooldown_secs if seconds is None else seconds
+        with self.cond:
+            s.cool_until = max(s.cool_until, time.time() + seconds)
+            s.cooldown_count += 1
+            s.last_error = reason
+            s.errors += 1
+            self.cond.notify_all()
+        self._save_state()
+        log(f"key {s.masked} 进入冷却 {seconds}s（{reason}）")
+
+    def mark_error(self, s, reason):
+        with s.lock:
+            s.errors += 1
+            s.last_error = reason
+
+    def stats(self):
+        now = time.time()
+        return {
+            "keys": len(self.states),
+            "limit_per_key": self.limit,
+            "cooldown_seconds": self.cooldown_secs,
+            "available": sum(1 for s in self.states if not s.cooling(now)),
+            "cooling": sum(1 for s in self.states if s.cooling(now)),
+            "inflight": sum(s.inflight for s in self.states),
+            "total_requests": self.total,
+            "ok": self.ok,
+            "rate_limited": self.rate_limited,
+            "failed": self.failed,
+            "pool": [s.snapshot() for s in self.states],
+        }
+
+
+def load_keys(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception as e:
+        log("读取 key 文件失败:", e)
+        return []
+    items = d.get("keys") if isinstance(d, dict) else d
+    out = []
+    for it in items or []:
+        if isinstance(it, str) and it.strip():
+            out.append(it.strip())
+        elif isinstance(it, dict):
+            if it.get("disabled"):
+                continue          # 账号在 webui 里被关闭 → 不进号池
+            k = (it.get("api_key") or it.get("key") or "").strip()
+            if k:
+                out.append(k)
+    return out
+
+
+POOL = Pool(load_keys(KEYS_FILE))
+_load_tokens()
+load_policy()
+_REQ_HISTORY = REQLOG.load_history()
+
+
+# ------------------------------------------------------------------ 网关
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "TRPoolGateway/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # --- 小工具
+    def _json(self, code, obj, extra=None):
+        raw = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _err(self, code, message, etype="invalid_request_error", extra=None):
+        self._json(code, {"error": {"message": message, "type": etype, "code": code}}, extra)
+
+    def _authorized(self):
+        auth = self.headers.get("Authorization") or ""
+        tok = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
+        if not tok:
+            tok = (self.headers.get("x-api-key") or "").strip()
+        return token_ok(tok)
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    # --- 路由
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/health", "/healthz"):
+            st = POOL.stats()
+            return self._json(200, {
+                "ok": True, "upstream": UPSTREAM, "keys": st["keys"],
+                "limit_per_key": st["limit_per_key"], "cooldown_seconds": st["cooldown_seconds"],
+                "available": st["available"], "cooling": st["cooling"], "inflight": st["inflight"],
+                "total_requests": st["total_requests"], "ok_requests": st["ok"],
+                "rate_limited": st["rate_limited"], "failed": st["failed"],
+            })
+        if path == "/admin/pool":
+            return self._json(200, POOL.stats())
+        if path == "/admin/tokens":
+            return self._json(200, tokens_public())
+        if path == "/admin/policy":
+            return self._json(200, {"ok": True, **policy()})
+        if path == "/admin/requests":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                n = max(1, min(500, int((qs.get("n") or ["100"])[0])))
+            except Exception:
+                n = 100
+            return self._json(200, REQLOG.summary(recent=n))
+        if path == "/pool":
+            return self._pool_page()
+        if path.startswith("/v1/"):
+            if not self._authorized():
+                self._log_auth_fail(path)
+                return self._err(401, "invalid gateway token", "authentication_error")
+            return self._proxy("GET", path, b"")
+        return self._err(404, f"unknown path {path}")
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        body = self._read_body()
+        if path == "/admin/cooldown":
+            return self._admin_cooldown(body)
+        if path == "/admin/reload":
+            return self._admin_reload()
+        if path == "/admin/tokens":
+            return self._admin_tokens(body)
+        if path == "/admin/policy":
+            return self._admin_policy(body)
+        if path.startswith("/v1/"):
+            if not self._authorized():
+                self._log_auth_fail(path, body)
+                return self._err(401, "invalid gateway token", "authentication_error")
+            return self._proxy("POST", path, body)
+        return self._err(404, f"unknown path {path}")
+
+    def _log_auth_fail(self, path, body=b""):
+        """被对外 key 挡掉的请求也记一笔，方便排查客户端配错。"""
+        model = ""
+        try:
+            j = json.loads(body.decode("utf-8")) if body else {}
+            if isinstance(j, dict):
+                model = str(j.get("model") or "")
+        except Exception:
+            pass
+        REQLOG.add({"path": path, "model": model, "status": 401, "ok": False,
+                    "stream": False, "seconds": 0, "has_usage": False,
+                    "err": "invalid gateway token", "key": "",
+                    "client": self.client_address[0] if self.client_address else ""})
+
+    # --- 管理接口
+    def _admin_cooldown(self, body):
+        try:
+            d = json.loads(body.decode() or "{}")
+        except Exception:
+            d = {}
+        target = (d.get("key") or "").strip()
+        secs = int(d.get("seconds", 0))
+        hit = None
+        for s in POOL.states:
+            if target and (target == s.key or target == s.masked):
+                hit = s
+                break
+        if target and hit is None:
+            return self._json(404, {"ok": False, "error": "key not found"})
+        targets = [hit] if hit else POOL.states
+        for s in targets:
+            if secs > 0:
+                POOL.cooldown(s, "manual", secs)
+            else:
+                s.cool_until = 0.0
+                s.last_error = ""
+        POOL._save_state()
+        return self._json(200, {"ok": True, "applied": [s.masked for s in targets], "seconds": secs})
+
+    def _admin_reload(self):
+        n = reload_pool(POOL)
+        if not n:
+            return self._json(400, {"ok": False, "error": "no keys loaded"})
+        return self._json(200, {"ok": True, "keys": n})
+
+    def _admin_policy(self, body):
+        """切换模型白名单：free_only 开关 + pattern（逗号分隔关键词）。"""
+        try:
+            d = json.loads(body.decode() or "{}")
+        except Exception:
+            d = {}
+        fo = d.get("free_only")
+        p = save_policy(free_only=(None if fo is None else bool(fo)), pattern=d.get("pattern"))
+        log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])}")
+        return self._json(200, {"ok": True, **p})
+
+    def _admin_tokens(self, body):
+        """add / remove / clear 下游调用的 key。"""
+        try:
+            d = json.loads(body.decode() or "{}")
+        except Exception:
+            d = {}
+        action = (d.get("action") or "add").strip().lower()
+        try:
+            if action == "add":
+                rec = add_token(note=d.get("note") or "", token=d.get("token") or "")
+                log(f"[key] 新增对外 key {mask_token(rec['token'])}（共 {len(TOKENS)} 个）")
+            elif action == "remove":
+                n = remove_token((d.get("token") or "").strip())
+                if not n:
+                    return self._json(404, {"ok": False, "error": "key not found"})
+                log(f"[key] 删除对外 key（剩 {len(TOKENS)} 个）")
+            elif action == "clear":
+                clear_tokens()
+                log("[key] 清空对外 key（现在不校验）")
+            else:
+                return self._json(400, {"ok": False, "error": f"unknown action {action}"})
+        except ValueError as e:
+            return self._json(400, {"ok": False, "error": str(e)})
+        return self._json(200, {"ok": True, **tokens_public()})
+
+    # --- 监控页
+    def _pool_page(self):
+        st = POOL.stats()
+        rows = "".join(
+            f"<tr><td><code>{p['key']}</code></td>"
+            f"<td>{p['inflight']}/{p['limit']}</td>"
+            f"<td>{'<span class=bad>冷却 %ds</span>' % p['cooldown_left'] if p['cooling'] else '<span class=ok>可用</span>'}</td>"
+            f"<td>{p['requests']}</td><td>{p['errors']}</td>"
+            f"<td class=dim>{p['last_error'] or '-'}</td></tr>"
+            for p in st["pool"])
+        html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>号池状态</title><meta http-equiv="refresh" content="3">
+<style>body{{background:#0b0f16;color:#e6edf7;font:14px/1.6 "Segoe UI",system-ui,sans-serif;padding:28px}}
+h1{{font-size:18px;margin:0 0 6px}} .dim{{color:#8b9bb4}} .ok{{color:#22c55e}} .bad{{color:#f59e0b}}
+table{{border-collapse:collapse;margin-top:16px;width:100%;max-width:900px}}
+th,td{{border-bottom:1px solid #1e2938;padding:8px 10px;text-align:left;font-size:13px}}
+th{{color:#8b9bb4;font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}}
+code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
+.kpi{{display:flex;gap:22px;margin-top:12px;flex-wrap:wrap}} .kpi b{{color:#22d3ee;font-size:18px}}
+</style></head><body>
+<h1>TokenRouter 号池</h1><div class="dim">上游 {UPSTREAM} · 每 key 上限 {st['limit_per_key']} 并发 · 429 冷却 {st['cooldown_seconds']}s</div>
+<div class="kpi"><div>可用 <b>{st['available']}</b></div><div>冷却 <b>{st['cooling']}</b></div>
+<div>在飞 <b>{st['inflight']}</b></div><div>总请求 <b>{st['total_requests']}</b></div>
+<div>成功 <b>{st['ok']}</b></div><div>429 <b>{st['rate_limited']}</b></div></div>
+<table><tr><th>Key</th><th>并发</th><th>状态</th><th>请求</th><th>错误</th><th>最后错误</th></tr>{rows}</table>
+</body></html>"""
+        raw = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    # --- 请求记录
+    def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key=""):
+        try:
+            REQLOG.add({
+                "path": path, "model": model or "", "status": status, "ok": bool(ok),
+                "stream": bool(stream), "seconds": round(time.time() - t0, 3),
+                "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0),
+                "completion_tokens": int((usage or {}).get("completion_tokens") or 0),
+                "total_tokens": int((usage or {}).get("total_tokens") or 0),
+                "cached_tokens": int((usage or {}).get("cached_tokens") or 0),
+                "has_usage": bool(usage),
+                "key": mask_token(key), "err": (err or "")[:200],
+            })
+        except Exception:
+            pass
+
+    # --- 核心代理
+    def _proxy(self, method, path, body):
+        parsed = urllib.parse.urlsplit(UPSTREAM)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        prefix = parsed.path.rstrip("/")
+        target = prefix + path
+        body, parsed_body = inject_usage(body)
+        model, stream_req = "", False
+        if isinstance(parsed_body, dict):
+            model = str(parsed_body.get("model") or "")
+            stream_req = bool(parsed_body.get("stream"))
+        t0 = time.time()
+        # free 白名单：先挡掉，别浪费号池和并发
+        if _policy["free_only"]:
+            deny = ""
+            if model and not is_free_model(model):
+                deny = model
+            elif path.startswith("/v1/models/"):
+                sub = path[len("/v1/models/"):].strip("/")
+                if sub and not is_free_model(sub):
+                    deny = sub
+            if deny:
+                self._log_req(path, deny, t0, 403, False,
+                              err="model_not_allowed (free only)")
+                return self._json(403, model_denied(deny))
+        POOL.total += 1
+        max_try = max(2, len(POOL.states))
+        last_err = ""
+        last_upstream = None  # (status, headers, body) 所有 key 都不可用时原样回给客户端
+
+        for attempt in range(max_try):
+            try:
+                st = POOL.acquire(timeout=120)
+            except NoKeyAvailable as e:
+                POOL.failed += 1
+                self._log_req(path, model, t0, 429, False, err=f"pool exhausted: {e}")
+                return self._err(429, f"pool exhausted: {e}", "rate_limit_error",
+                                 {"Retry-After": str(getattr(e, "retry_after", 60))})
+            conn = None
+            handed_off = False
+            try:
+                conn = make_conn(parsed.scheme, host, port, timeout=600)
+                headers = {"Authorization": f"Bearer {st.key}", "Accept": self.headers.get("Accept") or "application/json",
+                           "Accept-Encoding": "identity"}
+                ctype = self.headers.get("Content-Type")
+                if ctype:
+                    headers["Content-Type"] = ctype
+                if body:
+                    headers["Content-Length"] = str(len(body))
+                for extra in ("OpenAI-Beta", "X-Stainless-Lang", "X-Stainless-Package-Version"):
+                    if self.headers.get(extra):
+                        headers[extra] = self.headers.get(extra)
+                conn.request(method, target, body=body or None, headers=headers)
+                resp = conn.getresponse()
+
+                if resp.status == 429 or resp.status in (401, 403):
+                    raw = resp.read()
+                    reason = f"HTTP {resp.status}"
+                    code = ""
+                    try:
+                        j = json.loads(raw.decode())
+                        err = j.get("error") or {}
+                        reason = err.get("message") or reason
+                        code = str(err.get("code") or "").lower()
+                    except Exception:
+                        pass
+                    if resp.status == 429:
+                        POOL.rate_limited += 1
+                        should_cool = True
+                    else:
+                        should_cool = self._match_codes(f"{code} {reason}".lower())
+                    if not should_cool:
+                        # 不是冷却类错误（如参数错误）：原样回给客户端
+                        POOL.failed += 1
+                        self._log_req(path, model, t0, resp.status, False, err=reason,
+                                      stream=stream_req, key=st.key)
+                        self._pipe_raw(resp, raw)
+                        return
+                    secs = cool_seconds(code, reason)
+                    POOL.cooldown(st, reason, secs)
+                    last_err = reason
+                    last_upstream = (resp.status, resp.getheaders(), raw)
+                    conn.close()
+                    conn = None
+                    continue  # 换下一个 key
+
+                # 正常响应：流式 or 一次性
+                if self._is_stream(resp):
+                    usage = self._pipe_stream(resp)
+                    POOL.ok += 1
+                    self._log_req(path, model, t0, resp.status, True, usage=usage,
+                                  stream=True, key=st.key)
+                    return
+                raw = resp.read()
+                if _policy["free_only"] and path.rstrip("/") == "/v1/models":
+                    raw = filter_models(raw)
+                else:
+                    raw = fix_json_body(raw)
+                usage = None
+                try:
+                    usage = parse_usage(json.loads(raw.decode("utf-8")))
+                except Exception:
+                    usage = None
+                self._pipe_raw(resp, raw)
+                POOL.ok += 1
+                self._log_req(path, model, t0, resp.status, True, usage=usage,
+                              stream=stream_req, key=st.key)
+                return
+            except (BrokenPipeError, ConnectionResetError):
+                POOL.mark_error(st, "client disconnected")
+                self._log_req(path, model, t0, 499, False, err="client disconnected",
+                              stream=stream_req, key=st.key)
+                return
+            except Exception as e:
+                POOL.mark_error(st, f"upstream error: {e}")
+                POOL.failed += 1
+                last_err = str(e)
+                continue
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                POOL.release(st)
+
+        POOL.failed += 1
+        if last_upstream:
+            status, hdrs, raw = last_upstream
+            self._log_req(path, model, t0, status, False, err=last_err,
+                          stream=stream_req)
+            self._send_cached(status, hdrs, raw)
+            return
+        self._log_req(path, model, t0, 502, False, err=f"all keys failed: {last_err}",
+                      stream=stream_req)
+        return self._err(502, f"all keys failed: {last_err}", "upstream_error")
+
+    def _send_cached(self, status, headers, raw):
+        self.send_response(status)
+        for k, v in headers:
+            if k.lower() in HOP_HEADERS:
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_stream(resp):
+        ct = (resp.getheader("Content-Type") or "").lower()
+        return "text/event-stream" in ct
+
+    @staticmethod
+    def _match_codes(blob):
+        """blob 里是否命中 COOLDOWN_CODES 中配置的非状态码关键字（如 insufficient_user_quota）"""
+        for c in COOLDOWN_CODES:
+            if c and not c.isdigit() and c in blob:
+                return True
+        return False
+
+    def _pipe_raw(self, resp, raw):
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_HEADERS:
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _pipe_stream(self, resp):
+        """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。返回 usage dict。"""
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_HEADERS:
+                continue
+            self.send_header(k, v)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        usage, buf = None, b""
+        try:
+            while True:
+                chunk = resp.read(1024)
+                if not chunk:
+                    break
+                buf += chunk
+                out = b""
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    nl, u = fix_sse_line(line)
+                    if u:
+                        usage = u
+                    out += nl + b"\n"
+                if buf:
+                    if len(buf) > 262144:     # 上游发超长单行时别把缓冲撑爆
+                        out += buf
+                        buf = b""
+                if out:
+                    self.wfile.write(b"%x\r\n" % len(out) + out + b"\r\n")
+                    self.wfile.flush()
+            if buf:
+                self.wfile.write(b"%x\r\n" % len(buf) + buf + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except Exception:
+            pass
+        return usage
+
+
+def main():
+    global PORT
+    if len(sys.argv) > 1:
+        PORT = int(sys.argv[1])
+    if not POOL.states:
+        log(f"[!] {KEYS_FILE} 里没有可用的 key")
+    log(f"号池：{len(POOL.states)} 个 key，每 key 上限 {KEY_LIMIT} 并发，429 冷却 {COOLDOWN}s")
+    log(f"对外 key：{'已启用 ' + str(len(TOKENS)) + ' 个' if TOKENS else '未设置（任何人都能调 /v1）'}"
+        f"  文件 {TOKENS_FILE}")
+    log(f"请求记录：{REQLOG.agg['requests']} 条（含历史 {_REQ_HISTORY} 行）  {REQ_FILE}")
+    p = policy()
+    log(f"模型策略：{'只放行 ' + '/'.join(p['pattern']) + ' 模型' if p['free_only'] else '不限制'}  {POLICY_FILE}")
+    log(f"网关地址：http://{HOST}:{PORT}   （OpenAI base_url = http://{HOST}:{PORT}/v1）")
+    log(f"监控页：http://{HOST}:{PORT}/pool   池状态 JSON：/admin/pool")
+    start_health_loop(POOL)
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[*] 已停止", flush=True)
+
+
+if __name__ == "__main__":
+    main()
