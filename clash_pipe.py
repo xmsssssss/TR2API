@@ -88,6 +88,25 @@ def switch(group, name):
     return ("204" in st) or ("200" in st), st, d
 
 
+def group_type(group=None):
+    """组的类型：Selector / URLTest / Fallback / LoadBalance / ..."""
+    g = group or resolve_group()
+    try:
+        st, d = call("GET", f"/proxies/{_p(g)}")
+        return (d.get("type") or "") if isinstance(d, dict) else ""
+    except Exception:
+        return ""
+
+
+def switchable(group=None):
+    """只有 Selector 能手动指定节点。
+
+    url-test / fallback / load-balance 由 mihomo 自己选，PUT 会 400 ——
+    订阅里常见的「自动选择」「优质节点」就是这种组，硬切只会白报错。
+    """
+    return group_type(group) == "Selector"
+
+
 def _http(method, path, payload=None):
     body = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(API + path, data=body, method=method,

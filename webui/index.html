@@ -270,15 +270,43 @@
         导出文件里有 <code>api_key</code>、账号密码和 <code>ck</code> 会话 —— 拿到它等于拿到账号，别随手发。
         脱敏版只留账号骨架（去掉密钥/密码/ck），适合迁到新机器时补元信息。
       </div>
+
+      <div class="hint" style="margin-top:12px">
+        <b>按批次导出</b>：每次「开始注册」会生成一个批次号，账号记录里带着它。
+        只导某批，方便分开交付或单独核对。
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+        <select id="expBatch" class="" style="min-width:280px;padding:7px 11px">
+          <option value="">全部批次（不筛选）</option>
+        </select>
+        <button id="expBatchBtn" class="ghost mini">导出该批次（含密钥）</button>
+        <button id="expBatchSafe" class="ghost mini">导出该批次（脱敏）</button>
+        <button id="dedupeBtn" class="ghost mini">本地账号去重</button>
+      </div>
+
+      <div class="hint" style="margin-top:14px">
+        <b>导入模式</b>：
+        <label style="display:inline-flex;align-items:center;gap:4px;margin-right:10px;cursor:pointer">
+          <input type="radio" name="impMode" value="append" /> 额外增加（只加新账号，已有的一律不动）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;margin-right:10px;cursor:pointer">
+          <input type="radio" name="impMode" value="merge" checked /> 合并（已有账号补字段）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="radio" name="impMode" value="replace" /> 覆盖（整表替换）
+        </label>
+        <br />
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer">
+          <input id="impDedupe" type="checkbox" checked /> 导入后按邮箱去重（同一个邮箱只留一条，合并字段）
+        </label>
+      </div>
+
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
         <button id="expAll" class="ghost mini">导出全部（含密钥）</button>
         <button id="expKeys" class="ghost mini">只导出 key</button>
         <button id="expSafe" class="ghost mini">导出（脱敏）</button>
         <button id="impBtn" class="ghost mini">导入 JSON</button>
         <input id="impFile" type="file" accept=".json,application/json" hidden />
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-          <input id="impReplace" type="checkbox" /> 覆盖模式（整表替换）
-        </label>
       </div>
       <div id="impOut" class="hint" style="margin-top:10px"></div>
     </section>
@@ -548,7 +576,7 @@ function kpi(k, v, s, cls) {
 }
 
 /* ------------------------------------------------------------ tabs */
-const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); }, keys: loadKeys, api: loadApi };
+const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi };
 function showTab(name) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tabpage").forEach((p) => (p.hidden = p.id !== "page-" + name));
@@ -1238,21 +1266,68 @@ $("#captureCk").addEventListener("click", async () => {
 });
 
 /* ------------------------------------------------------------ 导入导出 */
-function exportBundle(what, secrets) {
-  const url = `/api/export?what=${encodeURIComponent(what)}&secrets=${secrets ? 1 : 0}`;
+function exportBundle(what, secrets, batch) {
+  let url = `/api/export?what=${encodeURIComponent(what)}&secrets=${secrets ? 1 : 0}`;
+  if (batch) url += `&batch=${encodeURIComponent(batch)}`;
   const a = document.createElement("a");
   a.href = url;
   a.download = "";
   document.body.appendChild(a);
   a.click();
   a.remove();
-  toast("已开始下载");
+  toast(batch ? `已开始下载批次 ${batch}` : "已开始下载");
+}
+
+function impMode() {
+  const el = document.querySelector('input[name="impMode"]:checked');
+  return el ? el.value : "merge";
+}
+
+async function loadBatches() {
+  const sel = $("#expBatch");
+  if (!sel) return;
+  try {
+    const r = await fetch("/api/batches");
+    const d = await r.json();
+    if (!d.ok) return;
+    const cur = sel.value;
+    sel.innerHTML = `<option value="">全部批次（不筛选）</option>` +
+      (d.batches || []).map((b) => {
+        const span = (b.first_at || "").slice(5, 16).replace("T", " ");
+        return `<option value="${escapeHtml(b.batch)}">${escapeHtml(b.batch)} · ${b.count} 个` +
+          `${b.disabled ? `（关闭 ${b.disabled}）` : ""}${span ? ` · ${escapeHtml(span)}` : ""}</option>`;
+      }).join("");
+    if (cur) sel.value = cur;
+  } catch (e) {}
 }
 
 $("#expAll").addEventListener("click", () => exportBundle("all", true));
-$("#refreshMail") && $("#refreshMail").addEventListener("click", loadMail);
 $("#expKeys").addEventListener("click", () => exportBundle("keys", true));
 $("#expSafe").addEventListener("click", () => exportBundle("all", false));
+$("#expBatchBtn").addEventListener("click", () => {
+  const b = $("#expBatch").value;
+  if (!b) { toast("先选一个批次"); return; }
+  exportBundle("keys", true, b);
+});
+$("#expBatchSafe").addEventListener("click", () => {
+  const b = $("#expBatch").value;
+  if (!b) { toast("先选一个批次"); return; }
+  exportBundle("keys", false, b);
+});
+$("#dedupeBtn").addEventListener("click", async () => {
+  if (!confirm("对本地账号表按 email 去重？\n\n同一个邮箱只保留一条（字段合并，created_at 取最新，关闭状态取并集）。\n会先改 keys.json，建议先导出备份。")) return;
+  try {
+    const r = await fetch("/api/dedupe", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "去重失败");
+    const k = d.keys || {};
+    toast(`去重完成：${k.before} → ${k.after}（删除 ${k.removed}）`);
+    loadStats();
+    loadKeys();
+    loadBatches();
+  } catch (e) { toast(String(e.message || e)); }
+});
+$("#refreshMail") && $("#refreshMail").addEventListener("click", loadMail);
 $("#impBtn").addEventListener("click", () => $("#impFile").click());
 
 $("#impFile").addEventListener("change", async (e) => {
@@ -1278,30 +1353,40 @@ $("#impFile").addEventListener("change", async (e) => {
   } catch (err) { out.textContent = "预览失败：" + err.message; return; }
   if (!pv.ok) { out.textContent = "预览失败：" + (pv.error || "未知错误"); return; }
   const s = pv.preview || {};
-  const mode = $("#impReplace").checked ? "replace" : "merge";
+  const mode = impMode();
+  const dedupe = $("#impDedupe") ? $("#impDedupe").checked : false;
+  const MODE_TXT = {
+    append: "额外增加（只加新账号，已有的一律不动）",
+    merge: "合并（已有账号补字段，本地关闭状态保留）",
+    replace: "覆盖（整表替换，危险）",
+  };
   const go = confirm(
     `即将导入：\n` +
     `  账号 ${s.keys || 0} 个（含 ck ${s.with_ck || 0}，已关闭 ${s.disabled || 0}）\n` +
     `  尝试记录 ${s.attempts || 0} 条 · 对外 key ${s.tokens || 0} 个\n` +
     `  导出时间 ${s.exported_at || "-"} · 含密钥 ${s.secrets ? "是" : "否（脱敏）"}\n` +
-    `模式：${mode === "replace" ? "覆盖（整表替换）" : "合并（按邮箱去重）"}\n\n继续？`
+    `模式：${MODE_TXT[mode] || mode}${dedupe ? "\n后处理：按邮箱去重" : ""}\n\n继续？`
   );
   if (!go) { out.textContent = "已取消"; return; }
   out.textContent = "导入中…";
   try {
     const r = await fetch("/api/import", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ bundle, mode }),
+      body: JSON.stringify({ bundle, mode, dedupe }),
     });
     const d = await r.json();
     if (!d.ok) { out.textContent = "导入失败：" + (d.error || "未知错误"); return; }
     const k = d.keys || {}, st = d.stats || {}, g = (d.gateway || {}).tokens || {};
-    out.innerHTML = `导入完成（${d.mode}）：账号 新增 <b>${k.added ?? 0}</b> / 更新 <b>${k.updated ?? 0}</b>`
-      + ` / 跳过 ${k.skipped ?? 0}，共 ${k.total ?? "-"} 个；尝试记录 ${st.total ?? 0} 条；`
+    out.innerHTML = `导入完成（${MODE_TXT[d.mode] || d.mode}）：账号 新增 <b>${k.added ?? 0}</b>`
+      + ` / 更新 <b>${k.updated ?? 0}</b> / 已存在 ${k.existing ?? 0}`
+      + ` / 跳过 ${k.skipped ?? 0}`
+      + (k.deduped ? ` / 去重删除 ${k.deduped}` : "")
+      + `，共 ${k.total ?? "-"} 个；尝试记录 ${st.total ?? 0} 条；`
       + `对外 key 新增 ${g.added ?? 0}`;
     toast("导入完成");
     loadStats();
     loadKeys();
+    loadBatches();
   } catch (err) { out.textContent = "导入失败：" + err.message; }
 });
 

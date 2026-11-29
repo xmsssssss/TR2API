@@ -76,8 +76,11 @@ DEFAULT_COOLDOWN = 3600 * 6   # 一个 IP 被封后默认静默 6 小时
 
 # 注册跑完回到这个节点：所有 key 的白名单都包含它的网段，号池最不容易掉线
 # 能用环境变量覆盖 —— 容器里接的 mihomo 节点名跟宿主机不一样，硬编码会切不过去。
-HOME_NODE = os.environ.get("HOME_NODE") or "🇰🇷 韩国-2"
-HOME_CIDR = os.environ.get("HOME_CIDR") or "211.173.70.0/24"
+# 设成空字符串（HOME_NODE=）表示「不回归」，交给 mihomo 自己的 url-test 选优。
+HOME_NODE = (os.environ["HOME_NODE"] if "HOME_NODE" in os.environ
+             else "🇰🇷 韩国-2")
+HOME_CIDR = (os.environ["HOME_CIDR"] if "HOME_CIDR" in os.environ
+             else "211.173.70.0/24")
 
 
 # ------------------------------------------------------------------ clash
@@ -95,6 +98,20 @@ def current_node():
         return ""
 
 
+def current_group():
+    try:
+        return _clash().resolve_group()
+    except Exception:
+        return ""
+
+
+def current_group_type():
+    try:
+        return _clash().group_type() or "?"
+    except Exception:
+        return "?"
+
+
 _CLASH_OK = None
 
 
@@ -107,6 +124,14 @@ def clash_available(refresh=False):
         except Exception:
             _CLASH_OK = False
     return _CLASH_OK
+
+
+def switchable():
+    """当前代理组能不能手动指定节点。订阅里的「自动选择 / 优质节点」是 url-test，不行。"""
+    try:
+        return bool(_clash().switchable())
+    except Exception:
+        return False
 
 
 def switch_node(name):
@@ -366,6 +391,12 @@ def rotate(log=print, skip_current=True, tries=None, should_stop=None):
     if not clash_available():
         log("[ip] 没有可用的 mihomo 控制端口（设 CLASH_API 才启用换 IP），跳过轮换")
         return None
+    if not switchable():
+        # 订阅挂的是 url-test / fallback 组，节点由 mihomo 按延迟自动选，
+        # 手动指定节点会 400。这时上游质量交给 mihomo，注册流程照跑。
+        log(f"[ip] 代理组 {current_group()} 不是 selector（{current_group_type()}），"
+            f"节点由 mihomo 自动选优，跳过手动轮换")
+        return None
     order = candidates()
     if skip_current:
         cur = current_node()
@@ -425,6 +456,13 @@ def restore_home(log=print, force=False):
     下一个账号还得重新扫一遍。所以封禁期内不回归（force=True 可强制）。
     """
     if not clash_available():
+        return False
+    if not HOME_NODE:
+        # 空 = 不管节点。订阅 + url-test 自动选优的场景就该这么配，
+        # 应用层别去覆盖 mihomo 自己的选择。
+        return False
+    if not switchable():
+        log(f"[ip] 代理组 {current_group()} 是 {current_group_type()}，节点自动选优，不回归家节点")
         return False
     if not force and is_throttled(HOME_CIDR):
         log(f"[ip] 家节点 {HOME_CIDR} 仍在封禁期，不回归（保持当前出口）")

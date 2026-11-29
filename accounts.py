@@ -203,6 +203,8 @@ def renew_one(rec, days=DEFAULT_DAYS, log=print, label=None, delete_old=True):
         "label": label or rec.get("label") or "webui",
         "email": rec["email"],
         "password": rec.get("password") or "Tr0ub4dor&3xyz",
+        # 续期不改变「这个号是哪一批注册的」——批次跟着账号走，否则按批次导出会漏掉续过的号
+        "batch": rec.get("batch") or "",
         "token_id": k["id"],
         "api_key": k["key"],
         "expired_time": k["_expired_time"],
@@ -211,6 +213,8 @@ def renew_one(rec, days=DEFAULT_DAYS, log=print, label=None, delete_old=True):
         "allow_ips": k.get("_allow_ips") or "",
         "verified": ok,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "registered_at": rec.get("registered_at") or rec.get("created_at"),
+        "renewals": int(rec.get("renewals") or 0) + 1,
         "ck": rec.get("ck"),
         "renewed_from": rec.get("token_id"),
     }
@@ -288,7 +292,9 @@ def summary():
         out.append({
             "email": rec["email"],
             "label": rec.get("label"),
+            "batch": rec.get("batch") or "",
             "token_id": rec.get("token_id"),
+            "created_at": rec.get("created_at"),
             "key_mask": (rec.get("api_key") or "")[:6] + "…" + (rec.get("api_key") or "")[-4:],
             "expires_at": expires_at(rec),
             "days_left": None if left is None else round(left, 2),
@@ -304,6 +310,101 @@ def summary():
             "before_days": DEFAULT_BEFORE, "days": DEFAULT_DAYS}
 
 
+# ------------------------------------------------------------------ 注册批次
+STATS_FILE = os.environ.get("STATS_FILE") or os.path.join(DATA_DIR, "stats.json")
+
+
+def _attempt_map():
+    """email → 首次成功注册的尝试记录 {batch, at}。
+
+    批次号和时间线只有 stats.json 里有；keys.json 靠这个补 ——
+    续期会重写 created_at，所以「注册时间」必须单独存 registered_at。
+    """
+    try:
+        with open(STATS_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        return {}
+    out = {}
+    for a in st.get("attempts") or []:
+        if not a.get("ok"):
+            continue
+        e = (a.get("email") or "").strip().lower()
+        if not e or e in out:
+            continue
+        out[e] = {"batch": a.get("batch") or "",
+                  "at": (a.get("at") or "").replace(" ", "T")}
+    return out
+
+
+def _batch_map():
+    """email → batch。批次号只在 stats.json 的尝试记录里，keys.json 靠这个补。"""
+    return {e: v["batch"] for e, v in _attempt_map().items() if v.get("batch")}
+
+
+def backfill_batch(dry=False):
+    """给老记录补 batch / registered_at / renewals。
+
+    优先按 email 从 stats.json 的尝试记录里找；找不到的按 created_at 归到
+    `d<YYYYMMDD>` 这种按天批次，至少能按日期导出。
+    返回各项计数。
+    """
+    d = load_all()
+    amap = _attempt_map()
+    n_batch = n_date = n_time = n_ren = n_skip = 0
+    for rec in d["keys"]:
+        e = (rec.get("email") or "").strip().lower()
+        hit = amap.get(e) or {}
+        if not rec.get("batch"):
+            b = hit.get("batch")
+            if b:
+                rec["batch"] = b
+                n_batch += 1
+            else:
+                day = (rec.get("created_at") or "")[:10].replace("-", "")
+                if day:
+                    rec["batch"] = f"d{day}"
+                    n_date += 1
+        else:
+            n_skip += 1
+        if not rec.get("registered_at") and hit.get("at"):
+            rec["registered_at"] = hit["at"]
+            n_time += 1
+        if rec.get("renewed_from") and not rec.get("renewals"):
+            rec["renewals"] = 1
+            n_ren += 1
+    if not dry:
+        save_all(d)
+    return {"batch_by_stats": n_batch, "batch_by_date": n_date,
+            "registered_at": n_time, "renewals": n_ren,
+            "already_tagged": n_skip, "dry": dry}
+
+
+def batches():
+    """按批次聚合，给导出用。"""
+    d = load_all()
+    m = _batch_map()
+    out = {}
+    for rec in d["keys"]:
+        b = rec.get("batch") or m.get((rec.get("email") or "").lower()) or "(未标记)"
+        it = out.setdefault(b, {"batch": b, "count": 0, "disabled": 0, "renewed": 0,
+                                "first_at": None, "last_at": None})
+        it["count"] += 1
+        if is_disabled(rec):
+            it["disabled"] += 1
+        if int(rec.get("renewals") or 0) > 0:
+            it["renewed"] += 1
+        # first_at 用「注册时间」，续期不会把批次的时间线拉乱
+        first = rec.get("registered_at") or rec.get("created_at") or ""
+        ts = rec.get("created_at") or ""
+        if first and (not it["first_at"] or first < it["first_at"]):
+            it["first_at"] = first
+        if ts and (not it["last_at"] or ts > it["last_at"]):
+            it["last_at"] = ts
+    rows = sorted(out.values(), key=lambda x: (x["first_at"] or "", x["batch"]), reverse=True)
+    return rows
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
@@ -312,5 +413,9 @@ if __name__ == "__main__":
         print(capture_ck())
     elif cmd == "renew":
         print(renew_due())
+    elif cmd == "backfill-batch":
+        print(json.dumps(backfill_batch(dry="--dry" in sys.argv), ensure_ascii=False, indent=2))
+    elif cmd == "batches":
+        print(json.dumps(batches(), ensure_ascii=False, indent=2))
     else:
         print(__doc__)

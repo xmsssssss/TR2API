@@ -53,12 +53,17 @@ def _key_identity(r):
 
 # ------------------------------------------------------------------ 导出
 def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
-          ip_file=None, egress_file=None, mail_file=None, secrets=True, what="all"):
+          ip_file=None, egress_file=None, mail_file=None, secrets=True, what="all",
+          batch=""):
     """打包成一份可迁移的 JSON。
 
     what: all | keys | stats | gateway
     secrets: False 时删掉 api_key/password/ck/token，只留账号骨架
+    batch: 只导出这个注册批次（what=all 时自动收窄成 keys，避免把别的批次统计也带上）
     """
+    batch = (batch or "").strip()
+    if batch:
+        what = "keys"
     out = {
         "format": FORMAT,
         "version": VERSION,
@@ -69,9 +74,13 @@ def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
     if what in ("all", "keys"):
         d = _read_json(keys_file, {}) or {}
         ks = []
+        picked = 0
         for r in d.get("keys") or []:
             if not isinstance(r, dict):
                 continue
+            if batch and (r.get("batch") or "") != batch:
+                continue
+            picked += 1
             r = dict(r)
             if not secrets:
                 cut = [f for f in SECRET_FIELDS if f in r]
@@ -83,7 +92,11 @@ def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
         out["keys"] = ks
         out["base_url"] = d.get("base_url")
         out["note"] = d.get("note")
+        if batch:
+            out["batch"] = batch
         out["counts"] = {"keys": len(ks)}
+        if batch and not picked:
+            raise ValueError(f"没有 batch={batch} 的账号")
     if what in ("all", "stats") and stats_file:
         st = _read_json(stats_file, {}) or {}
         out["stats"] = st
@@ -136,13 +149,21 @@ def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
 
 # ------------------------------------------------------------------ 合并
 def merge_keys(local, incoming, mode="merge"):
-    """返回 (新列表, 统计)。mode=replace 直接整表替换。"""
+    """返回 (新列表, 统计)。
+
+    mode:
+      append  只加本地没有的，已存在的绝不改动（"额外增加"）
+      merge   已存在的合并字段（本地 disabled 保留），新的追加
+      replace 整表替换成导入包里的
+    """
     local = [r for r in (local or []) if isinstance(r, dict)]
     incoming = [r for r in (incoming or []) if isinstance(r, dict)]
-    st = {"added": 0, "updated": 0, "skipped": 0}
+    st = {"added": 0, "updated": 0, "skipped": 0, "existing": 0, "dup_in_file": 0}
     if mode == "replace":
-        st["added"] = len(incoming)
-        return incoming, st
+        out = dedupe_keys(incoming)
+        st["added"] = len(out)
+        st["skipped"] = len(incoming) - len(out)
+        return out, st
     idx = {}
     for i, r in enumerate(local):
         k = _key_identity(r)
@@ -155,6 +176,10 @@ def merge_keys(local, incoming, mode="merge"):
             st["skipped"] += 1
             continue
         if k in idx:
+            st["existing"] += 1
+            if mode == "append":
+                st["skipped"] += 1      # 额外增加模式：已有的一个字段都不碰
+                continue
             cur = local[idx[k]]
             # 本地独有的关闭状态不能被导入包冲掉
             keep = {f: cur[f] for f in ("disabled", "disabled_at")
@@ -166,12 +191,44 @@ def merge_keys(local, incoming, mode="merge"):
                 local[idx[k]] = merged
                 st["updated"] += 1
         elif k in seen_new:
+            st["dup_in_file"] += 1      # 导入文件内部自己重复了
             st["skipped"] += 1
         else:
             new_items.append(r)
             seen_new.add(k)
             st["added"] += 1
     return new_items + local, st
+
+
+def dedupe_keys(items):
+    """按 email（没有就 api_key）去重。同一个人重复出现时合并字段，
+    取 created_at 最新的那条做基准，disabled 状态以「任一为真」为准。
+    既没有 email 也没有 api_key 的废记录直接丢掉。"""
+    items = [r for r in (items or []) if isinstance(r, dict)]
+    by, order = {}, []
+    for r in items:
+        k = _key_identity(r)
+        if not k:
+            continue
+        if k not in by:
+            by[k] = dict(r)
+            order.append(k)
+            continue
+        cur = by[k]
+        a, b = cur.get("created_at") or "", r.get("created_at") or ""
+        base, extra = (r, cur) if b > a else (cur, r)
+        merged = {**extra, **base}
+        for f, v in merged.items():
+            if v in (None, "", [], {}):
+                for src in (cur, r):
+                    if src.get(f) not in (None, "", [], {}):
+                        merged[f] = src[f]
+                        break
+        if cur.get("disabled") or r.get("disabled"):
+            merged["disabled"] = True
+            merged["disabled_at"] = (cur.get("disabled_at") or r.get("disabled_at"))
+        by[k] = merged
+    return [by[k] for k in order]
 
 
 def merge_stats(local, incoming, cap=5000):
@@ -245,15 +302,22 @@ def merge_tokens(local, incoming):
 
 
 def apply(bundle, keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
-          ip_file=None, egress_file=None, mail_file=None, mode="merge", what="all"):
-    """把导出包写回本地。返回每个部分的统计。"""
+          ip_file=None, egress_file=None, mail_file=None, mode="merge", what="all",
+          dedupe=False):
+    """把导出包写回本地。返回每个部分的统计。
+
+    mode: append（只额外增加新的）| merge（合并更新）| replace（整表替换）
+    dedupe: 导入后再对本地整表按 email/api_key 去重一遍
+    """
     if not isinstance(bundle, dict):
         raise ValueError("不是合法的导出文件")
     if bundle.get("format") not in (None, FORMAT):
         raise ValueError(f"文件格式不匹配：{bundle.get('format')}")
-    mode = "replace" if str(mode).lower() == "replace" else "merge"
-    res = {"ok": True, "mode": mode, "keys": None, "stats": None,
-           "gateway": None, "ip_state": False, "egress_map": False,
+    mode = str(mode).lower()
+    if mode not in ("append", "merge", "replace"):
+        mode = "merge"
+    res = {"ok": True, "mode": mode, "dedupe": bool(dedupe), "keys": None,
+           "stats": None, "gateway": None, "ip_state": False, "egress_map": False,
            "mail_sessions": False}
 
     if what in ("all", "keys") and keys_file and isinstance(bundle.get("keys"), list):
@@ -261,6 +325,10 @@ def apply(bundle, keys_file=None, stats_file=None, tokens_file=None, policy_file
         if not isinstance(d, dict):
             d = {}
         merged, st = merge_keys(d.get("keys"), bundle["keys"], mode)
+        before = len(merged)
+        if dedupe or mode == "replace":
+            merged = dedupe_keys(merged)
+            st["deduped"] = before - len(merged)
         d["keys"] = merged
         if bundle.get("base_url"):
             d["base_url"] = bundle["base_url"]

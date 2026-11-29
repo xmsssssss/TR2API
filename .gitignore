@@ -5,11 +5,18 @@
 !/.gitignore
 !/.gitattributes
 !/.dockerignore
+!/.env.example
 !/Dockerfile
 !/docker-compose.yml
 !/docker-entrypoint.sh
 !/requirements.txt
 !/README.md
+
+# --- mihomo 订阅（data/ 里是缓存下来的订阅，含机场凭据，绝不入库）---
+!/mihomo/
+/mihomo/*
+!/mihomo/config.template.yaml
+!/mihomo/entrypoint.sh
 
 # --- 后端核心 ---
 !/app.py

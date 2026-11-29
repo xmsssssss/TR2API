@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import random
+import re
 import sys
 import threading
 import time
@@ -126,13 +127,14 @@ def save_keys(d):
         json.dump(d, f, ensure_ascii=False, indent=2)
 
 
-def record_key(res, password):
+def record_key(res, password, batch=None):
     d = load_keys()
     d.setdefault("keys", [])
     d["keys"].insert(0, {
         "label": "webui",
         "email": res["email"],
         "password": password,
+        "batch": batch or res.get("batch") or "",
         "token_id": res["token_id"],
         "api_key": res["api_key"],
         "expired_time": res["expired_time"],
@@ -141,6 +143,8 @@ def record_key(res, password):
         "allow_ips": res.get("allow_ips", ""),
         "verified": res.get("verified", False),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "renewals": 0,
         "ck": res.get("ck"),
     })
     save_keys(d)
@@ -475,7 +479,7 @@ def do_one(task, opts, ctx=None):
         "permanent": exp == -1,
         "ck": ck,
     }
-    record_key(res, password)
+    record_key(res, password, task.get("batch"))
     return res
 
 
@@ -994,15 +998,23 @@ class Handler(BaseHTTPRequestHandler):
             if what not in ("all", "keys", "stats", "gateway"):
                 what = "all"
             secrets = (q.get("secrets") or ["1"])[0].lower() not in ("0", "false", "no", "off")
+            batch = (q.get("batch") or [""])[0].strip()
             try:
-                bundle = trans.build(secrets=secrets, what=what, **_data_paths())
+                bundle = trans.build(secrets=secrets, what=what, batch=batch,
+                                     **_data_paths())
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)}, 500)
             body = json.dumps(bundle, ensure_ascii=False, indent=1).encode("utf-8")
-            fn = f"tokenrouter-{what}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            tag = what if not batch else f"keys-{re.sub(r'[^0-9A-Za-z_-]', '', batch)[:24]}"
+            fn = f"tokenrouter-{tag}-{time.strftime('%Y%m%d-%H%M%S')}.json"
             return self._send(200, body, "application/json; charset=utf-8",
                               headers=[("Content-Disposition",
                                         f'attachment; filename="{fn}"')])
+        if path == "/api/batches":
+            try:
+                return self._json({"ok": True, "batches": acc.batches()})
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 500)
         if path == "/api/task":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             tid = ""
@@ -1221,6 +1233,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import":
             bundle = body.get("bundle") if isinstance(body.get("bundle"), dict) else body
             mode = str(body.get("mode") or "merge").lower()
+            if mode not in ("append", "merge", "replace"):
+                mode = "merge"
+            # 额外增加 = append；去重是独立开关，可以和任何模式叠加
+            dedupe = bool(body.get("dedupe"))
             what = str(body.get("what") or "all")
             if what not in ("all", "keys", "stats", "gateway"):
                 what = "all"
@@ -1231,14 +1247,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False,
                                    "error": "文件里没有可导入的 keys / stats / gateway"},
                                   400)
+            preview = trans.summary(bundle)
+            preview["mode"] = mode
+            preview["dedupe"] = dedupe
             if body.get("dry_run"):
-                return self._json({"ok": True, "preview": trans.summary(bundle)})
+                return self._json({"ok": True, "preview": preview})
             try:
-                res = trans.apply(bundle, mode=mode, what=what, **_data_paths())
+                res = trans.apply(bundle, mode=mode, what=what, dedupe=dedupe,
+                                  **_data_paths())
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             _after_import()
             return self._json({"ok": True, **res})
+        if path == "/api/dedupe":
+            # 对本地整表去重（按 email，没有 email 退回 api_key）
+            try:
+                d = load_keys()
+                before = len(d.get("keys") or [])
+                d["keys"] = trans.dedupe_keys(d.get("keys"))
+                save_keys(d)
+                tok = None
+                gw = _gw()
+                tf = getattr(gw, "TOKENS_FILE", None) if gw else None
+                if tf:
+                    t = trans._read_json(tf, {}) or {}
+                    items = t.get("tokens") if isinstance(t, dict) else t
+                    if isinstance(items, list):
+                        merged, st = trans.merge_tokens({"tokens": []}, items)
+                        newt = ({**t, "tokens": merged["tokens"]}
+                                if isinstance(t, dict) else merged)
+                        trans._write_json(tf, newt)
+                        tok = st
+                _after_import()
+                return self._json({"ok": True,
+                                   "keys": {"before": before,
+                                            "after": len(d["keys"]),
+                                            "removed": before - len(d["keys"])},
+                                   "tokens": tok})
+            except Exception as e:
+                return self._json({"ok": False,
+                                   "error": f"{type(e).__name__}: {e}"}, 500)
         return self._json({"ok": False, "error": "unknown endpoint"}, 404)
 
 

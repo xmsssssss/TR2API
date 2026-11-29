@@ -143,6 +143,61 @@ docker compose logs | head -5    # 启动时会打 [*] 数据目录 /data 可写
 {"ok": false, "error": "PermissionError: ... —— 数据目录写不了。检查 /data 的挂载和权限（容器内 uid 10001 要有写权限）", "path": "/api/password"}
 ```
 
+### 订阅 + 自动选优（推荐：让 mihomo 挑最优质节点）
+
+`mihomo/config.template.yaml` 用的是**内核自带**的订阅能力（`proxy-providers`），
+不需要 subconverter 之类的外挂：
+
+```bash
+cp .env.example .env
+# 填 SUBSCRIPTION=https://.../client/subscribe?token=xxx&flag=clash
+docker compose --profile proxy up -d --build
+```
+
+它做了两层代理组：
+
+| 组 | 类型 | 作用 |
+|---|---|---|
+| `优质节点` | `url-test` | 每 5 分钟测一次延迟，**永远走最快的那台**，节点挂了自动剔除 |
+| `PROXY` | `select` | 真正被规则命中的组，默认选中「优质节点」 |
+
+所以上游质量由 mihomo 自己保证，应用侧只把 `PROXY=http://mihomo:7890` 指过去就行，
+不用在应用里挑节点。
+
+订阅相关的环境变量：
+
+```env
+SUBSCRIPTION=https://.../client/subscribe?token=xxx&flag=clash
+BEST_GROUP=优质节点      # url-test 组名
+SUB_INTERVAL=3600        # 多久重新拉订阅（秒）
+CLASH_SECRET=set-your-secret
+```
+
+两个坑，已经处理掉了：
+
+- **订阅链接里有 `&`**，用 `sed` 替换会被当分隔符 → `mihomo/entrypoint.sh` 用 `awk`
+  做纯字符串替换。
+- **`GEOIP` 规则要下 `country.mmdb`**，下不到整个配置校验就失败 → 模板里不带 GEOIP，
+  并关掉 `geo-auto-update`。想国内直连自己加 `- GEOIP,CN,DIRECT`，代价是启动依赖网络。
+
+配置用真实内核校验过（`verge-mihomo -t -f`，v1.19.34）：
+`configuration file ... test is successful`。
+
+### 接进来之后还能不能手动换 IP
+
+能，但有条件。`PROXY` 是 `select`，可以手动指定节点；`优质节点` 是 `url-test`，
+**手动指定会被 API 拒绝（400）**，那是它自己选优的组。
+
+所以 `tr_rotate.py` 加了 `switchable()` 判断：
+
+- 组是 `Selector` → 照旧手动轮换节点躲 IP 限流；
+- 组是 `url-test / fallback / load-balance` → 打一行
+  `[ip] 代理组 X 不是 selector（URLTest），节点由 mihomo 自动选优，跳过手动轮换`
+  然后继续跑注册，不报错。
+
+`HOME_NODE` 设成空（`HOME_NODE=`）时 `restore_home()` 直接不动作 —— 订阅场景就该这么配，
+别让应用层去覆盖 mihomo 的选择。
+
 ### 出口 IP 轮换在 Linux 上怎么接
 
 Windows 上靠 Clash Verge 的命名管道，Linux 没有管道，改成 HTTP 控制端口。`clash_pipe.py` 自动分流：
@@ -152,13 +207,7 @@ Windows 上靠 Clash Verge 的命名管道，Linux 没有管道，改成 HTTP �
 python clash_pipe.py ping
 ```
 
-想启用，把 mihomo 一起起来（compose 里已经写好，默认 `profile: proxy` 不启动）：
-
 ```bash
-mkdir -p mihomo
-# 把订阅生成的 config.yaml 放进去，确认有这两行：
-#   external-controller: 0.0.0.0:9090
-#   secret: set-your-secret
 docker compose --profile proxy up -d
 ```
 
@@ -168,6 +217,7 @@ docker compose --profile proxy up -d
 PROXY=http://mihomo:7890
 CLASH_API=http://mihomo:9090
 CLASH_SECRET=set-your-secret
+CLASH_GROUP=PROXY
 ```
 
 不接 mihomo 也能跑，只是注册时少一层 IP 轮换：`tr_rotate.rotate()` 会打一行
@@ -294,14 +344,47 @@ curl -b cookie.txt -H 'Content-Type: application/json' \
 
 | 行为 | 说明 |
 |---|---|
-| 去重键 | `email`，没有 email 时用 `api_key` |
+| 去重键 | `email`（比较时忽略大小写），没有 email 时用 `api_key`；两个都没有的废记录直接丢弃 |
+| `append` **额外增加** | 只加本地没有的账号，**已存在的一个字段都不碰** |
 | `merge`（默认） | 已有的按字段合并，新的插到列表最前面 |
-| `replace` | 整表替换成文件里的内容（页面上勾「覆盖模式」） |
+| `replace` 覆盖 | 整表替换成文件里的内容（页面上选「覆盖」） |
+| `dedupe` 去重（独立开关，默认开） | 导入后对整表按邮箱去重：同一个邮箱只留一条，字段合并，`created_at` 取最新，`disabled` 取并集 |
 | 幂等 | 同一份文件导两次，第二次全部 `skipped`（不会翻倍） |
 | **保留关闭状态** | 本地 `disabled` / `disabled_at` 不会被导入包冲掉 —— 否则一次导入把关掉的号重新放回号池 |
 | 脱敏包 | 只补元信息；`api_key` / `ck` 被删掉的记录不会覆盖本地已有的密钥 |
 | 记账 | `attempts` 按 `(ts, email, batch)` 去重后按时间排序，最多留 5000 条 |
-| 附带 | `ip_state` 合并（同一网段的封禁取并集）、`egress_map` 合并、对外 key 按 token 去重、模型策略直接覆盖 |
+| 附带 | `ip_state` 合并（同一网段的封禁取并集）、`egress_map` 合并、对外 key 按 token 去重、模型策略直接覆盖、邮件建箱记录并集 |
+
+返回的统计里 `existing` 是"文件里有、本地也有"的条数，`dup_in_file` 是"文件自己内部重复"的条数，
+`deduped` 是去重删掉的条数 —— 三个分开计，出问题一眼能看出是哪一类。
+
+`POST /api/dedupe` 可以单独对本地表去重（不动 keys 内容，只并记录），页面上的「本地账号去重」按钮就是它。
+
+### 按注册批次导出
+
+每次点「开始注册」都会生成一个批次号（`b<毫秒时间戳>`），写进该批每条账号记录的 `batch` 字段。
+续期不会改批次 —— **批次跟着账号走**，续过的号仍然算它原来那批。
+
+```bash
+GET /api/batches                       # 列出全部批次（条数 / 关闭数 / 续期数 / 首末时间）
+GET /api/export?what=keys&batch=b1795887032322&secrets=1
+```
+
+页面上是下拉框选批次 + 「导出该批次」，文件名带批次号，方便分开交付。
+
+历史账号的 `batch` 可以用 `stats.json` 的尝试记录回填（按 email 匹配）：
+
+```bash
+python accounts.py backfill-batch --dry     # 先看要改多少
+python accounts.py backfill-batch
+python accounts.py batches                  # 回填后按批次看一眼
+```
+
+回填同时补两件东西：
+
+- `registered_at`：**原始注册时间**。续期会重写 `created_at`，没有这个字段的话
+  批次时间线会被续期时间污染（实跑踩过：210 个号的批次显示成"刚刚注册"）。
+- `renewals`：续过几次（老记录靠 `renewed_from` 推断）。
 
 导入完成后自动 `reload_pool` + `_load_tokens` + `load_policy`，不用重启。
 

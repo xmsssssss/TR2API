@@ -1,0 +1,94 @@
+# mihomo 配置模板 —— entrypoint.sh 会把 ${SUBSCRIPTION} 等占位符替换掉。
+#
+# 关键点：
+#   proxy-providers 是 mihomo 内核自带的订阅能力，不用 subconverter。
+#   每 INTERVAL 秒重新拉订阅，health-check 定时测速，节点挂了自动剔除。
+#
+# 代理组两层：
+#   「优质节点」(url-test)  = mihomo 每 5 分钟自动测延迟，永远用最快的那台
+#   PROXY (select)          = 真正被规则命中的组，默认选中「优质节点」
+#                             → 正常就是自动最优；需要钉死某个出口时再手动切
+#
+# 应用侧只要把上游指向 mixed-port:7890，质量由这里保证。
+
+mixed-port: 7890
+socks-port: 7891
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+external-controller: 0.0.0.0:9090
+secret: "${CLASH_SECRET}"
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - https://dns.alidns.com/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  # 不依赖 GeoIP 数据：否则 mihomo 启动时会去 GitHub 下 country.mmdb，
+  # 下不到就整个配置校验失败（实测这种环境很常见）。
+  fallback-filter:
+    geoip: false
+    ipcidr:
+      - 240.0.0.0/4
+
+# 一律不下载地理数据，配置校验和启动都不卡在网络上
+geodata-mode: false
+geo-auto-update: false
+
+proxy-providers:
+  sub:
+    type: http
+    url: "${SUBSCRIPTION}"
+    interval: ${SUB_INTERVAL:-3600}
+    path: ./providers/sub.yaml
+    # 订阅方要求 UA 的（部分机场按 UA 返回不同格式）在这里改
+    header:
+      User-Agent:
+        - "clash.meta"
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      timeout: 5000
+    exclude-filter: "过期|剩余|流量|官网|订阅|到期|expire"
+    override:
+      udp: true
+
+proxy-groups:
+  - name: "${BEST_GROUP:-优质节点}"
+    type: url-test
+    use: [sub]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 30
+    lazy: false
+    timeout: 5000
+
+  - name: PROXY
+    type: select
+    proxies:
+      - "${BEST_GROUP:-优质节点}"
+      - DIRECT
+    use: [sub]
+
+rules:
+  # 这个内核只给上游 API 用，全部走代理就够了。
+  # 想要国内直连就在上面加 GEOIP,CN,DIRECT —— 代价是启动时要下载 country.mmdb，
+  # 下载不到会让整个配置校验失败（实测离线环境会卡在这里）。
+  - MATCH,PROXY
