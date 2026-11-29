@@ -1,4 +1,4 @@
-#
+﻿#
 # TokenRouter 一体化服务：注册机 UI + 号池网关，单端口 8090。
 # 只用 Python 标准库，外加注册流程需要的 numpy / Pillow 和 cap.js 用的 node。
 #
@@ -30,7 +30,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir numpy pillow
 
 # 代码（只读），数据全部在 /data
-COPY app.py accounts.py tokenrouter_register.py tr_rotate.py clash_pipe.py backfill_stats.py ./
+COPY app.py accounts.py tokenrouter_register.py tr_rotate.py tr_login.py clash_pipe.py backfill_stats.py ./
 COPY gateway/ ./gateway/
 COPY webui/ ./webui/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

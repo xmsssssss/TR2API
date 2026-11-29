@@ -184,6 +184,9 @@ def merge_keys(local, incoming, mode="merge"):
             # 本地独有的关闭状态不能被导入包冲掉
             keep = {f: cur[f] for f in ("disabled", "disabled_at")
                     if f in cur and f not in r}
+            # deviceId 是本机受信的登录凭证，导入包里没有/为空时保留本地的
+            if cur.get("device_id") and not r.get("device_id"):
+                keep["device_id"] = cur["device_id"]
             merged = {**cur, **r, **keep}
             if merged == cur:
                 st["skipped"] += 1

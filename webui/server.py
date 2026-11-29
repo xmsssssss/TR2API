@@ -57,6 +57,10 @@ spec_auth = importlib.util.spec_from_file_location("tr_auth", os.path.join(HERE,
 auth = importlib.util.module_from_spec(spec_auth)
 spec_auth.loader.exec_module(auth)
 
+spec_login = importlib.util.spec_from_file_location("tr_login", os.path.join(ROOT, "tr_login.py"))
+tr_login = importlib.util.module_from_spec(spec_login)
+spec_login.loader.exec_module(tr_login)
+
 spec_tr = importlib.util.spec_from_file_location("tr_transfer", os.path.join(HERE, "transfer.py"))
 trans = importlib.util.module_from_spec(spec_tr)
 spec_tr.loader.exec_module(trans)
@@ -130,6 +134,11 @@ def save_keys(d):
 def record_key(res, password, batch=None):
     d = load_keys()
     d.setdefault("keys", [])
+    # 注册时就把 deviceId 定下来: 首次密码登录过一次邮箱码之后, 它就成了免验证码的凭证
+    try:
+        dev = tr_login.device_id(res["email"])
+    except Exception:
+        dev = ""
     d["keys"].insert(0, {
         "label": "webui",
         "email": res["email"],
@@ -146,6 +155,7 @@ def record_key(res, password, batch=None):
         "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "renewals": 0,
         "ck": res.get("ck"),
+        "device_id": dev,
     })
     save_keys(d)
     try:

@@ -11,7 +11,11 @@
   key 30 天到期前 N 天，用 ck 免验证码登录 → 新建一把 30 天 key（全放行）
   → 新记录进 keys[]，旧记录挪进 history[] 并标记 superseded
 
-ck 失效时的兜底：走邮箱验证码（temp-mail 邮箱地址本身就是长期凭证）
+ck 失效时的两条兜底（按顺序试）
+  1. 密码登录：builderLogin(account,password,deviceId,"PASSWORD")。deviceId 首次要过一次
+     邮箱验证码，之后同一个 deviceId 只凭密码就够 —— 所以 deviceId 存在记录的 device_id 字段里，
+     跟账号一起导出/导入，丢了就得再收一次邮箱码。见 tr_login.py
+  2. 纯邮箱验证码登录：EMAIL_CODE，只要邮箱能读信就行（不依赖密码）
 """
 import base64
 import importlib.util
@@ -21,6 +25,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# tr_login 里是按名字 import tokenrouter_register 的，必须让同目录在 sys.path 上
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 # DATA_DIR 让容器里能把数据单独挂一个卷（代码只读，数据可写）
 DATA_DIR = os.environ.get("DATA_DIR") or HERE
 KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
@@ -28,6 +35,10 @@ KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
 spec = importlib.util.spec_from_file_location("tr", os.path.join(HERE, "tokenrouter_register.py"))
 tr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tr)
+
+spec_l = importlib.util.spec_from_file_location("tr_login", os.path.join(HERE, "tr_login.py"))
+tr_login = importlib.util.module_from_spec(spec_l)
+spec_l.loader.exec_module(tr_login)
 
 spec_r = importlib.util.spec_from_file_location("rot", os.path.join(HERE, "tr_rotate.py"))
 rot = importlib.util.module_from_spec(spec_r)
@@ -164,7 +175,11 @@ def login_by_code(email, log=print):
 
 
 def session_for(rec, log=print):
-    """拿一个可用的控制台会话，优先用 ck，不行再走邮箱验证码。成功会刷新 rec['ck']。"""
+    """拿一个可用的控制台会话。
+
+    顺序：ck 复用 → 密码登录（deviceId 已受信就免验证码） → 纯邮箱验证码登录。
+    成功都会把新 ck（和 device_id）写回 rec。
+    """
     if _ck_valid(rec):
         try:
             con = tr.Console()
@@ -173,12 +188,24 @@ def session_for(rec, log=print):
             if lst.get("success"):
                 log("    用 ck 复用会话成功")
                 return con, auth
-            log(f"    ck 失效（{lst.get('message') or st}），改走邮箱验证码")
+            log(f"    ck 失效（{lst.get('message') or st}），改走密码登录")
         except Exception as e:
-            log(f"    ck 复用异常（{e}），改走邮箱验证码")
+            log(f"    ck 复用异常（{e}），改走密码登录")
 
+    # 1) 密码登录：deviceId 受过信就只凭密码，不用邮箱
+    if rec.get("password"):
+        try:
+            _ck, con, auth = tr_login.refresh_ck(rec, log=log)
+            log(f"    密码登录成功，已刷新 ck（deviceId={str(rec.get('device_id'))[:8]}…）")
+            return con, auth
+        except Exception as e:
+            log(f"    密码登录不行（{str(e)[:120]}），改走纯邮箱验证码")
+
+    # 2) 纯邮箱验证码
     con, auth, sess, jwt = login_by_code(rec["email"], log=log)
     rec["ck"] = con.dump_ck(jwt, sess["id"])
+    if not rec.get("device_id"):
+        rec["device_id"] = tr_login.device_id(rec["email"])
     log(f"    验证码登录成功，已刷新 ck（控制台 id={sess['id']}）")
     return con, auth
 
@@ -216,6 +243,8 @@ def renew_one(rec, days=DEFAULT_DAYS, log=print, label=None, delete_old=True):
         "registered_at": rec.get("registered_at") or rec.get("created_at"),
         "renewals": int(rec.get("renewals") or 0) + 1,
         "ck": rec.get("ck"),
+        # deviceId 跟着账号走：留着它下次续期就只要密码，不重新收邮箱验证码
+        "device_id": rec.get("device_id") or tr_login.device_id(rec["email"]),
         "renewed_from": rec.get("token_id"),
     }
     return new
