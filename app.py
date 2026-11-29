@@ -115,6 +115,14 @@ def main():
     srv.daemon_threads = True
 
     pool = gw.POOL
+    writable, werr = web.data_dir_ok()
+    if writable:
+        print(f"[*] 数据目录 {web.DATA_DIR} 可写", flush=True)
+    else:
+        print(f"[!] 数据目录 {web.DATA_DIR} 写不了：{werr}", flush=True)
+        print("[!] 设密码 / 注册存 key / 存统计都会返回 500。", flush=True)
+        print("[!] Docker 里通常是 ./data 被宿主机 root 占用，"
+              "执行：sudo chown -R 10001:10001 ./data", flush=True)
     print(f"[*] 一体化服务启动: http://{host}:{port}", flush=True)
     print(f"    注册机 UI      http://{host}:{port}/", flush=True)
     print(f"    OpenAI 接口    http://{host}:{port}/v1   (base_url)", flush=True)

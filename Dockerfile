@@ -33,10 +33,12 @@ RUN pip install --no-cache-dir numpy pillow
 COPY app.py accounts.py tokenrouter_register.py tr_rotate.py clash_pipe.py backfill_stats.py ./
 COPY gateway/ ./gateway/
 COPY webui/ ./webui/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN useradd -m -u 10001 -s /usr/sbin/nologin tr \
  && mkdir -p /data/gateway \
  && chown -R tr:tr /data \
+ && chmod +x /usr/local/bin/docker-entrypoint.sh \
  && rm -rf /app/__pycache__ /app/gateway/__pycache__ /app/webui/__pycache__ \
  # 兜底：本地跑过就把这些落在代码目录里，绝不能烤进镜像
  && rm -f /app/webui/auth.json /app/gateway/gateway_tokens.json \
@@ -44,7 +46,8 @@ RUN useradd -m -u 10001 -s /usr/sbin/nologin tr \
           /app/gateway/pool_state.json \
           /app/gateway/mock_upstream.py /app/gateway/test_gateway.py
 
-USER tr
+# 故意不以 USER tr 启动：入口脚本要以 root 修正 bind mount 的属主，
+# 再 setpriv 降权到 tr 运行。直接用 USER tr 会在宿主机 root 拥有的 ./data 上写不进去。
 VOLUME ["/data"]
 EXPOSE 8090
 
@@ -52,5 +55,5 @@ EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
   CMD python -c "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8090')+'/health',timeout=4)"
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["python", "app.py"]

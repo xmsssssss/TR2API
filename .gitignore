@@ -3,9 +3,11 @@
 # 用黑名单迟早漏，所以反过来写：没被显式放行的都不进仓库。
 /*
 !/.gitignore
+!/.gitattributes
 !/.dockerignore
 !/Dockerfile
 !/docker-compose.yml
+!/docker-entrypoint.sh
 !/requirements.txt
 !/README.md
 

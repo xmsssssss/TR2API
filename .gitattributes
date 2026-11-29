@@ -1,0 +1,15 @@
+# 这个项目的部署目标是 Linux 容器，shell 脚本必须 LF。
+# 少了这一条，Windows 上提交的 .sh 会带 CRLF，进容器报
+#   /bin/sh^M: bad interpreter: No such file or directory
+* text=auto eol=lf
+
+*.sh       text eol=lf
+*.py       text eol=lf
+Dockerfile text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.json     text eol=lf
+*.md       text eol=lf
+*.html     text eol=lf
+.dockerignore text eol=lf
+.gitignore    text eol=lf

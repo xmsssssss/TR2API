@@ -105,6 +105,43 @@ data/
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
 
+### 数据目录权限（接口 502 的常见原因）
+
+容器里的应用跑在 uid **10001**（用户 `tr`）下，而宿主机上的 `./data` 如果是由 root
+创建的，写不进去。表现是**设密码、注册存 key、存统计全部失败**；早期版本因为异常
+没兜住会直接断连接，反代看到「后端没响应就断开」就回 **502 Bad Gateway**。
+
+镜像里的 `docker-entrypoint.sh` 已经处理了这件事：以 root 启动 → 检测 `/data` 对 `tr`
+是否可写 → 不可写就 `chown -R tr:tr` → 再 `setpriv` 降权到 `tr` 运行（进程本身不是 root）。
+
+老镜像或手动起的容器，在宿主机上执行一次即可：
+
+```bash
+sudo chown -R 10001:10001 ./data
+docker compose restart
+```
+
+判断当前是否正常：
+
+```bash
+curl -s http://127.0.0.1:8090/api/health | jq .data_dir_writable   # true 才对
+docker compose logs | head -5    # 启动时会打 [*] 数据目录 /data 可写
+```
+
+写不了的话启动日志会直接给出原因和命令：
+
+```
+[!] 数据目录 /data 写不了：PermissionError: [Errno 13] Permission denied: '/data/.write_test'
+[!] 设密码 / 注册存 key / 存统计都会返回 500。
+[!] Docker 里通常是 ./data 被宿主机 root 占用，执行：sudo chown -R 10001:10001 ./data
+```
+
+现在所有未捕获异常都会变成**可读的 500 JSON**（带异常类型和路径），不再是静默断连接：
+
+```json
+{"ok": false, "error": "PermissionError: ... —— 数据目录写不了。检查 /data 的挂载和权限（容器内 uid 10001 要有写权限）", "path": "/api/password"}
+```
+
 ### 出口 IP 轮换在 Linux 上怎么接
 
 Windows 上靠 Clash Verge 的命名管道，Linux 没有管道，改成 HTTP 控制端口。`clash_pipe.py` 自动分流：

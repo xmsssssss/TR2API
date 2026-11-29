@@ -674,6 +674,23 @@ def _gw():
     return sys.modules.get("tr_gateway")
 
 
+def data_dir_ok():
+    """数据目录能不能写。
+
+    Docker 里 ./data 如果被宿主机 root 占用，容器内的 uid 10001 写不了，
+    设密码 / 存 key / 存统计全都会 500（早先版本更是直接断连接 → 502）。
+    启动时打印一行，/api/health 也带着，别让人对着 502 猜。
+    """
+    try:
+        p = os.path.join(DATA_DIR, ".write_test")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(p)
+        return True, ""
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 def _data_paths():
     """导入导出要碰的文件，跟着 DATA_DIR 走。"""
     gw = _gw()
@@ -793,8 +810,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self._cookies = []
         self.end_headers()
+        self._responded = True
         try:
             self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _fail(self, e):
+        """把没兜住的异常变成能看懂的 500。
+
+        原来异常会直接冒到 handle_one_request，连接被断开、不发任何响应 ——
+        反代看到「后端没给响应就断」只能回 502，完全看不出哪里出错。
+        典型场景：数据目录不可写（Docker 里 bind mount 被 root 占用）。
+        """
+        path = getattr(self, "path", "?")
+        print(f"[!] {path} 处理失败: {type(e).__name__}: {e}", flush=True)
+        print(traceback.format_exc().strip(), flush=True)
+        if getattr(self, "_responded", False):
+            return          # 已经开始回了（流式），不能再塞一个响应
+        msg = f"{type(e).__name__}: {e}"
+        if isinstance(e, PermissionError):
+            msg += (f" —— 数据目录写不了。检查 {DATA_DIR} 的挂载和权限"
+                    f"（容器内 uid 10001 要有写权限）")
+        try:
+            self._json({"ok": False, "error": msg, "path": path}, 500)
         except Exception:
             pass
 
@@ -866,6 +905,14 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        try:
+            # 用类名限定调用：app.py 的 UnifiedHandler(web.Handler, gw.Handler)
+            # 里 self._do_GET 会按 MRO 先命中本类，别指望 self. 能正确分派
+            return Handler._do_GET(self)
+        except Exception as e:
+            return Handler._fail(self, e)
+
+    def _do_GET(self):
         path = self.path.split("?")[0]
         if not self._gate(path):
             return
@@ -887,7 +934,12 @@ class Handler(BaseHTTPRequestHandler):
                 node = tr._node_bin()
             except Exception:
                 node = ""
-            return self._json({"ok": True, "node": bool(node), "egress": tr.egress_cidr()})
+            writable, werr = data_dir_ok()
+            return self._json({"ok": True, "node": bool(node),
+                               "egress": tr.egress_cidr(),
+                               "data_dir": DATA_DIR,
+                               "data_dir_writable": writable,
+                               "data_dir_error": werr})
         if path == "/api/ip":
             return self._json({"ok": True, "ip": rot.status()})
         if path == "/api/accounts":
@@ -978,6 +1030,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def do_POST(self):
+        try:
+            return Handler._do_POST(self)
+        except Exception as e:
+            return Handler._fail(self, e)
+
+    def _do_POST(self):
         path = self.path.split("?")[0]
         length = int(self.headers.get("Content-Length") or 0)
         try:

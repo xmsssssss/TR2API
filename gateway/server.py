@@ -831,6 +831,31 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 路由
     def do_GET(self):
+        try:
+            # 类名限定：UnifiedHandler(web.Handler, gw.Handler) 里
+            # self._do_GET 会被 MRO 分派到 webui 那份，网关路由就 404 了
+            return Handler._do_GET(self)
+        except Exception as e:
+            return Handler._fail(self, e)
+
+    def do_POST(self):
+        try:
+            return Handler._do_POST(self)
+        except Exception as e:
+            return Handler._fail(self, e)
+
+    def _fail(self, e):
+        """未捕获异常 → 可读的 500，别让连接静默断开（反代会把它变成 502）。"""
+        path = getattr(self, "path", "?")
+        print(f"[!] {path} 处理失败: {type(e).__name__}: {e}", flush=True)
+        import traceback
+        print(traceback.format_exc().strip(), flush=True)
+        try:
+            self._err(500, f"{type(e).__name__}: {e}", "internal_error")
+        except Exception:
+            pass
+
+    def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path in ("/health", "/healthz"):
             st = POOL.stats()
@@ -863,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy("GET", path, b"")
         return self._err(404, f"unknown path {path}")
 
-    def do_POST(self):
+    def _do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         body = self._read_body()
         if path == "/admin/cooldown":
