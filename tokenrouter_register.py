@@ -37,6 +37,12 @@ import zlib
 import numpy as np
 from PIL import Image, ImageFilter
 
+# 从别的目录 exec 这个文件时(sys.path 里没有本项目)也能找到同目录的模块
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import mailapi
+
 # ------------------------------------------------------------------ 常量
 SITE = "https://www.tokenrouter.com"
 PBD_GQL = "https://api-backend.palebluedot.ai/graphql"
@@ -152,34 +158,78 @@ def egress_cidr():
     return ""
 
 
-# ------------------------------------------------------------------ temp-mail
-def new_mailbox():
-    r = http(f"{TM_API}/email/new", {"min_name_length": 10, "max_name_length": 10}, TM_HDR)
-    if "email" not in r:
-        raise RuntimeError(f"temp-mail 创建失败: {r}")
-    return r["email"], r.get("token")
+# ------------------------------------------------------------------ 临时邮箱
+# 后端实现全在 mailapi.py。
+# temp-mail.io 的 API 还活着,但域名已被 tokenrouter 拉黑:
+#   "This email domain is not supported. Please sign up with a common email provider..."
+# mailapi 会按顺序试 temp-mail.org → tempmail.plus → mailnesia → guerrillamail,
+# 并记住被拉黑的域名(mail_sessions.json),不再浪费发码配额。
+def new_mailbox(provider=None):
+    """建一个临时邮箱。返回 (email, token)。"""
+    try:
+        box = mailapi.new_mailbox(provider=provider)
+    except mailapi.MailError as e:
+        raise RuntimeError(f"临时邮箱建箱失败:{e}")
+    return box.email, box.token
 
 
 def mailbox_messages(email):
-    try:
-        r = http(f"{TM_API}/email/{email}/messages", headers=TM_HDR)
-    except TransportError:
-        return []
-    return r if isinstance(r, list) else []
+    """旧签名保留:补上 created_at / body_text 这些老字段名。"""
+    out = []
+    for m in mailapi.messages(email):
+        out.append({
+            "id": m.get("id"),
+            "subject": m.get("subject") or "",
+            "body_text": m.get("text") or "",
+            "from": m.get("from") or "",
+            "created_at": m.get("ts") or "",
+        })
+    return out
 
 
 def wait_code(email, seen_ids=(), timeout=180):
-    seen = set(seen_ids)
-    end = time.time() + timeout
-    while time.time() < end:
-        for m in sorted(mailbox_messages(email), key=lambda x: x.get("created_at", ""), reverse=True):
-            if m.get("id") in seen:
-                continue
-            mm = re.search(r"(\d{6,8})", m.get("subject", ""))
-            if mm:
-                return mm.group(1), m.get("id")
-        time.sleep(3)
-    return None, None
+    return mailapi.wait_code(email, seen_ids, timeout=timeout)
+
+
+DOMAIN_REJECTED = "domain is not supported"
+IP_THROTTLED = "Too many accounts attempted from this IP"
+
+
+def acquire_and_send(prefer=None, purpose="REGISTER", tries=8, provider=None, log=log):
+    """建箱 + 发注册码,域名被拉黑就换后端/换域名重试。
+
+    返回 (Mailbox, seen_ids, resp)。发码这一步只做一次 —— 它同时充当
+    「这个域名 tokenrouter 收不收」的探针,重复发只会白烧 IP 配额。
+    IP 限流会原样抛 RuntimeError,交给上层换出口重试。
+    """
+    blocked_dom, last = set(), ""
+    for i in range(tries):
+        if prefer:
+            box = mailapi.Mailbox(prefer)
+        else:
+            try:
+                box = mailapi.new_mailbox(provider=provider, exclude=blocked_dom)
+            except mailapi.MailError as e:
+                raise RuntimeError(f"临时邮箱建箱失败:{e}")
+        seen = {m.get("id") for m in mailapi.messages(box.email)}
+        r = send_email_code(box.email, purpose)
+        if (r.get("data") or {}).get("mutationSendEmailVerificationCode"):
+            log(f"[*] 邮箱 {box.email}({box.provider or '指定'}) 验证码已发送")
+            return box, seen, r
+        msg = ((r.get("errors") or [{}])[0].get("message") or str(r))
+        if DOMAIN_REJECTED in msg.lower():
+            mailapi.mark_blocked(box.email)
+            blocked_dom.add(box.domain)
+            log(f"[!] {box.email} 域名被 tokenrouter 拉黑,换后端({i + 1}/{tries})")
+            if prefer:
+                raise RuntimeError(f"邮箱域名被拒:{prefer}")
+            continue
+        if IP_THROTTLED in msg:
+            raise RuntimeError(msg)
+        last = msg
+        log(f"[!] 发码失败({msg[:140]}),重试 {i + 1}/{tries}")
+    raise RuntimeError(f"发码失败:{last or '未知'}")
+
 
 
 # ------------------------------------------------------------------ go-captcha
@@ -230,6 +280,9 @@ def send_email_code(email, purpose="REGISTER"):
         if node:
             return r
         msg = ((r.get("errors") or [{}])[0].get("message") or "")
+        # 这两类是确定性的，重试只会白烧 IP 配额和 captcha 解题时间
+        if "Too many accounts" in msg or "domain is not supported" in msg.lower():
+            return r
         log(f"[!] 发码失败({msg or r})，重试 {attempt + 1}/3")
         time.sleep(2)
     return r
@@ -321,19 +374,22 @@ REGISTER = (
 )
 
 
-def register(email, password):
-    seen = {m.get("id") for m in mailbox_messages(email)}
-    r = send_email_code(email, "REGISTER")
-    if not (r.get("data") or {}).get("mutationSendEmailVerificationCode"):
-        return None, r
-    log("[*] 注册验证码已发送")
+def register(box, password, seen=None):
+    """box: mailapi.Mailbox。验证码在 acquire_and_send 里已经发出去了。
+
+    seen 必须是「发码之前」拍的信箱快照 —— 传 None 表示不跳过任何信，
+    宁可从旧信里再捞一次，也不要因为快照晚了把新邮件漏掉。
+    """
+    email = box.email
+    seen = set(seen or ())
+    log(f"[*] 等 {email} 的验证码...")
     code, mid = wait_code(email, seen)
     if not code:
-        return None, {"stage": "wait_code"}
+        return None, {"stage": "wait_code", "email": email}
     log(f"[*] 收到验证码 {code}")
     cap = solve_cap()
     if not cap:
-        return None, {"stage": "cap"}
+        return None, {"stage": "cap", "email": email}
     log("[*] cap 验证通过")
     r = gql(REGISTER, {"email": email, "password": password,
                        "verificationCode": code, "captchaToken": cap})
@@ -486,12 +542,24 @@ def verify_key(key):
 def main():
     email = sys.argv[1] if len(sys.argv) > 1 else None
     password = sys.argv[2] if len(sys.argv) > 2 else "Tr0ub4dor&3xyz"
-    if not email:
-        email, _ = new_mailbox()
-        log(f"[*] 临时邮箱: {email}")
+    if email:
+        box = mailapi.Mailbox(email)
+        try:
+            box, seen, _r = acquire_and_send(prefer=email)
+        except RuntimeError as e:
+            log(f"[x] {e}")
+            return 1
+    else:
+        try:
+            box, seen, _r = acquire_and_send()
+        except RuntimeError as e:
+            log(f"[x] {e}")
+            return 1
+        email = box.email
+    log(f"[*] 邮箱: {email}({box.provider or '指定'})")
     log(f"[*] 密码: {password}")
 
-    jwt, raw = register(email, password)
+    jwt, raw = register(box, password, seen)
     if not jwt:
         log("[x] 注册失败:", json.dumps(raw, ensure_ascii=False)[:400])
         return 1

@@ -15,6 +15,7 @@
 !/app.py
 !/accounts.py
 !/tokenrouter_register.py
+!/mailapi.py
 !/tr_rotate.py
 !/clash_pipe.py
 !/backfill_stats.py

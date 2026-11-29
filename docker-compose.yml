@@ -38,6 +38,15 @@ services:
       # 换 IP：不接 mihomo 就留空，注册时跳过轮换（网关功能不受影响）
       CLASH_API: "${CLASH_API:-}"
       CLASH_SECRET: "${CLASH_SECRET:-set-your-secret}"
+      # 注册跑完回归的节点。容器里的节点名跟宿主机不一样，必须按你的订阅改，
+      # 否则 restore_home 切不过去、出口会一直漂。
+      HOME_NODE: "${HOME_NODE:-🇰🇷 韩国-2}"
+      HOME_CIDR: "${HOME_CIDR:-211.173.70.0/24}"
+
+      # 临时邮箱后端。留空=按 MAIL_ORDER 自动降级；被 tokenrouter 拉黑的域名
+      # 会自动跳过并记在 /data/mail_sessions.json，页面「临时邮箱」卡片能看到。
+      MAIL_PROVIDER: "${MAIL_PROVIDER:-}"
+      MAIL_ORDER: "${MAIL_ORDER:-temp_mail_org,tempmail_plus,mailnesia,guerrilla}"
 
     volumes:
       - ./data:/data

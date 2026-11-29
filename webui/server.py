@@ -341,36 +341,36 @@ def do_one(task, opts, ctx=None):
         step(task, "mail", "ok", email)
         task["email"] = email
     else:
-        # 1) 邮箱
+        # 1) 邮箱 / 2) 发码 —— 这两步现在绑在一起：tokenrouter 会拒一次性邮箱域名，
+        #    acquire_and_send 会换后端换域名重试，所以不能像以前那样各走各的。
         _ck(task, "准备邮箱")
-        step(task, "mail", "run")
-        if email:
-            log(task, f"使用邮箱 {email}" + ("（复用上一轮）" if ctx.get("email") else ""))
-        else:
-            email, _tok = tr.new_mailbox()
-            log(task, f"临时邮箱 {email}", "ok")
-        ctx["email"] = email
-        step(task, "mail", "ok", email)
-        task["email"] = email
-
-        # 2) 发码 / 3) 收码
         code = ctx.get("code")
         if code:
-            log(task, f"复用上一轮已收到的验证码 {code}，跳过发码 / 收码", "ok")
+            step(task, "mail", "ok", email)
             step(task, "send", "ok", "复用")
-            step(task, "code", "ok", code)
+            log(task, f"复用上一轮已收到的验证码 {code}，跳过发码 / 收码", "ok")
         else:
-            _ck(task, "发验证码")
+            step(task, "mail", "run")
             step(task, "send", "run")
-            seen = {m.get("id") for m in tr.mailbox_messages(email)}
-            r = tr.send_email_code(email, "REGISTER")
-            if not (r.get("data") or {}).get("mutationSendEmailVerificationCode"):
-                msg = ((r.get("errors") or [{}])[0].get("message") or str(r))[:200]
+            try:
+                box, seen, _r = tr.acquire_and_send(
+                    prefer=email or None,
+                    log=lambda m, lv="info": log(task, m, lv))
+            except RuntimeError as e:
+                msg = str(e)[:200]
+                step(task, "mail", "err", msg)
                 step(task, "send", "err", msg)
-                raise RuntimeError(f"发送验证码失败：{msg}")
+                raise
+            email = box.email
+            log(task, f"{'指定' if box.provider is None else box.provider} 邮箱 {email}", "ok")
+            step(task, "mail", "ok", email)
             log(task, "验证码邮件已发出", "ok")
             step(task, "send", "ok")
+        ctx["email"] = email
+        task["email"] = email
 
+        # 3) 收码
+        if not code:
             step(task, "code", "run")
             code = None
             end = time.time() + 180
@@ -384,7 +384,7 @@ def do_one(task, opts, ctx=None):
                 raise RuntimeError("未收到验证码邮件")
             ctx["code"] = code
             log(task, f"验证码 {code}", "ok")
-            step(task, "code", "ok", code)
+        step(task, "code", "ok", code)
 
         # 4) cap（token 可能一次性，换 IP 后重新解一次）
         _ck(task, "cap 验证")
@@ -701,6 +701,7 @@ def _data_paths():
         "policy_file": getattr(gw, "POLICY_FILE", None) if gw else None,
         "ip_file": getattr(rot, "STATE_FILE", None),
         "egress_file": getattr(rot, "EGRESS_MAP", None),
+        "mail_file": getattr(getattr(tr, "mailapi", None), "STATE_FILE", None),
     }
 
 
@@ -942,6 +943,12 @@ class Handler(BaseHTTPRequestHandler):
                                "data_dir_error": werr})
         if path == "/api/ip":
             return self._json({"ok": True, "ip": rot.status()})
+        if path == "/api/mail":
+            # 临时邮箱后端状态：谁在用、哪些域名被 tokenrouter 拉黑了、谁在冷却
+            try:
+                return self._json({"ok": True, **tr.mailapi.status()})
+            except Exception as e:
+                return self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
         if path == "/api/accounts":
             s = acc.summary()
             s["renew"] = {"before_days": RENEW_BEFORE, "days": RENEW_DAYS,

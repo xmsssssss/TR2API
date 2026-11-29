@@ -4,6 +4,7 @@
 !app.py
 !accounts.py
 !tokenrouter_register.py
+!mailapi.py
 !tr_rotate.py
 !clash_pipe.py
 !backfill_stats.py
@@ -25,6 +26,7 @@ stats.json.bak
 tokenrouter_key.json
 ip_state.json
 egress_map.json
+mail_sessions.json
 
 # 凭据和运行态：绝不能被 COPY 进镜像
 webui/auth.json

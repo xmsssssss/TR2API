@@ -53,7 +53,7 @@ def _key_identity(r):
 
 # ------------------------------------------------------------------ 导出
 def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
-          ip_file=None, egress_file=None, secrets=True, what="all"):
+          ip_file=None, egress_file=None, mail_file=None, secrets=True, what="all"):
     """打包成一份可迁移的 JSON。
 
     what: all | keys | stats | gateway
@@ -116,6 +116,21 @@ def build(keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
         eg = _read_json(egress_file, None)
         if isinstance(eg, dict):
             out["egress_map"] = eg
+        # 临时邮箱建箱记录：不跟着走的话，迁机器后老账号续期读不到信
+        ms = _read_json(mail_file, None)
+        if isinstance(ms, dict):
+            ms = dict(ms)
+            if not secrets:
+                sess = {}
+                for k, v in (ms.get("sessions") or {}).items():
+                    v = dict(v or {})
+                    v.pop("token", None)
+                    if isinstance(v.get("ctx"), dict):
+                        v["ctx"] = {a: b for a, b in v["ctx"].items() if a != "token"}
+                    sess[k] = v
+                ms["sessions"] = sess
+                ms["_redacted"] = ["sessions.*.token"]
+            out["mail_sessions"] = ms
     return out
 
 
@@ -230,7 +245,7 @@ def merge_tokens(local, incoming):
 
 
 def apply(bundle, keys_file=None, stats_file=None, tokens_file=None, policy_file=None,
-          ip_file=None, egress_file=None, mode="merge", what="all"):
+          ip_file=None, egress_file=None, mail_file=None, mode="merge", what="all"):
     """把导出包写回本地。返回每个部分的统计。"""
     if not isinstance(bundle, dict):
         raise ValueError("不是合法的导出文件")
@@ -238,7 +253,8 @@ def apply(bundle, keys_file=None, stats_file=None, tokens_file=None, policy_file
         raise ValueError(f"文件格式不匹配：{bundle.get('format')}")
     mode = "replace" if str(mode).lower() == "replace" else "merge"
     res = {"ok": True, "mode": mode, "keys": None, "stats": None,
-           "gateway": None, "ip_state": False, "egress_map": False}
+           "gateway": None, "ip_state": False, "egress_map": False,
+           "mail_sessions": False}
 
     if what in ("all", "keys") and keys_file and isinstance(bundle.get("keys"), list):
         d = _read_json(keys_file, {}) or {}
@@ -292,8 +308,33 @@ def apply(bundle, keys_file=None, stats_file=None, tokens_file=None, policy_file
                         cur.append(n)
             _write_json(egress_file, d)
             res["egress_map"] = True
+        if mail_file and isinstance(bundle.get("mail_sessions"), dict):
+            d = _read_json(mail_file, {}) or {}
+            merged = merge_mail(d, bundle["mail_sessions"])
+            _write_json(mail_file, merged)
+            res["mail_sessions"] = len(merged.get("sessions") or {})
 
     return res
+
+
+def merge_mail(local, incoming):
+    """临时邮箱建箱记录：会话按地址并集（本地已有的优先，别冲掉 token），
+    已拉黑域名并集，后端冷却各取较晚的那个。"""
+    local = local if isinstance(local, dict) else {}
+    incoming = incoming if isinstance(incoming, dict) else {}
+    out = {"sessions": dict(local.get("sessions") or {}),
+           "blocked": dict(local.get("blocked") or {}),
+           "down": dict(local.get("down") or {})}
+    for k, v in (incoming.get("sessions") or {}).items():
+        if k not in out["sessions"] and isinstance(v, dict):
+            out["sessions"][k] = v
+    for k, v in (incoming.get("blocked") or {}).items():
+        out["blocked"][k] = min(int(out["blocked"].get(k) or v), int(v))
+    for k, v in (incoming.get("down") or {}).items():
+        cur = out["down"].get(k) or {}
+        if float((v or {}).get("until") or 0) > float(cur.get("until") or 0):
+            out["down"][k] = v
+    return out
 
 
 def summary(bundle):
@@ -312,4 +353,5 @@ def summary(bundle):
         "attempts": len((bundle.get("stats") or {}).get("attempts") or []),
         "tokens": len((bundle.get("gateway") or {}).get("tokens") or []),
         "has_ip_state": isinstance(bundle.get("ip_state"), dict),
+        "mail_sessions": len((bundle.get("mail_sessions") or {}).get("sessions") or {}),
     }

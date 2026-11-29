@@ -282,6 +282,19 @@
       </div>
       <div id="impOut" class="hint" style="margin-top:10px"></div>
     </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
+        <h2>临时邮箱后端</h2>
+        <button id="refreshMail" class="ghost mini">刷新</button>
+      </div>
+      <div class="hint">
+        tokenrouter 会按域名拒收一次性邮箱。被拒的域名记进 <code>mail_sessions.json</code>，30 天内不再选；
+        某个后端被限流 / 连不上就冷却 15 分钟，自动降级到下一个。
+        域名黑名单是平台在更新的，被拉黑光了就改 <code>MAIL_ORDER</code> 或换自有域名 Catch-all。
+      </div>
+      <div id="mailWrap" class="muted" style="margin-top:10px">加载中…</div>
+    </section>
   </div>
 
   <!-- ============================================================ 已生成密钥 -->
@@ -535,7 +548,7 @@ function kpi(k, v, s, cls) {
 }
 
 /* ------------------------------------------------------------ tabs */
-const TAB_LOADERS = { stats: loadStats, keys: loadKeys, api: loadApi };
+const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); }, keys: loadKeys, api: loadApi };
 function showTab(name) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tabpage").forEach((p) => (p.hidden = p.id !== "page-" + name));
@@ -746,6 +759,55 @@ async function toggleAccount(email, disabled) {
   } catch (e) {
     toast(String(e.message || e));
   }
+}
+
+/* ------------------------------------------------------------ 临时邮箱后端 */
+async function loadMail() {
+  const box = $("#mailWrap");
+  if (!box) return;
+  try {
+    const r = await fetch("/api/mail");
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "读取失败");
+    renderMail(d);
+  } catch (e) {
+    box.innerHTML = `<span class="muted">读取失败：${escapeHtml(String(e.message || e))}</span>`;
+  }
+}
+
+function renderMail(d) {
+  const box = $("#mailWrap");
+  const blocked = d.blocked_domains || [];
+  const rows = (d.providers || []).map((p) => {
+    const dead = (p.blocked_domains || []).length;
+    const allDead = (p.domains || []).length && dead >= (p.domains || []).length;
+    const cool = Number(p.cooling_down || 0);
+    const state = cool > 0
+      ? `<span class="badge warn">冷却 ${Math.ceil(cool / 60)} 分钟</span>`
+      : allDead
+        ? `<span class="badge err">域名全被拉黑</span>`
+        : `<span class="badge ok">可用</span>`;
+    const doms = (p.domains || []).map((x) =>
+      (p.blocked_domains || []).includes(x)
+        ? `<code style="text-decoration:line-through;opacity:.55" title="已被 tokenrouter 拉黑">${escapeHtml(x)}</code>`
+        : `<code>${escapeHtml(x)}</code>`).join(" ");
+    return `<tr>
+      <td style="white-space:nowrap">${escapeHtml(p.label)}${
+        p.address_only ? ` <span class="muted" title="只凭邮箱地址就能读信，ck 失效续期时靠它兜底">·凭址可读</span>` : ""}</td>
+      <td>${state}</td>
+      <td style="line-height:1.9">${doms}</td>
+      <td class="muted">${escapeHtml(p.last_error || "")}</td>
+    </tr>`;
+  }).join("");
+  box.innerHTML = `
+    <div class="hint" style="margin-bottom:8px">
+      顺序 <code>${escapeHtml((d.order || []).join(" → "))}</code>${
+        d.forced ? ` · 优先 <code>${escapeHtml(d.forced)}</code>` : ""}
+      · 建箱记录 <b>${d.sessions || 0}</b> 条${
+        blocked.length ? ` · 已拉黑 <b>${blocked.length}</b> 个域名（<code>${escapeHtml(blocked.join(", "))}</code>）` : ""}
+    </div>
+    <table><thead><tr><th>后端</th><th>状态</th><th>域名</th><th>最近错误</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="4" class="muted">没有配置后端</td></tr>`}</tbody></table>`;
 }
 
 async function loadStats() {
@@ -1188,6 +1250,7 @@ function exportBundle(what, secrets) {
 }
 
 $("#expAll").addEventListener("click", () => exportBundle("all", true));
+$("#refreshMail") && $("#refreshMail").addEventListener("click", loadMail);
 $("#expKeys").addEventListener("click", () => exportBundle("keys", true));
 $("#expSafe").addEventListener("click", () => exportBundle("all", false));
 $("#impBtn").addEventListener("click", () => $("#impFile").click());

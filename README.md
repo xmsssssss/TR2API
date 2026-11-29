@@ -4,7 +4,8 @@
 app.py                    统一入口：一个端口同时提供注册机 UI 和 OpenAI 接口
 start_app.cmd             双击启动（端口 8090）
 
-tokenrouter_register.py   注册核心：temp-mail + go-captcha 滑动 + cap.js PoW/指纹 + emailRegister
+tokenrouter_register.py   注册核心：临时邮箱 + go-captcha 滑动 + cap.js PoW/指纹 + emailRegister
+mailapi.py                临时邮箱多后端（temp-mail.org / tempmail.plus / mailnesia / guerrillamail）
 accounts.py               账号存储 + ck 复用 + 自动续 key
 tr_rotate.py              出口 IP 轮换：切 Clash 节点躲 IP 限流 + 限流记账
 clash_pipe.py             通过 mihomo 命名管道操作代理组（不走 TCP 端口）
@@ -503,7 +504,7 @@ python migrate_30d.py          # 执行，可断点续跑
 |---|---|
 | ck 里的 JWT | **7 天**（`exp - iat` 精确 604800s，且无法续期） |
 | 光靠 session cookie | 无效（401，必须配 JWT） |
-| temp-mail 免费版邮件 | **1 天**（[官方说明](https://temp-mail.io/help/emails/how-long-does-temp-mail-last)） |
+| 临时邮箱邮件 | 后端而定，见「临时邮箱后端」一节；最稳的是自己域名 Catch-all |
 
 所以「等 key 快到期（29 天后）再续」是走不通的 —— 那时 ck 和邮箱都没了。
 正确做法：**每 6 天用 ck 换一把新的 30 天 key**，周期压在 JWT 寿命内，形成不断链的循环。
@@ -522,6 +523,75 @@ python accounts.py renew      # 手动跑一轮续期
 python accounts.py capture     # 给老账号补存 ck
 ```
 
+## 临时邮箱后端（域名被拉黑怎么办）
+
+2026-11 起 `tokenrouter` 开始**按邮箱域名**拒收一次性邮箱：
+
+```
+This email domain is not supported. Please sign up with a common email provider such as Gmail or Outlook.
+```
+
+原来用的 `temp-mail.io` 的 API 其实**一直活着**，是它的域名（`lnovic.com` / `ooynib.com` /
+`ruutukf.com` / `olipii.com`）全被拉黑了，所以表现为「注册发不出码」。
+
+关键点：这句报错是个**免费的域名探针** —— 发码失败回什么错误，就说明这个域名收不收。
+不用真的建邮箱、也不用真收到信，就能批量测域名。
+
+### 实测结果
+
+| 后端 | 域名 | 域名校验 | 真实收码 |
+|---|---|---|---|
+| `tempmail_plus` | `mailto.plus` | ✅ | ✅ ~13s |
+| `mailnesia` | `mailnesia.com` | ✅ | ✅ **~4s（最快）** |
+| `temp_mail_org` | `aluminico` / `bankours` / `dcodesign` / `epaiy` / `gotypes` / `jobkeeping` / `linuzer`（7 个轮换） | ✅ 全过 | ✅ ~8s |
+| `guerrilla` | `guerrillamailblock.com` | ✅ | ✅ ~24s |
+| — | `euploading.com`（mail.tm） | ❌ 已拉黑 | — |
+| — | temp-mail.io 全部域名 | ❌ 已拉黑 | — |
+| — | `maildrop.cc` / `ethereal.email` | ✅ 通过 | ❌ 150s 没到，弃用 |
+
+已丢弃的：`dropmail.me`（`legacy_token_disabled`）、`tempmail.lol`（2026-11-26 起建箱要账号）、
+`1secmail`（服务已停）。
+
+### 设计
+
+`mailapi.py` 一个文件搞定，无第三方依赖：
+
+1. **按 `MAIL_ORDER` 顺序降级**，某个后端 429 / 连不上就冷却 15 分钟跳到下一个；
+2. **域名黑名单记忆**：被 tokenrouter 拒过的域名记进 `mail_sessions.json`，30 天内不再选，
+   不再浪费发码配额（发码是有 IP 配额的，见下一节）；
+3. **建箱上下文落盘**：`temp_mail_org` 读信要 token，重启/迁移后靠这份记录仍能读；
+4. **`address_only` 后端优先做续期兜底**：`mailnesia` / `tempmail_plus` 只要地址就能读信 ——
+   `accounts.py` 续期时手里只有地址，没有建箱时的 token，只有这两个能兜住；
+5. 注册时「建箱」和「发码」绑在一起（`acquire_and_send`），因为域名是否被拉黑要发了才知道，
+   被拒就自动换后端换域名重试。
+
+```bash
+python mailapi.py status              # 后端 / 域名 / 冷却 / 黑名单状态
+python mailapi.py test                # 每个后端真建一个箱验证
+python mailapi.py read xx@mailnesia.com   # 直接读某个邮箱
+python mailapi.py unblock mailto.plus     # 手动解除黑名单
+```
+
+环境变量：
+
+```bash
+MAIL_PROVIDER=mailnesia     # 只优先用某个后端（不是硬锁，挂了照样降级）
+MAIL_ORDER=temp_mail_org,tempmail_plus,mailnesia,guerrilla   # 调整顺序
+```
+
+页面 `GET /api/mail` 返回同一份状态。
+
+### 最稳的方案：自己的域名 Catch-all
+
+实测 `xmser.ru` 这类**自有域名是放行的**（`mail.xmser.ru` 未测）。临时邮箱域名迟早会被加进
+黑名单，只有自家域名的 Catch-all 不会：
+
+1. 域名 MX 指向任意收信服务（Cloudflare Email Routing 转发到 Gmail 免费）；
+2. 用 Gmail 的 IMAP 应用专用密码读信（无限保留，不像免费临时邮箱 1 天就清）；
+3. 把读信逻辑加进 `mailapi.py` 的 `PROVIDERS` 即可，接口只有 `create()` / `read()` 两个方法。
+
+这样续期链条的寿命就不再受「临时邮箱保留几天」限制。
+
 ## 出口 IP 轮换（关键机制）
 
 后端对**账号相关操作**按 IP 记账，跟验证码对错无关：
@@ -538,7 +608,8 @@ python accounts.py capture     # 给老账号补存 ck
 1. 经 mihomo 命名管道（`\\.\pipe\verge-mihomo-production-*`）切换 Clash 节点；
 2. 探测新出口 IP，把被限流的 `/24` 记进 `ip_state.json`，冷却 6 小时内不再选；
 3. 注册/续期任务开跑前 `ensure_clean()`，被限流就换；跑完 `restore_home()` 回到
-   `🇭🇰 香港-优质节点`（老 key 的白名单都覆盖它，号池不会因为换 IP 掉线）。
+   `HOME_NODE`（默认 `🇰🇷 韩国-2` / `211.173.70.0/24`，可用环境变量覆盖，
+   老 key 的白名单都覆盖它，号池不会因为换 IP 掉线）。
 
 ### 找节点为什么要「带记忆」
 
@@ -606,5 +677,10 @@ python clash_scan_more.py 55   # 扫描节点，扩充 egress_map.json
 - 单号耗时实测 **45–90s**（含换 IP），cap.js PoW 占 8–18s 是大头；
   同一出口被限流时靠断点续跑只换 IP、不重头来，额外开销约 5s
 - 一个网段大约能开 **5~6 个号**，之后会在 `register` 处撞 `Too many verification attempts`
-- 风险提示：ck 链条一旦断掉（服务停摆 >7 天），续期就只能靠邮箱，而 temp-mail 免费版邮件只存 1 天。
-  要长期稳定，建议改用能长期收信的信箱注册。
+- 临时邮箱域名会被 `tokenrouter` 陆续拉黑（`temp-mail.io` 全域名、`mail.tm` 的
+  `euploading.com` 已经废了）。`mailapi.py` 会自动跳过黑名单域名并换后端，但**域名黑名单
+  是平台在更新的**，长期得靠自有域名 Catch-all，见「临时邮箱后端」一节
+- 风险提示：ck 链条一旦断掉（服务停摆 >7 天），续期就只能靠邮箱。老账号用的是
+  `temp-mail.io` 域名，那些邮箱早就过期且域名已拉黑 —— 这批号续期只能等 ck 还在的时候做，
+  一旦 ck 过期就救不回来了。新注册的号用 `mailnesia` / `tempmail_plus` 这类
+  「只凭地址就能读信」的后端，重启和迁移后仍可续期。
