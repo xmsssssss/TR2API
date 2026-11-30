@@ -6,6 +6,7 @@
 !tokenrouter_register.py
 !mailapi.py
 !tr_rotate.py
+!tr_login.py
 !clash_pipe.py
 !backfill_stats.py
 !gateway
