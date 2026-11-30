@@ -772,6 +772,21 @@ def _local_base(handler):
     return f"http://{host}"
 
 
+def _loopback_base(handler):
+    """探自己用回环地址，不要用 Host 头。
+
+    Host 头是浏览器访问用的公网地址。Docker 部署时容器拿它去请求自己的公网 IP，
+    要绕出去再回来，撞上 hairpin NAT / 防火墙 / 云安全组就是
+    `<urlopen error timed out>`；本地 127.0.0.1:8090 一切正常，所以本地测不出来。
+    探测本身只关心「网关在我这进程里通不通」，走 127.0.0.1 才是对的目标。
+    """
+    try:
+        port = handler.server.server_address[1]
+    except Exception:
+        port = 8090
+    return f"http://127.0.0.1:{port}"
+
+
 def probe_models(base, force=False):
     """走一遍自己的 /v1/models，拿到真实可用模型数（缓存 5 分钟）。"""
     now = time.time()
@@ -825,7 +840,7 @@ def openai_info(handler):
                   "last_error": (s.get("last_error") or "")[:160]}
                  for s in (st.get("pool") or [])],
     })
-    out["models"] = probe_models(base)
+    out["models"] = probe_models(_loopback_base(handler))
     return out
 
 

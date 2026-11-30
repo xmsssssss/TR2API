@@ -786,6 +786,23 @@ def load_keys(path):
     return out
 
 
+def _count_keys_in_file(path):
+    """文件里的原始条数和能用的条数，分开报。
+
+    号池显示 0 时，这两个数能立刻区分是「文件没读到」还是「读到了但全不可用」
+    （比如导入了脱敏包 —— 有 email 但没有 api_key）。
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return {"total": 0, "usable": 0, "error": "读不到"}
+    items = d.get("keys") if isinstance(d, dict) else d
+    items = items or []
+    tot = len(items) if isinstance(items, list) else 0
+    return {"total": tot, "usable": len(load_keys(path))}
+
+
 POOL = Pool(load_keys(KEYS_FILE))
 _load_tokens()
 load_policy()
@@ -865,6 +882,13 @@ class Handler(BaseHTTPRequestHandler):
                 "available": st["available"], "cooling": st["cooling"], "inflight": st["inflight"],
                 "total_requests": st["total_requests"], "ok_requests": st["ok"],
                 "rate_limited": st["rate_limited"], "failed": st["failed"],
+                # 诊断：容器里「号池 0/0」最常见的原因是读了另一个 keys 文件（DATA_DIR
+                # 没指对 / 数据卷没挂上），或者那个文件里的记录全被 disabled / 没有 api_key。
+                # 把路径和文件里的条数一起报出来，省得对着 0 猜。
+                "keys_file": KEYS_FILE,
+                "keys_in_file": _count_keys_in_file(KEYS_FILE),
+                "data_dir": DATA_DIR,
+                "proxy": PROXY or "(直连)",
             })
         if path == "/admin/pool":
             return self._json(200, POOL.stats())

@@ -1423,8 +1423,20 @@ $("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent)
   try {
     const r2 = await fetch("/health");
     const g = await r2.json();
-    $("#poolstat").textContent =
+    let line =
       `号池：${g.available}/${g.keys} 可用 · 在飞 ${g.inflight} · 每 key ${g.limit_per_key} 并发`;
+    // 号池为 0 时把原因直接写在脸上，不然只能去翻容器日志猜
+    if (!g.keys) {
+      const f = g.keys_in_file || {};
+      if (f.error) {
+        line += `｜读不到 ${g.keys_file || "keys.json"}（${f.error}）`;
+      } else if (f.total > 0 && f.usable === 0) {
+        line += `｜文件里有 ${f.total} 条但都不可用（缺 api_key 或已关闭）`;
+      } else if (!f.total) {
+        line += `｜${g.keys_file || "keys.json"} 里没有记录，先导入数据`;
+      }
+    }
+    $("#poolstat").textContent = line;
   } catch {
     $("#poolstat").textContent = "号池：离线";
   }
