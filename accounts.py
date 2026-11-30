@@ -198,6 +198,9 @@ def session_for(rec, log=print):
             _ck, con, auth = tr_login.refresh_ck(rec, log=log)
             log(f"    密码登录成功，已刷新 ck（deviceId={str(rec.get('device_id'))[:8]}…）")
             return con, auth
+        except tr_login.LoginThrottled:
+            # 限流跟这个号没关系，换号也一样登不进；交给上层换出口重来。
+            raise
         except Exception as e:
             log(f"    密码登录不行（{str(e)[:120]}），改走纯邮箱验证码")
 
@@ -267,6 +270,7 @@ def renew_due(before_days=DEFAULT_BEFORE, days=DEFAULT_DAYS, log=print, dry=Fals
         if dry:
             log("    （dry-run，不实际创建）")
             continue
+        seg = None
         try:
             ip, seg, _ = rot.ensure_clean(log=log)
             log(f"    出口 {ip or '?'}")
@@ -279,10 +283,24 @@ def renew_due(before_days=DEFAULT_BEFORE, days=DEFAULT_DAYS, log=print, dry=Fals
             d["keys"].append(new)
             save_all(d)
             renewed += 1
+        except tr_login.LoginThrottled as e:
+            # 限流是出口的锅，不是账号的锅：记一笔就换节点，别把号标成失败，
+            # 更不要继续拿同一个 IP 去撞下一个号（越撞锁越久）。
+            log(f"    [!] {e}")
+            log("    换出口后重试剩余账号")
+            failed.append({"email": rec["email"], "error": str(e), "throttled": True})
+            try:
+                rot.rotate(log=log)
+            except Exception as re:
+                log(f"    换出口也失败了：{re}")
+            time.sleep(8)
+            continue
         except Exception as e:
             msg = str(e)
             log(f"    [x] 续期失败：{msg}")
-            if rot.is_throttle_error(msg):
+            # seg 只有在 ensure_clean 成功之后才有值，以前这里直接引用会抛
+            # UnboundLocalError，把真实原因（限流/超时/密码错）整个盖掉。
+            if seg and rot.is_throttle_error(msg):
                 rot.mark_throttled(seg, msg)
                 rot.rotate(log=log)
             failed.append({"email": rec["email"], "error": msg})
@@ -300,11 +318,21 @@ def capture_ck(log=print):
         if _ck_valid(rec):
             continue
         log(f"[*] 补 ck: {rec['email']}")
+        seg = None
         try:
             rot.ensure_clean(log=log)
             con, auth = session_for(rec, log=log)
             save_all(d)
             done += 1
+        except tr_login.LoginThrottled as e:
+            log(f"    [!] {e} · 换出口")
+            failed.append({"email": rec["email"], "error": str(e), "throttled": True})
+            try:
+                rot.rotate(log=log)
+            except Exception as re:
+                log(f"    换出口也失败了：{re}")
+            time.sleep(8)
+            continue
         except Exception as e:
             log(f"    [x] {e}")
             failed.append({"email": rec["email"], "error": str(e)})

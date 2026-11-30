@@ -131,6 +131,36 @@ def need_code(raw):
     return node.get("result") == "NEED_LOGIN_VERIFICATION" or node.get("status") == 1005
 
 
+# 登录接口的「不是密码错」的临时性错误。这些绝不能当成密码错，
+# 否则会把好号误判成废号，也会白白去发一遍邮箱验证码。
+_THROTTLE_MARKS = (
+    "too many accounts attempted",
+    "too many attempts",
+    "too many requests",
+    "try again later",
+    "rate limit",
+    "频繁",
+    "稍后再试",
+)
+
+
+class LoginThrottled(RuntimeError):
+    """登录接口按 IP 限流（Too many accounts attempted from this IP）。换出口再试就有救。"""
+
+
+def is_throttled(raw=None, text=None):
+    """判断这次失败是不是限流（而不是密码错/号废了）。"""
+    blob = ""
+    if raw:
+        blob += json.dumps(raw.get("errors") or [], ensure_ascii=False)
+        blob += str((raw.get("data") or {}).get("message") or "")
+        blob += str((raw.get("node") or {}).get("result") or "")
+    if text:
+        blob += str(text)
+    low = blob.lower()
+    return any(m in low for m in _THROTTLE_MARKS)
+
+
 def message(raw):
     node = (raw or {}).get("node") or {}
     data = (raw or {}).get("data") or {}
@@ -162,6 +192,11 @@ def login_full(email, password, keep_dev=None, timeout=180, log=print, allow_ema
     if tok:
         log("    纯密码登录成功（deviceId 已受信，没要验证码）")
         return tok, raw, dev
+
+    # 限流是关键分支：这时候既不是密码错、也不是号废了，发邮箱码也一样登不进去，
+    # 所以必须立刻抛 LoginThrottled 让上层换出口，绝不能往下走到发码。
+    if is_throttled(raw):
+        raise LoginThrottled(f"登录被限流：{message(raw)}")
 
     if not need_code(raw):
         raise RuntimeError(f"密码登录失败：{message(raw)}")

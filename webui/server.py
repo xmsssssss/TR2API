@@ -134,9 +134,10 @@ def save_keys(d):
 def record_key(res, password, batch=None):
     d = load_keys()
     d.setdefault("keys", [])
-    # 注册时就把 deviceId 定下来: 首次密码登录过一次邮箱码之后, 它就成了免验证码的凭证
+    # deviceId 已在注册流程里坐实（密码+邮箱码走过一次），这里只负责落盘。
+    # 拿不到就退化成现生成一个 UUID —— 那种情况下续期会多要一次邮箱码。
     try:
-        dev = tr_login.device_id(res["email"])
+        dev = res.get("device_id") or tr_login.device_id(res["email"])
     except Exception:
         dev = ""
     d["keys"].insert(0, {
@@ -429,6 +430,27 @@ def do_one(task, opts, ctx=None):
         log(task, f"注册成功 userId={pbd_uid}", "ok")
         step(task, "register", "ok", email)
 
+        # 5.5) 绑定 deviceId —— 让这个号以后「只凭密码」就能续期
+        #      emailRegister 是不带 deviceId 的，注册时生成的 UUID 服务端根本没见过，
+        #      所以第一次用它登录必然要邮箱验证码。趁邮箱还能读信（mailnesia 几分钟就作废），
+        #      立刻过一次「密码+邮箱码」把 deviceId 坐实；之后续期就再也不用碰邮箱了。
+        #      这一步失败不影响 key 已经建好，只是以后续期要多走一次邮箱码。
+        try:
+            _ck(task, "绑定免验证码 deviceId")
+            dev = tr_login.device_id(email)
+            _tok, _raw, dev2 = tr_login.login_full(
+                email, password, keep_dev=dev, timeout=120,
+                log=lambda m: log(task, m, "info"))
+            ctx["device_id"] = dev2 or dev
+            log(task, "deviceId 已受信：以后续期只凭密码", "ok")
+        except tr_login.LoginThrottled as e:
+            # 限流不是这个号的问题，换出口再说；先把 deviceId 记下来，下次续期还能用
+            ctx["device_id"] = tr_login.device_id(email)
+            log(task, f"绑定 deviceId 被限流（{e}），稍后续期时会重试", "warn")
+        except Exception as e:
+            ctx["device_id"] = tr_login.device_id(email)
+            log(task, f"绑定 deviceId 失败（{str(e)[:100]}），续期时会重试", "warn")
+
     # 6) 控制台会话 → 7) 建 key → 8) 验证
     #    这一段单独重试：账号已经建好了，不能因为一次 SSL 断流就白扔。
     k = None
@@ -488,6 +510,7 @@ def do_one(task, opts, ctx=None):
         "model_count": n,
         "permanent": exp == -1,
         "ck": ck,
+        "device_id": ctx.get("device_id") or "",
     }
     record_key(res, password, task.get("batch"))
     return res

@@ -269,9 +269,24 @@ SEND_CODE = (
 
 
 def send_email_code(email, purpose="REGISTER"):
+    # r 必须先占位：取 captcha 失败时会 continue，三次都没拿到 key 的话
+    # 循环结束时 r 从未赋值，末尾 return r 就会抛 UnboundLocalError，
+    # 把「取验证码失败」这个真实原因整个盖掉（曾经就这样连挂 155 个号）。
+    r = None
+    last = ""
     for attempt in range(3):
-        d = http(GO_CAPTCHA)
+        try:
+            d = http(GO_CAPTCHA)
+        except Exception as e:
+            last = f"取 captcha 异常：{e}"
+            log(f"[!] {last}，重试 {attempt + 1}/3")
+            time.sleep(2)
+            continue
         if "captcha_key" not in d:
+            # 接口限流/维护时会回 {"http":429,...} 这种没有 captcha_key 的体
+            last = f"取 captcha 失败：{str(d)[:160]}"
+            log(f"[!] {last}，重试 {attempt + 1}/3")
+            time.sleep(2 + attempt * 2)
             continue
         point = solve_go_captcha(d)
         r = gql(SEND_CODE, {"email": email, "captchaKey": d["captcha_key"],
@@ -283,8 +298,12 @@ def send_email_code(email, purpose="REGISTER"):
         # 这两类是确定性的，重试只会白烧 IP 配额和 captcha 解题时间
         if "Too many accounts" in msg or "domain is not supported" in msg.lower():
             return r
-        log(f"[!] 发码失败({msg or r})，重试 {attempt + 1}/3")
+        last = msg or str(r)
+        log(f"[!] 发码失败({last})，重试 {attempt + 1}/3")
         time.sleep(2)
+    if r is None:
+        # 一次都没发出去（连 captcha 都没拿到），明确说是哪一步，别再冒 UnboundLocalError
+        raise RuntimeError(f"取验证码失败（{last or '未知'}）")
     return r
 
 
