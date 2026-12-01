@@ -143,8 +143,8 @@ def main():
                           {"model": "mock", "messages": [{"role": "user", "content": "hi"}]},
                           timeout=120)
     print(f"    结果 -> {st}  耗时 {secs:.2f}s")
-    if st not in (401, 403, 502, 429):
-        fails.append(f"整池全死时应报错，实得 {st}")
+    if st != 503:
+        fails.append(f"整池全死时应回 503（网关侧数据问题，别用 401 误导下游），实得 {st}")
     if secs > 30:
         fails.append(f"整池全死时耗时太长 {secs:.1f}s（应受 DEAD_TRY_LIMIT 限制）")
 

@@ -660,11 +660,28 @@ KEY_DEAD_MARKERS = ("unauthorized", "invalid api key", "invalid_api_key",
 DEAD_KEY_COOLDOWN = int(os.environ.get("DEAD_KEY_COOLDOWN", str(6 * 3600)))
 # 一次请求里最多连续撞几把失效 key 就放弃，免得整个池子都是废 key 时卡很久。
 DEAD_TRY_LIMIT = int(os.environ.get("DEAD_TRY_LIMIT", "6"))
+# 上游连接超时。上游抖的时候不要挂 10 分钟，宁可早失败。
+UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "120"))
+# 连续几次「网络层失败」（连不上 / SSL EOF / 超时）就放弃本次请求。
+# 这类故障换 key 也没用（全都走同一个出口），逐把重试只会让客户端干等到超时。
+NET_TRY_LIMIT = int(os.environ.get("NET_TRY_LIMIT", "3"))
 
 
 def _is_key_dead(code, reason):
     blob = f"{code or ''} {reason or ''}".lower()
     return any(m in blob for m in KEY_DEAD_MARKERS)
+
+
+def _is_ip_blocked(code, reason):
+    """上游按 IP 拒绝（Forbidden / ip_not_allowed）。
+
+    这多半是当前出口 IP 不在 key 的白名单里：换一把 key 可能就过了
+    （不同 key 的白名单不同），所以也当作「这把不可用，换下一把」，
+    但只短冷却 —— 换个代理节点就恢复了。
+    """
+    blob = f"{code or ''} {reason or ''}".lower()
+    return any(m in blob for m in ("forbidden", "ip_not_allowed", "ip not allowed",
+                                   "ip_not_in_whitelist"))
 
 
 def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
@@ -1240,7 +1257,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         max_try = max(2, len(POOL.states))
         last_err = ""
         last_upstream = None  # (status, headers, body) 所有 key 都不可用时原样回给客户端
-        dead_tries = 0        # 本次请求里撞到「key 失效」的次数
+        dead_tries = 0        # 本次请求里撞到「key 失效/出口被拒」的次数
+        net_tries = 0         # 本次请求里连不上上游的次数
 
         for attempt in range(max_try):
             try:
@@ -1253,7 +1271,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             conn = None
             handed_off = False
             try:
-                conn = make_conn(parsed.scheme, host, port, timeout=600)
+                conn = make_conn(parsed.scheme, host, port, timeout=UPSTREAM_TIMEOUT)
                 headers = {"Authorization": f"Bearer {st.key}", "Accept": self.headers.get("Accept") or "application/json",
                            "Accept-Encoding": "identity"}
                 ctype = self.headers.get("Content-Type")
@@ -1291,6 +1309,14 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         dead_tries += 1
                         log(f"key {st.masked} 失效（{reason[:60]}），"
                             f"冷却 {secs}s 换下一把 · 本次第 {dead_tries} 把")
+                    elif _is_ip_blocked(code, reason):
+                        # 出口 IP 不在这把 key 的白名单：换一把试，短冷却
+                        # （换代理节点后 probe 会把它放回来）
+                        should_cool = True
+                        secs = SHORT_COOLDOWN
+                        dead_tries += 1
+                        log(f"key {st.masked} 出口 IP 被拒（{reason[:50]}），"
+                            f"换下一把 · 本次第 {dead_tries} 把")
                     else:
                         should_cool = self._match_codes(f"{code} {reason}".lower())
                     if not should_cool:
@@ -1343,7 +1369,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             except Exception as e:
                 POOL.mark_error(st, f"upstream error: {e}")
                 POOL.failed += 1
-                last_err = str(e)
+                last_err = f"{type(e).__name__}: {e}"
+                net_tries += 1
+                if net_tries >= NET_TRY_LIMIT:
+                    # 连不上上游换 key 也没用（都走同一个出口），别再逐把空转
+                    log(f"[!] 连续 {net_tries} 次上游网络故障，放弃本次请求：{last_err[:70]}")
+                    break
                 continue
             finally:
                 if conn is not None:
@@ -1356,12 +1387,31 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         POOL.failed += 1
         if last_upstream:
             status, hdrs, raw = last_upstream
+            if dead_tries > 0:
+                # 走到这里说明每一把试过的 key 都被上游拒了（失效或出口 IP 不允许）。
+                # 这是网关侧的数据/出口问题，不是下游的 gateway token 错了 ——
+                # 用 503 说清楚，免得下游对着 401 反复查自己的密钥。
+                self._log_req(path, model, t0, 503, False,
+                              err=f"{dead_tries} keys rejected: {last_err}",
+                              stream=stream_req)
+                kind = ("key 可能已失效或过期（看 /health 的 pool_vs_file，"
+                        "必要时 POST /admin/reload 或重新导入带 api_key 的数据）"
+                        if "forbidden" not in (last_err or "").lower() else
+                        "出口 IP 不在 key 白名单（换代理节点，或给 key 加 allow_ips）")
+                return self._err(503,
+                                 f"upstream rejected {dead_tries} keys in a row "
+                                 f"(last: {last_err}). {kind}",
+                                 "gateway_keys_rejected")
             self._log_req(path, model, t0, status, False, err=last_err,
                           stream=stream_req)
             self._send_cached(status, hdrs, raw)
             return
         self._log_req(path, model, t0, 502, False, err=f"all keys failed: {last_err}",
                       stream=stream_req)
+        if net_tries > 0:
+            # 全是网络层故障：502/504 比 401 有用得多，下游能据此重试而不是查密钥
+            return self._err(504, f"upstream network failure after {net_tries} tries: "
+                                  f"{last_err}", "upstream_timeout")
         return self._err(502, f"all keys failed: {last_err}", "upstream_error")
 
     def _send_cached(self, status, headers, raw):

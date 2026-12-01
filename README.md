@@ -603,6 +603,18 @@ Cherry Studio / OpenWebUI / LobeChat 等只认 `prompt_tokens_details.cached_tok
 
 `stale: true` 就是「导入/重新注册了新数据，但网关进程还拿着旧 key 在跑」，`POST /admin/reload` 或重启即可。配合上面的失效 key 自动换 key，即使混进少量废 key，下游也不会再看到 401。
 
+### 下游会看到哪些错误码
+
+| 状态 | `code` | 含义 | 怎么处理 |
+|---|---|---|---|
+| `401` | `invalid gateway token` | **下游自己的 key 错了**（只有这一种 401） | 换成 `/api/gateway/token` 里那把 |
+| `503` | `gateway_keys_rejected` | 号池里的 key 被上游连续拒绝（失效或出口 IP 不白名单） | 看 `/health` 的 `pool_vs_file`，`POST /admin/reload` 或重导数据；IP 问题就换代理节点 |
+| `504` | `upstream_timeout` | 连不上上游（`NET_TRY_LIMIT` 次连续网络故障） | 网络/代理问题，稍后重试 |
+| `502` | `upstream_error` | 其它失败 | 看响应里的 `message` |
+| `429` | `rate_limit_error` | 全池冷却中 | 按 `Retry-After` 退避 |
+
+上游返回的 `401 Unauthorized` 不会再原样透给下游 —— 那会让人误以为自己的 token 错了。网关会先换 key 重试（`DEAD_TRY_LIMIT` 次），全试完才用 `503` 说明真实原因。
+
 ## key 有效期、白名单与自动续期
 
 后端策略实测（三条互斥）：
