@@ -30,6 +30,11 @@ services:
       COOLDOWN_CODES: "429,insufficient_user_quota,ip_not_allowed"
       HEALTH_INTERVAL: "600"
 
+      # 缓存数透传比例（0~1）：上游命中数按比例改写后再发给下游。
+      #   1 = 原值透传（默认）；0 = 下游一律看到 cached_tokens: 0；0~1 = 按比例缩放。
+      # 留空 = 用 policy.json 里的值，都没有就按 1。页面「模型策略」里也能直接拖。
+      CACHE_RATIO: "${CACHE_RATIO:-}"
+
       # 续期：ck 只有 7 天，所以 6 天换一把 30 天的新 key
       RENEW_BEFORE: "6"
       RENEW_DAYS: "30"

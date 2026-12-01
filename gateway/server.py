@@ -316,11 +316,17 @@ def parse_usage(j):
 
 
 def normalize_usage(j):
-    """把 usage 里的缓存字段补成两套都有，返回是否改动过。
+    """把 usage 里的缓存字段补成两套都有，并按 cache_ratio 改写后再发下游。
 
     上游（vLLM / DeepSeek）给的是 prompt_cache_hit_tokens，
     而 OpenAI 兼容客户端只认 prompt_tokens_details.cached_tokens —— 不补的话
     下游永远显示「缓存 0」。反向也补一遍，DeepSeek 原生客户端同样能读。
+
+    cache_ratio 决定「缓存数往下游透传多少」：
+      1 = 原值（默认，行为跟以前完全一样）；
+      0 = 一律发 0，下游看不到缓存；
+      0~1 = 按比例缩放，prompt_tokens 保持不变，只有缓存那一组字段被改，
+             miss = prompt_tokens - 命中数 同步重算，保证下游自己加得回来。
     """
     if not isinstance(j, dict):
         return False
@@ -335,33 +341,71 @@ def normalize_usage(j):
         d = {}
         u["prompt_tokens_details"] = d
         changed = True
-    hit = d.get("cached_tokens")
-    if hit is None:
-        hit = u.get("prompt_cache_hit_tokens")
-        if hit is None:
-            hit = u.get("cache_read_input_tokens")
-        d["cached_tokens"] = int(hit or 0)
+    had_hit = "prompt_cache_hit_tokens" in u
+    had_miss = "prompt_cache_miss_tokens" in u
+    # 上游真实命中数：三种口径随便哪个有就用哪个（优先级：OpenAI > DeepSeek > Anthropic）
+    raw = d.get("cached_tokens")
+    if raw is None:
+        raw = u.get("prompt_cache_hit_tokens")
+    if raw is None:
+        raw = u.get("cache_read_input_tokens")
+    try:
+        hit = int(raw or 0)
+    except (TypeError, ValueError):
+        hit = 0
+    sent = scale_cached(hit)
+    prompt = 0
+    try:
+        prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    except (TypeError, ValueError):
+        prompt = 0
+
+    # OpenAI 口径
+    if d.get("cached_tokens") != sent:
+        d["cached_tokens"] = sent
         changed = True
-    hit = int(hit or 0)
-    if "prompt_cache_hit_tokens" not in u:
-        u["prompt_cache_hit_tokens"] = hit
-        if u.get("prompt_tokens"):
-            u["prompt_cache_miss_tokens"] = max(0, int(u["prompt_tokens"]) - hit)
+    # Anthropic 兼容里也可能有 input_tokens_details.cached_tokens
+    idd = u.get("input_tokens_details")
+    if isinstance(idd, dict) and "cached_tokens" in idd and idd.get("cached_tokens") != sent:
+        idd["cached_tokens"] = sent
+        changed = True
+    # DeepSeek / vLLM 口径
+    if not had_hit:
+        u["prompt_cache_hit_tokens"] = sent
+        changed = True
+    elif u.get("prompt_cache_hit_tokens") != sent:
+        u["prompt_cache_hit_tokens"] = sent
+        changed = True
+    # miss 要和改完的命中数对得上，否则下游自己一减就发现对不上。
+    # 只在「改了命中数」或「本来没有 miss」时重算；ratio=1 且上游自带 miss 就保留原值。
+    if prompt > 0 and (not had_miss or sent != hit):
+        miss = max(0, prompt - sent)
+        if u.get("prompt_cache_miss_tokens") != miss:
+            u["prompt_cache_miss_tokens"] = miss
+            changed = True
+    # Anthropic 原始口径
+    if "cache_read_input_tokens" in u and u.get("cache_read_input_tokens") != sent:
+        u["cache_read_input_tokens"] = sent
         changed = True
     return changed
 
 
 def fix_json_body(raw):
-    """非流式 JSON 响应：补完 usage 再转发。解析不了就原样返回。"""
+    """非流式 JSON 响应：补完 usage 再转发。
+
+    返回 (转发用的 body, 上游真实用量)。真实用量是在按 cache_ratio 改写之前取的，
+    网关自己的统计永远反映上游实际缓存命中，不跟下发给客户端的数混在一起。
+    """
     if not raw or b'"usage"' not in raw:
-        return raw
+        return raw, None
     try:
         j = json.loads(raw.decode("utf-8"))
     except Exception:
-        return raw
+        return raw, None
+    true_usage = parse_usage(j)
     if not normalize_usage(j):
-        return raw
-    return json.dumps(j, ensure_ascii=False).encode("utf-8")
+        return raw, true_usage
+    return json.dumps(j, ensure_ascii=False).encode("utf-8"), true_usage
 
 
 def fix_sse_line(line):
@@ -401,11 +445,31 @@ def inject_usage(body):
 
 # ------------------------------------------------------------------ 模型策略
 # 默认只放行名字里带 "free" 的模型，其余一律 403（不消耗号池、不占并发）。
-_policy = {"free_only": True, "pattern": ["free"]}
+#
+# cache_ratio：把上游的「缓存命中 token 数」按比例改写后再发给下游。
+#   0    = 不转换：下游永远看到 cached_tokens=0（相当于关闭缓存计费口径）
+#   1    = 原值透传：上游给多少就发多少
+#   0~1  = 按比例缩放：下游看到 round(上游命中数 × ratio)
+# prompt_tokens 不动，只改 cached_tokens / prompt_cache_hit_tokens /
+# prompt_cache_miss_tokens 这一组互相咬合的字段。
+_policy = {"free_only": True, "pattern": ["free"], "cache_ratio": 1.0}
+
+
+def _clamp_ratio(v):
+    """把 cache_ratio 收成 0~1 的浮点；空值返回 None（表示「没配」）。"""
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f:                      # NaN
+        return 1.0
+    return max(0.0, min(1.0, f))
 
 
 def load_policy():
-    """gateway/policy.json：{"free_only": true, "pattern": ["free"]}"""
+    """gateway/policy.json：{"free_only": true, "pattern": ["free"], "cache_ratio": 1.0}"""
     global _policy
     d = {}
     try:
@@ -425,7 +489,12 @@ def load_policy():
     if not isinstance(pat, list) or not pat:
         pat = ["free"]
     pats = [str(p).strip().lower() for p in pat if str(p).strip()]
-    _policy = {"free_only": bool(fo), "pattern": pats or ["free"]}
+    cr = _clamp_ratio(d.get("cache_ratio"))
+    if cr is None:
+        cr = _clamp_ratio(os.environ.get("CACHE_RATIO"))
+    if cr is None:
+        cr = 1.0
+    _policy = {"free_only": bool(fo), "pattern": pats or ["free"], "cache_ratio": cr}
     return _policy
 
 
@@ -433,7 +502,7 @@ def policy():
     return _policy
 
 
-def save_policy(free_only=None, pattern=None):
+def save_policy(free_only=None, pattern=None, cache_ratio=None):
     d = dict(_policy)
     if free_only is not None:
         d["free_only"] = bool(free_only)
@@ -441,12 +510,39 @@ def save_policy(free_only=None, pattern=None):
         if isinstance(pattern, str):
             pattern = pattern.split(",")
         d["pattern"] = [str(p).strip().lower() for p in pattern if str(p).strip()] or ["free"]
+    if cache_ratio is not None:
+        cr = _clamp_ratio(cache_ratio)
+        if cr is None:
+            raise ValueError("cache_ratio 必须是 0~1 之间的数字")
+        d["cache_ratio"] = cr
     try:
         with open(POLICY_FILE, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
     except Exception as e:
         log(f"[!] 写 {POLICY_FILE} 失败: {e}")
     return load_policy()
+
+
+def cache_ratio():
+    """当前缓存命中数的透传比例（0~1）。"""
+    return _policy.get("cache_ratio", 1.0)
+
+
+def scale_cached(hit, ratio=None):
+    """上游命中数 hit 按比例换算成要发给下游的数。
+
+    ratio=1 原值、ratio=0 归零、中间值四舍五入。缓存数为 0 时直接 0，
+    保证「本来就没命中」的请求不会因为比例凭空多出缓存。
+    """
+    hit = int(hit or 0)
+    if hit <= 0:
+        return 0
+    r = cache_ratio() if ratio is None else float(ratio)
+    if r >= 1.0:
+        return hit
+    if r <= 0.0:
+        return 0
+    return int(hit * r + 0.5)
 
 
 def is_free_model(name):
@@ -889,6 +985,7 @@ class Handler(BaseHTTPRequestHandler):
                 "keys_in_file": _count_keys_in_file(KEYS_FILE),
                 "data_dir": DATA_DIR,
                 "proxy": PROXY or "(直连)",
+                "cache_ratio": cache_ratio(),
             })
         if path == "/admin/pool":
             return self._json(200, POOL.stats())
@@ -976,14 +1073,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "keys": n})
 
     def _admin_policy(self, body):
-        """切换模型白名单：free_only 开关 + pattern（逗号分隔关键词）。"""
+        """切换模型白名单（free_only + pattern）与缓存透传比例（cache_ratio）。"""
         try:
             d = json.loads(body.decode() or "{}")
         except Exception:
             d = {}
         fo = d.get("free_only")
-        p = save_policy(free_only=(None if fo is None else bool(fo)), pattern=d.get("pattern"))
-        log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])}")
+        try:
+            p = save_policy(free_only=(None if fo is None else bool(fo)),
+                            pattern=d.get("pattern"),
+                            cache_ratio=d.get("cache_ratio"))
+        except ValueError as e:
+            return self._json(400, {"ok": False, "error": str(e)})
+        log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])} "
+            f"cache_ratio={p['cache_ratio']}")
         return self._json(200, {"ok": True, **p})
 
     def _admin_tokens(self, body):
@@ -1158,15 +1261,11 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                   stream=True, key=st.key)
                     return
                 raw = resp.read()
+                usage = None
                 if _policy["free_only"] and path.rstrip("/") == "/v1/models":
                     raw = filter_models(raw)
                 else:
-                    raw = fix_json_body(raw)
-                usage = None
-                try:
-                    usage = parse_usage(json.loads(raw.decode("utf-8")))
-                except Exception:
-                    usage = None
+                    raw, usage = fix_json_body(raw)
                 self._pipe_raw(resp, raw)
                 POOL.ok += 1
                 self._log_req(path, model, t0, resp.status, True, usage=usage,
@@ -1291,6 +1390,11 @@ def main():
     log(f"请求记录：{REQLOG.agg['requests']} 条（含历史 {_REQ_HISTORY} 行）  {REQ_FILE}")
     p = policy()
     log(f"模型策略：{'只放行 ' + '/'.join(p['pattern']) + ' 模型' if p['free_only'] else '不限制'}  {POLICY_FILE}")
+    cr = p["cache_ratio"]
+    log("缓存透传："
+        + ("原值透传" if cr >= 1.0 else
+           "下游一律 0（不转换）" if cr <= 0.0 else f"按 {cr:g} 比例缩放命中数")
+        + f"  cache_ratio={cr:g}")
     log(f"网关地址：http://{HOST}:{PORT}   （OpenAI base_url = http://{HOST}:{PORT}/v1）")
     log(f"监控页：http://{HOST}:{PORT}/pool   池状态 JSON：/admin/pool")
     start_health_loop(POOL)

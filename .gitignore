@@ -1,4 +1,4 @@
-﻿# 默认全部忽略，只放行交付物。
+# 默认全部忽略，只放行交付物。
 # 这个目录里混着大量一次性探测脚本和真实账号数据（keys.json 含 api_key / 密码 / ck），
 # 用黑名单迟早漏，所以反过来写：没被显式放行的都不进仓库。
 /*
@@ -33,6 +33,9 @@
 /gateway/*
 !/gateway/server.py
 !/gateway/README.md
+!/gateway/mock_upstream.py
+!/gateway/test_gateway.py
+!/gateway/test_cache_ratio.py
 
 # --- 注册机 UI ---
 !/webui/

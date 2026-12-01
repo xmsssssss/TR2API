@@ -1,4 +1,4 @@
-﻿# TokenRouter 工具箱（注册机 + 号池网关，单端口）
+# TokenRouter 工具箱（注册机 + 号池网关，单端口）
 
 ```
 app.py                    统一入口：一个端口同时提供注册机 UI 和 OpenAI 接口
@@ -84,7 +84,7 @@ data/
 ├── auth.json                 网页登录密码（PBKDF2 哈希）
 └── gateway/
     ├── gateway_tokens.json   对外 key
-    ├── policy.json           模型白名单
+    ├── policy.json           模型白名单 + 缓存透传比例
     ├── requests.jsonl        请求记录
     └── pool_state.json       冷却状态
 ```
@@ -104,6 +104,7 @@ data/
 | `RENEW_BEFORE` / `RENEW_DAYS` | `6` / `30` | ck 只有 7 天，所以 6 天换一把 30 天的新 key |
 | `CLASH_API` | 空 | mihomo 控制端口；不设就不做换 IP |
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
+| `CACHE_RATIO` | 空（按 `1`） | 缓存命中数透传比例 `0~1`，`0` 下游恒为 0，`1` 原值；留空用 `policy.json` 里的值 |
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
 
@@ -335,7 +336,7 @@ curl -b cookie.txt -H 'Content-Type: application/json' \
   "counts": {"keys": 310, "attempts": 412},
   "keys": [{"email": "...", "api_key": "...", "ck": {...}, "disabled": false, ...}],
   "stats": {"attempts": [...], "renew": {...}, "since": "..."},
-  "gateway": {"tokens": [...], "policy": {"free_only": true, "pattern": ["free"]}},
+  "gateway": {"tokens": [...], "policy": {"free_only": true, "pattern": ["free"], "cache_ratio": 1.0}},
   "ip_state": {"ips": {"183.87.152.0/24": {"until": 1795900000}}, "dead": {}},
   "egress_map": {"183.87.152.0/24": ["🇭🇰 香港-优质节点"]}
 }
@@ -480,13 +481,43 @@ free 模型    -> 200（正常返回，usage 照常记账）
 配置在 `gateway/policy.json`，改完立即生效，不用重启：
 
 ```json
-{"free_only": true, "pattern": ["free"]}
+{"free_only": true, "pattern": ["free"], "cache_ratio": 1.0}
 ```
 
 - `free_only`：`true` 开白名单，`false` 全放开
 - `pattern`：关键词数组（子串匹配，不区分大小写），比如加 `["free","flash"]` 连 flash 一起放
+- `cache_ratio`：缓存命中数往下游透传的比例，`0~1`（见下一节）
 - 环境变量 `FREE_ONLY=0` 可在没有配置文件时默认放开
-- 接口：`GET/POST /api/gateway/policy {free_only, pattern}`（UI 上就是「模型策略」卡片）、`/admin/policy`
+- 环境变量 `CACHE_RATIO` 可作为 `cache_ratio` 的兜底（配置文件里没写才生效）
+- 接口：`GET/POST /api/gateway/policy {free_only, pattern, cache_ratio}`（UI 上就是「模型策略」卡片）、`/admin/policy`
+
+### 缓存数透传比例 `cache_ratio`
+
+上游返回的「缓存命中 token 数」可以按比例改写后再发给下游，用来决定下游能看到多少缓存命中：
+
+| `cache_ratio` | 下游拿到的 `cached_tokens` |
+|---|---|
+| `1`（默认） | 上游真实命中数，原值透传 |
+| `0.5` | `round(真实命中 × 0.5)` |
+| `0` | 恒为 `0`，下游看不到缓存 |
+
+只改缓存这一组互相咬合的字段，`prompt_tokens` 永远不动：
+
+```json
+// 上游: {"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":800}}
+// ratio=0.5 时下游收到:
+{"prompt_tokens":1000,
+ "prompt_tokens_details":{"cached_tokens":400},
+ "prompt_cache_hit_tokens":400,
+ "prompt_cache_miss_tokens":600}
+```
+
+- `prompt_cache_miss_tokens` 会跟着重算成 `prompt_tokens - 命中数`，下游自己一减能对上
+- 上游命中本来就是 0 的请求不会被比例「放大」，永远是 0
+- 三种口径同步改：`prompt_tokens_details.cached_tokens`、`prompt_cache_hit_tokens`、`cache_read_input_tokens`
+- 流式和非流式都生效（流式改的是 `data:` 里最后那条带 `usage` 的事件）
+- 网关自己的统计（`requests.jsonl` / 页面「缓存命中」）记的是**上游真实值**，不跟下发给客户端的数混淆
+- UI「模型策略」卡片里拖滑块或填精确值，点保存即生效；也可以直接改 `policy.json` 或设 `CACHE_RATIO`
 
 ## 请求记录（用量 / 缓存 / 成败）
 

@@ -29,6 +29,7 @@
     width:100%;background:#0a0f18;border:1px solid var(--line);border-radius:9px;color:var(--txt);
     padding:10px 12px;font-size:13.5px;outline:none;transition:.15s}
   input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,130,246,.15)}
+  input[type=range]{width:100%;height:22px;padding:0;background:transparent;accent-color:var(--accent);cursor:pointer}
   .row{display:flex;gap:12px;flex-wrap:wrap}
   .row>*{flex:1;min-width:130px}
   .check{display:flex;align-items:center;gap:9px;margin-top:14px;font-size:13px;color:var(--txt)}
@@ -370,6 +371,17 @@
         <input id="freeOnly" type="checkbox" checked />
         <label for="freeOnly" style="margin:0;color:var(--txt)">只放行关键词匹配的模型，其余请求直接 403</label>
       </div>
+      <div class="row" style="margin-top:16px;align-items:flex-end">
+        <div style="flex:2;min-width:200px">
+          <label for="cacheRatio">缓存数透传比例 <code id="cacheRatioVal">1.00</code></label>
+          <input id="cacheRatio" type="range" min="0" max="1" step="0.01" value="1" />
+        </div>
+        <div style="max-width:120px">
+          <label for="cacheRatioNum">精确值</label>
+          <input id="cacheRatioNum" type="number" min="0" max="1" step="0.01" value="1" />
+        </div>
+      </div>
+      <div class="hint" id="cacheHint">—</div>
       <div class="hint" id="policyHint">—</div>
     </section>
 
@@ -1054,10 +1066,31 @@ print(r.choices[0].message.content)`;
 }
 
 /* ------------------------------------------------------------ 模型策略 */
+function fmtRatio(v) {
+  const n = Number(v);
+  return (Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1).toFixed(2);
+}
+
+function ratioHint(r) {
+  if (r >= 1) return "上游给多少缓存就发多少，下游看到的是<b>真实命中数</b>。";
+  if (r <= 0) return "下游一律看到 <code>cached_tokens: 0</code>：缓存完全不透传（<code>prompt_tokens</code> 不变）。";
+  return `下游看到 <code>round(真实命中数 × ${fmtRatio(r)})</code>：按比例缩减，` +
+         "<code>prompt_cache_miss_tokens</code> 会同步重算，下游自己加得回来。";
+}
+
+function setRatioInputs(v, skipNum) {
+  const s = fmtRatio(v);
+  if ($("#cacheRatio")) $("#cacheRatio").value = s;
+  if (!skipNum && $("#cacheRatioNum")) $("#cacheRatioNum").value = s;
+  if ($("#cacheRatioVal")) $("#cacheRatioVal").textContent = s;
+  if ($("#cacheHint")) $("#cacheHint").innerHTML = "缓存数透传比例：" + ratioHint(Number(s));
+}
+
 function renderPolicy(p) {
   p = p || {};
   $("#freeOnly").checked = !!p.free_only;
   $("#freePat").value = (p.pattern || []).join(",");
+  setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio);
   $("#policyHint").innerHTML = p.free_only
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
@@ -1068,6 +1101,7 @@ async function applyPolicy() {
   const body = {
     free_only: $("#freeOnly").checked,
     pattern: ($("#freePat").value || "").trim() || "free",
+    cache_ratio: fmtRatio($("#cacheRatioNum").value),
   };
   try {
     const r = await fetch("/api/gateway/policy", {
@@ -1077,7 +1111,8 @@ async function applyPolicy() {
     const d = await r.json();
     if (!d.ok) throw new Error(d.error || "保存失败");
     renderPolicy(d);
-    toast(d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制");
+    toast((d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制") +
+          " · 缓存比例 " + fmtRatio(d.cache_ratio));
     loadApi();
   } catch (e) {
     toast(String(e.message || e));
@@ -1396,6 +1431,9 @@ $("#refreshApi").addEventListener("click", loadApi);
 $("#refreshReq").addEventListener("click", loadReqs);
 $("#genToken").addEventListener("click", genToken);
 $("#savePolicy").addEventListener("click", applyPolicy);
+$("#cacheRatio").addEventListener("input", (e) => setRatioInputs(e.target.value));
+$("#cacheRatioNum").addEventListener("input", (e) => setRatioInputs(e.target.value, true));
+$("#cacheRatioNum").addEventListener("change", (e) => setRatioInputs(e.target.value));
 $("#clearTokens").addEventListener("click", clearTokens);
 $("#keySearch").addEventListener("input", renderKeys);
 $("#copyAllKeys").addEventListener("click", () => {
