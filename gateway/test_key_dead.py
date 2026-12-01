@@ -130,14 +130,20 @@ def main():
     if downstream_401:
         fails.append(f"仍有 {len(downstream_401)} 条 401 漏给下游")
 
+    # ---- 管理面不该裸奔：不带 token 的写操作必须被挡住
+    print("[5] 不带 token 调 /admin/cooldown（应为 401）：")
+    st, _, _ = call("/admin/cooldown", {"seconds": 0}, auth=False)
+    print(f"    结果 -> {st}")
+    if st != 401:
+        fails.append(f"/admin/cooldown 没鉴权，实得 {st}")
+
     # ---- 整池全死：应该快速失败，不空转
-    print("[5] 整池换成死 key，验证快速失败：")
+    print("[6] 整池换成死 key，验证快速失败：")
     setup(["sk-deadAAAA", "sk-deadBBBB", "sk-deadCCCC"])
-    st, body, secs = None, None, None
-    try:
-        OPENER.open(f"http://127.0.0.1:{GW_PORT}/admin/reload", data=b"{}", timeout=20).read()
-    except Exception:
-        pass
+    st, rb, _ = call("/admin/reload", {})       # /admin/* 要鉴权，必须带 token
+    print(f"    reload -> {st}")
+    if st != 200:
+        fails.append(f"/admin/reload 带 token 应该 200，实得 {st}: {rb[:100]}")
     call("/admin/cooldown", {"seconds": 0})       # 清冷却，让死 key 重新进池
     st, body, secs = call("/v1/chat/completions",
                           {"model": "mock", "messages": [{"role": "user", "content": "hi"}]},

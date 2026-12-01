@@ -90,13 +90,34 @@ class UnifiedHandler(web.Handler, gw.Handler):
         return web.Handler.do_POST(self)
 
     def do_OPTIONS(self):
-        # 预检直接放过（本地服务，允许浏览器跨域调 /v1）
+        # 只给 /v1 开跨域预检。以前这里对任意路径都回 Access-Control-Allow-Origin: *，
+        # 而 /admin/* 又不鉴权 —— 等于任何网页都能跨域改模型策略、加删对外 key、
+        # 把整个号池打进冷却。管理面不开跨域，浏览器就直接被 CORS 挡住。
+        path = urllib.parse.urlparse(self.path).path
+        if not path.startswith("/v1/"):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+
+class UnifiedServer(ThreadingHTTPServer):
+    """客户端半路断开是常态，别把整段 traceback 刷到 stderr 里。"""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        etype = sys.exc_info()[0]
+        if etype in (ConnectionResetError, ConnectionAbortedError,
+                     BrokenPipeError, TimeoutError):
+            return
+        print(f"[!] 连接处理异常 {getattr(etype, '__name__', etype)}: "
+              f"{sys.exc_info()[1]}", flush=True)
 
 
 def main():
@@ -114,7 +135,7 @@ def main():
     web.ON_KEY.append(lambda: gw.reload_pool(gw.POOL))
     web.start_renew_loop()
 
-    srv = ThreadingHTTPServer((host, port), UnifiedHandler)
+    srv = UnifiedServer((host, port), UnifiedHandler)
     srv.daemon_threads = True
 
     pool = gw.POOL

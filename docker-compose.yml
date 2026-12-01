@@ -28,7 +28,23 @@ services:
       KEY_LIMIT: "${KEY_LIMIT:-10}"
       COOLDOWN: "${COOLDOWN:-86400}"
       COOLDOWN_CODES: "429,insufficient_user_quota,ip_not_allowed"
-      HEALTH_INTERVAL: "600"
+      HEALTH_INTERVAL: "${HEALTH_INTERVAL:-600}"
+      # 429 只用短冷却 + 有上限：否则一次请求就能把整个号池冷却一整天
+      RATE_COOLDOWN: "${RATE_COOLDOWN:-90}"
+      RATE_TRY_LIMIT: "${RATE_TRY_LIMIT:-20}"
+      DEAD_KEY_COOLDOWN: "${DEAD_KEY_COOLDOWN:-21600}"
+      DEAD_TRY_LIMIT: "${DEAD_TRY_LIMIT:-6}"
+      SHORT_COOLDOWN: "${SHORT_COOLDOWN:-600}"
+      UPSTREAM_TIMEOUT: "${UPSTREAM_TIMEOUT:-120}"
+      NET_TRY_LIMIT: "${NET_TRY_LIMIT:-3}"
+      # 体检分批 + 启动预热，别让全量探测挤掉首屏请求
+      PROBE_BATCH: "${PROBE_BATCH:-0}"
+      PROBE_GAP: "${PROBE_GAP:-0.15}"
+      HEALTH_WARMUP: "${HEALTH_WARMUP:-60}"
+      AUTO_RELOAD_INTERVAL: "${AUTO_RELOAD_INTERVAL:-15}"
+
+      # /admin/* 管理口令。Docker 把 8090 映射到 0.0.0.0，公网部署务必设置。
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
 
       # 缓存数透传比例（0~1）：上游命中数按比例改写后再发给下游。
       #   1 = 原值透传（默认）；0 = 下游一律看到 cached_tokens: 0；0~1 = 按比例缩放。

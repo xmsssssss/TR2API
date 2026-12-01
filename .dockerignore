@@ -39,6 +39,9 @@ gateway/pool_state.json
 # 测试/模拟脚本，不进生产镜像
 gateway/mock_upstream.py
 gateway/test_gateway.py
+gateway/test_cache_ratio.py
+gateway/test_key_dead.py
+gateway/test_rate_storm.py
 gateway/start_gateway.cmd
 gateway/README.md
 _start_gw.bat

@@ -100,7 +100,19 @@ data/
 | `DATA_DIR` | `/data` | 数据目录，挂卷到这里 |
 | `PROXY` | 空 | 上游代理。留空直连；接了 mihomo 写 `http://mihomo:7890` |
 | `KEY_LIMIT` | `10` | 每个 key 的并发上限 |
-| `COOLDOWN` | `86400` | 429 / 额度耗尽的冷却秒数 |
+| `COOLDOWN` | `86400` | 额度耗尽 / 被上游判定失效之外的长冷却秒数 |
+| `RATE_COOLDOWN` | `90` | **429 的冷却秒数**。上游限流是出口 IP 打得猛，不是 key 废了，所以只用短冷却 |
+| `RATE_TRY_LIMIT` | `20` | 一次请求最多撞几次 429 就放弃，别逐把换 key 把号池打穿 |
+| `DEAD_KEY_COOLDOWN` | `21600` | 上游说 key 失效（Unauthorized / invalid api key）时的冷却 |
+| `DEAD_TRY_LIMIT` | `6` | 一次请求最多撞几把失效 key 就放弃 |
+| `SHORT_COOLDOWN` | `600` | 出口 IP 被拒（Forbidden / ip_not_allowed）的短冷却 |
+| `UPSTREAM_TIMEOUT` | `120` | 上游连接超时秒数 |
+| `NET_TRY_LIMIT` | `3` | 网络层失败几次后放弃（换 key 没用，都走同一个出口） |
+| `HEALTH_INTERVAL` | `600` | 体检一轮的间隔 |
+| `PROBE_BATCH` | `0` | 每轮最多探多少把 key，`0` = 全探 |
+| `PROBE_GAP` | `0.15` | 两次 probe 之间歇多久，别跟真实请求抢上游 |
+| `HEALTH_WARMUP` | `60` | 启动后先等多久再开始体检 |
+| `ADMIN_TOKEN` | 空 | `/admin/*` 的管理口令（见下方「管理接口别裸奔」） |
 | `RENEW_BEFORE` / `RENEW_DAYS` | `6` / `30` | ck 只有 7 天，所以 6 天换一把 30 天的新 key |
 | `CLASH_API` | 空 | mihomo 控制端口；不设就不做换 IP |
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
@@ -582,10 +594,30 @@ Cherry Studio / OpenWebUI / LobeChat 等只认 `prompt_tokens_details.cached_tok
 - **429 → 该 key 冷却 86400s**，请求自动换 key 重试
 - `insufficient_user_quota` / `ip_not_allowed` 默认也冷却（`COOLDOWN_CODES`）
 - **上游说 key 失效（`401 Unauthorized` / `invalid api key`）→ 冷却该 key 6h（`DEAD_KEY_COOLDOWN`）并换下一把重试**，绝不把 401 原样甩给下游。一次请求最多连续撞 `DEAD_TRY_LIMIT`（默认 6）把失效 key 就放弃，避免整池都废时空转
-- 后台每 10 分钟体检一次 `/v1/models`：业务级失败冷却 30 分钟；**传输层故障（SSL EOF/超时）不冷却**，只记日志
+- **429 只短冷却（`RATE_COOLDOWN`，默认 90s）+ 有上限（`RATE_TRY_LIMIT`，默认 20）**。上游限流多半是「同一出口 IP 打太猛」，不是某把 key 废了；用 24h 冷却的话一次请求就能把 432 把 key 逐把撞完、全部冷却一天还落盘，重启都救不回。现在一次请求最多吃掉 20 把 key，剩下的继续可用，90 秒后自动回池。只有 `message` 里明确是 `insufficient_user_quota`（这把 key 真没额度了）才走长冷却
+- 后台每 10 分钟体检一次 `/v1/models`：业务级失败冷却 30 分钟；**传输层故障（SSL EOF/超时）不冷却**，只记日志；出口 IP 被拒按 `SHORT_COOLDOWN` 短冷却（和转发路径保持一致，否则会出现「probe 刚把 key 放回池、转发又打回冷却」的抖动）
 - 冷却状态写 `gateway/pool_state.json`，重启继续生效
-- 全池不可用 → 立即 `429` + `Retry-After`，不阻塞客户端
-- 管理接口：`POST /admin/reload`（热加载 keys.json）、`POST /admin/cooldown {"seconds":0}`（清冷却）
+- 全池不可用 → 立即 `429` + `Retry-After`，不阻塞客户端；**号池为空也是 429**，不是 500
+- 同一个 key 的挑选顺序是「在飞请求最少 → 最久没被用过」，所以 432 把 key 是轮着用的，不会永远只打前几把
+
+### 管理接口别裸奔
+
+`/admin/*` 能改模型策略、加删对外 key、把整池 key 打进冷却。它默认的鉴权是：
+
+| 情况 | 要求 |
+|---|---|
+| 配了 `ADMIN_TOKEN` | 必须带 `Authorization: Bearer <ADMIN_TOKEN>` 或 `X-Admin-Token: <ADMIN_TOKEN>` |
+| 没配 `ADMIN_TOKEN` 但配了对外 key | 用任意一个对外 key 当口令 |
+| 两者都没配（纯本地自用） | 只放行 `127.0.0.1` / `::1` |
+
+```bash
+curl -X POST http://127.0.0.1:8090/admin/reload \
+     -H "Authorization: Bearer $ADMIN_TOKEN" -d '{}'
+```
+
+Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务必设 `ADMIN_TOKEN`**。跨域预检（`OPTIONS`）也只对 `/v1/*` 打开，管理面不开 CORS —— 否则任何网页都能用 `fetch` 跨域调管理接口。
+
+`POST /admin/cooldown` 不带 `key` 只解除冷却（安全方向）；要给整个号池设冷却必须显式传 `{"seconds": N, "all": true}`。
 
 ### 「下游突然全部 401」怎么查
 
@@ -612,7 +644,7 @@ Cherry Studio / OpenWebUI / LobeChat 等只认 `prompt_tokens_details.cached_tok
 | `503` | `gateway_keys_rejected` | 号池里的 key 被上游连续拒绝（失效或出口 IP 不白名单） | 看 `/health` 的 `pool_vs_file`，`POST /admin/reload` 或重导数据；IP 问题就换代理节点 |
 | `504` | `upstream_timeout` | 连不上上游（`NET_TRY_LIMIT` 次连续网络故障） | 网络/代理问题，稍后重试 |
 | `502` | `upstream_error` | 其它失败 | 看响应里的 `message` |
-| `429` | `rate_limit_error` | 全池冷却中 | 按 `Retry-After` 退避 |
+| `429` | `rate_limit_error` | 全池冷却中 / 号池为空 / 本次撞满 `RATE_TRY_LIMIT` 次 429 | 按 `Retry-After` 退避；限流类 90 秒后自动恢复 |
 
 上游返回的 `401 Unauthorized` 不会再原样透给下游 —— 那会让人误以为自己的 token 错了。网关会先换 key 重试（`DEAD_TRY_LIMIT` 次），全试完才用 `503` 说明真实原因。
 

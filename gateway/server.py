@@ -91,7 +91,14 @@ def _load_tokens():
         with open(TOKENS_FILE, encoding="utf-8") as f:
             d = json.load(f)
         items = d.get("tokens") if isinstance(d, dict) else d
-    except Exception:
+    except FileNotFoundError:
+        items = []
+    except Exception as e:
+        # 文件在但读不出来。以前这里静默当成「没有对外 key」，
+        # 而「没有对外 key」= /v1 不做校验 —— 等于损坏一个文件就把网关变公开。
+        # 至少要说出来，让人知道现在是裸奔状态。
+        log(f"[!] {TOKENS_FILE} 读取失败，按「未配置对外 key」处理"
+            f"（此时 /v1 不校验任何 token！）: {e}")
         items = []
     out = []
     for t in items or []:
@@ -666,6 +673,25 @@ UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "120"))
 # 这类故障换 key 也没用（全都走同一个出口），逐把重试只会让客户端干等到超时。
 NET_TRY_LIMIT = int(os.environ.get("NET_TRY_LIMIT", "3"))
 
+# 429 的冷却时长。以前 429 走默认 COOLDOWN(24h)，而上游限流常常是「同一出口 IP
+# 打太猛」—— 一次请求里 432 把 key 全被 429，全部冷却 24h 还落盘，重启也救不回，
+# 等于自己把号池打空一整天。限流只该短冷却，换个时间点就恢复。
+RATE_COOLDOWN = int(os.environ.get("RATE_COOLDOWN", "90"))
+# 一次请求里最多撞几次 429 就放弃。上游明确说 insufficient_user_quota 的
+# 属于该 key 真没额度，仍然按 COOLDOWN 长冷却（交给 _match_codes 判定）。
+RATE_TRY_LIMIT = int(os.environ.get("RATE_TRY_LIMIT", "20"))
+
+# 体检：每轮最多探多少把（0 = 不限，保持老行为）；两次 probe 之间歇多久；
+# 启动后先等多久再开始 —— 重启瞬间对 432 把 key 挨个打一遍会跟首屏请求抢资源。
+PROBE_BATCH = int(os.environ.get("PROBE_BATCH", "0"))
+PROBE_GAP = float(os.environ.get("PROBE_GAP", "0.15"))
+HEALTH_WARMUP = int(os.environ.get("HEALTH_WARMUP", "60"))
+
+# 管理接口（/admin/*）鉴权。写操作能改模型策略、加删对外 key、把整个号池冷却，
+# 不能裸奔：配了 ADMIN_TOKEN 就要它；否则用任一对外 key 当管理员口令；
+# 两者都没配（纯本地自用）时只放行回环地址。
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+
 
 def _is_key_dead(code, reason):
     blob = f"{code or ''} {reason or ''}".lower()
@@ -691,9 +717,24 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
     那通常是代理换节点，冷却了只会误伤整个池子。
     """
     if first:
-        time.sleep(1.0)
+        # 重启后别一上来就把全池 key 挨个打一遍，先让首屏请求跑完
+        time.sleep(max(0, HEALTH_WARMUP))
+    cursor = 0
     while True:
-        for s in list(pool.states):
+        states = list(pool.states)
+        if not states:
+            time.sleep(interval)
+            continue
+        if PROBE_BATCH > 0:
+            # 分批轮转：432 把 key 一次全探要十几分钟，容易跟真实请求抢上游
+            cursor %= len(states)
+            batch = states[cursor:cursor + PROBE_BATCH]
+            if len(batch) < PROBE_BATCH:          # 尾巴不够就从头补上
+                batch += states[:PROBE_BATCH - len(batch)]
+            cursor = (cursor + max(1, len(batch))) % len(states)
+        else:
+            batch = states
+        for s in batch:
             if s.cooling() and s.cool_until - time.time() > interval:
                 continue
             ok, reason, is_net = probe_key(s)
@@ -707,10 +748,17 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
                     log(f"key {s.masked} 体检通过，已放回池子")
             elif is_net:
                 log(f"key {s.masked} 体检遇到网络故障（不冷却）：{reason}")
+            elif _is_ip_blocked("", reason):
+                # 和转发路径保持一致：403/Forbidden 这类短冷却。
+                # 以前 probe 侧「不冷却」而转发侧「冷却 600s」，于是 probe 刚把 key
+                # 放回池子、下一个真实请求又把它打回冷却，来回抖。
+                pool.cooldown(s, reason, SHORT_COOLDOWN)
             elif not _should_cool(reason):
                 log(f"key {s.masked} 体检被拒（不冷却，多半是出口 IP 不在白名单）：{reason}")
             else:
                 pool.cooldown(s, reason, PROBE_COOLDOWN)
+            if PROBE_GAP > 0:
+                time.sleep(PROBE_GAP)
         time.sleep(interval)
 
 
@@ -829,11 +877,17 @@ class Pool:
         self.cooldown_secs = cooldown
         self.states = [KeyState(k, limit) for k in keys]
         self.cond = threading.Condition()
+        # 计数器分散在多个线程里 +=，不加锁会丢数（LOAD/ADD/STORE 不是原子的）
+        self.stat_lock = threading.Lock()
         self.total = 0
         self.ok = 0
         self.rate_limited = 0
         self.failed = 0
         self._load_state()
+
+    def bump(self, name, n=1):
+        with self.stat_lock:
+            setattr(self, name, getattr(self, name) + n)
 
     # --- 状态持久化
     def _load_state(self):
@@ -877,6 +931,11 @@ class Pool:
         with self.cond:
             while True:
                 now = time.time()
+                if not self.states:
+                    # 空池以前会掉进下面的 min(...)，抛 ValueError，冒到 Handler
+                    # 变成 500。号码池为空是可预期的运行状态，给 429 让下游重试。
+                    raise NoKeyAvailable("号池为空：keys.json 里没有可用 key",
+                                         retry_after=30)
                 avail = [s for s in self.states if not s.cooling(now)]
                 if not avail:
                     # 全部冷却：只有在很快恢复（≤5s）时才等一下，否则立刻 429
@@ -886,7 +945,10 @@ class Pool:
                         continue
                     raise NoKeyAvailable(f"所有 key 均在冷却中，{int(max(wait, 0))}s 后恢复",
                                          retry_after=max(1, int(wait)))
-                for s in sorted(avail, key=lambda x: (x.inflight, x.requests)):
+                # 并发少的先上；并发一样时「最久没被用过」的先上。
+                # 老代码第二个排序键是累计 requests，那会让新 key 永远优先、
+                # 老 key 长期闲置（累计数只增不减，等于给它判了永远靠后）。
+                for s in sorted(avail, key=lambda x: (x.inflight, x.last_used or 0.0)):
                     if s.sem.acquire(blocking=False):
                         with s.lock:
                             s.inflight += 1
@@ -1040,6 +1102,42 @@ class Handler(BaseHTTPRequestHandler):
             tok = (self.headers.get("x-api-key") or "").strip()
         return token_ok(tok)
 
+    def _is_loopback(self):
+        try:
+            ip = (self.client_address or ("",))[0]
+        except Exception:
+            return False
+        return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _admin_ok(self):
+        """/admin/* 鉴权。这些接口能改模型策略、加删对外 key、把整池 key 打进冷却，
+        裸奔时任何能连到这个端口的人（Docker 默认 ports 映射、局域网、恶意网页
+        fetch）都能改。优先级：
+
+          1) 配了 ADMIN_TOKEN  → 必须完全匹配（Authorization / X-Admin-Token）
+          2) 配了对外 TOKENS   → 用任意一个对外 key 当管理员口令
+          3) 都没配（纯本地自用）→ 只放行回环地址
+        """
+        got = (self.headers.get("X-Admin-Token") or "").strip()
+        if not got:
+            auth = self.headers.get("Authorization") or ""
+            got = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
+        if ADMIN_TOKEN:
+            return bool(got) and secrets.compare_digest(ADMIN_TOKEN, got)
+        if TOKENS:
+            if not got:
+                return False
+            return any(secrets.compare_digest(t["token"], got) for t in TOKENS)
+        return self._is_loopback()
+
+    def _admin_denied(self, path):
+        REQLOG.add({"path": path, "model": "", "status": 401, "ok": False,
+                    "stream": False, "seconds": 0, "has_usage": False,
+                    "err": "admin auth required", "key": "",
+                    "client": self.client_address[0] if self.client_address else ""})
+        return self._err(401, "admin token required: 带 Authorization: Bearer <ADMIN_TOKEN 或对外 key>",
+                         "authentication_error")
+
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
@@ -1090,6 +1188,9 @@ class Handler(BaseHTTPRequestHandler):
                 "proxy": PROXY or "(直连)",
                 "cache_ratio": cache_ratio(),
             })
+        if path.startswith("/admin/"):
+            if not self._admin_ok():
+                return self._admin_denied(path)
         if path == "/admin/pool":
             return self._json(200, POOL.stats())
         if path == "/admin/tokens":
@@ -1115,6 +1216,10 @@ class Handler(BaseHTTPRequestHandler):
     def _do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         body = self._read_body()
+        # 先读完 body 再判权限：不读完 keep-alive 连接会残留字节，下一个请求错乱
+        if path.startswith("/admin/"):
+            if not self._admin_ok():
+                return self._admin_denied(path)
         if path == "/admin/cooldown":
             return self._admin_cooldown(body)
         if path == "/admin/reload":
@@ -1159,6 +1264,11 @@ class Handler(BaseHTTPRequestHandler):
                 break
         if target and hit is None:
             return self._json(404, {"ok": False, "error": "key not found"})
+        if hit is None and secs > 0 and not d.get("all"):
+            # 不带 key 又给正数秒数 = 一次性把整个号池打进冷却。
+            # 解除冷却（secs<=0）方向是安全的，允许批量。
+            return self._json(400, {"ok": False,
+                                    "error": "要冷却整个号池请显式传 all:true，或指定 key"})
         targets = [hit] if hit else POOL.states
         for s in targets:
             if secs > 0:
@@ -1295,23 +1405,23 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self._log_req(path, deny, t0, 403, False,
                               err="model_not_allowed (free only)")
                 return self._json(403, model_denied(deny))
-        POOL.total += 1
+        POOL.bump("total")
         max_try = max(2, len(POOL.states))
         last_err = ""
         last_upstream = None  # (status, headers, body) 所有 key 都不可用时原样回给客户端
         dead_tries = 0        # 本次请求里撞到「key 失效/出口被拒」的次数
+        rate_tries = 0        # 本次请求里撞到上游 429 的次数
         net_tries = 0         # 本次请求里连不上上游的次数
 
         for attempt in range(max_try):
             try:
                 st = POOL.acquire(timeout=120)
             except NoKeyAvailable as e:
-                POOL.failed += 1
+                POOL.bump("failed")
                 self._log_req(path, model, t0, 429, False, err=f"pool exhausted: {e}")
                 return self._err(429, f"pool exhausted: {e}", "rate_limit_error",
                                  {"Retry-After": str(getattr(e, "retry_after", 60))})
             conn = None
-            handed_off = False
             try:
                 conn = make_conn(parsed.scheme, host, port, timeout=UPSTREAM_TIMEOUT)
                 headers = {"Authorization": f"Bearer {st.key}", "Accept": self.headers.get("Accept") or "application/json",
@@ -1340,8 +1450,15 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         pass
                     secs = None
                     if resp.status == 429:
-                        POOL.rate_limited += 1
+                        POOL.bump("rate_limited")
                         should_cool = True
+                        rate_tries += 1
+                        # 上游限流 ≠ 这把 key 废了。以前 429 走默认 COOLDOWN(24h)，
+                        # 一次请求就能把 432 把 key 全部冷却一天还落盘。这里改用
+                        # RATE_COOLDOWN 短冷却；只有明确「额度耗尽」才交给 cool_seconds
+                        # 走长冷却（secs 保持 None）。
+                        if not self._match_codes(f"{code} {reason}".lower()):
+                            secs = RATE_COOLDOWN
                     elif _is_key_dead(code, reason):
                         # 上游不认这把 key（Unauthorized / invalid api key…）：
                         # 冷却它、换下一把。直接回 401 的话，号池里只要有一把废 key，
@@ -1367,7 +1484,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         # stdout 管道灌满，反而把网关卡死。
                         log(f"[{resp.status}] {method} {target} key={st.masked} "
                             f"→ {reason[:80]}")
-                        POOL.failed += 1
+                        POOL.bump("failed")
                         self._log_req(path, model, t0, resp.status, False, err=reason,
                                       stream=stream_req, key=st.key)
                         self._pipe_raw(resp, raw)
@@ -1378,17 +1495,19 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     last_upstream = (resp.status, resp.getheaders(), raw)
                     conn.close()
                     conn = None
-                    if dead_tries >= DEAD_TRY_LIMIT:
-                        # 连着好几把都失效：多半整份数据都废了，别再空转整个池子
-                        log(f"[!] 连续 {dead_tries} 把 key 被上游拒绝，"
-                            f"疑似号池数据过期，先放弃本次请求")
+                    if dead_tries >= DEAD_TRY_LIMIT or rate_tries >= RATE_TRY_LIMIT:
+                        # 连着好几把都失效 → 多半整份数据都废了；
+                        # 连着好几次 429 → 上游在限流，再换 key 也是 429。
+                        # 两种情况都别再空转整个号池（那会把池子整体打进冷却）。
+                        log(f"[!] 本次已 {dead_tries} 把 key 被拒 / {rate_tries} 次 429，"
+                            f"放弃本次请求，保留剩余 key 可用")
                         break
                     continue  # 换下一个 key
 
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     usage = self._pipe_stream(resp)
-                    POOL.ok += 1
+                    POOL.bump("ok")
                     self._log_req(path, model, t0, resp.status, True, usage=usage,
                                   stream=True, key=st.key)
                     return
@@ -1399,7 +1518,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 else:
                     raw, usage = fix_json_body(raw)
                 self._pipe_raw(resp, raw)
-                POOL.ok += 1
+                POOL.bump("ok")
                 self._log_req(path, model, t0, resp.status, True, usage=usage,
                               stream=stream_req, key=st.key)
                 return
@@ -1410,7 +1529,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 return
             except Exception as e:
                 POOL.mark_error(st, f"upstream error: {e}")
-                POOL.failed += 1
+                POOL.bump("failed")
                 last_err = f"{type(e).__name__}: {e}"
                 net_tries += 1
                 if net_tries >= NET_TRY_LIMIT:
@@ -1426,7 +1545,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         pass
                 POOL.release(st)
 
-        POOL.failed += 1
+        POOL.bump("failed")
         if last_upstream:
             status, hdrs, raw = last_upstream
             if dead_tries > 0:
@@ -1534,6 +1653,20 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         return usage
 
 
+class GatewayServer(ThreadingHTTPServer):
+    """客户端半路断开（ConnectionResetError / BrokenPipeError）是常态 ——
+    浏览器关标签、curl 被 Ctrl-C、下游超时都会留下这种 traceback。
+    默认实现会往 stderr 刷整段栈，把真正的问题埋掉，这里只保留有意义的异常。"""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        etype = sys.exc_info()[0]
+        if etype in (ConnectionResetError, ConnectionAbortedError,
+                     BrokenPipeError, TimeoutError):
+            return
+        log(f"[!] 连接处理异常 {getattr(etype, '__name__', etype)}: {sys.exc_info()[1]}")
+
+
 def main():
     global PORT
     if len(sys.argv) > 1:
@@ -1555,7 +1688,7 @@ def main():
     log(f"监控页：http://{HOST}:{PORT}/pool   池状态 JSON：/admin/pool")
     start_health_loop(POOL)
     watch_keys(POOL)
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = GatewayServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     try:
         srv.serve_forever()

@@ -57,13 +57,21 @@ class H(BaseHTTPRequestHandler):
         return auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
 
     def _reject(self, key):
-        """模拟上游对 key 的两种拒绝：rate=429，dead=401 Unauthorized。"""
+        """模拟上游对 key 的三种拒绝：rate=429，quota=429 但有额度耗尽标记，dead=401。"""
         if "rate" in key:
             with LOCK:
                 STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
             self._send_json(429, {"error": {"message": "rate limit exceeded (mock)",
                                             "type": "rate_limit_error",
                                             "code": "rate_limit_exceeded"}})
+            return True
+        if "quota" in key:
+            # 429 但明确是这把 key 自己没额度了 → 网关应该长冷却，而不是 90s 短冷却
+            with LOCK:
+                STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
+            self._send_json(429, {"error": {"message": "insufficient_user_quota (mock)",
+                                            "type": "insufficient_quota",
+                                            "code": "insufficient_user_quota"}})
             return True
         if "dead" in key:
             # 和真实上游一致：{"error":{"code":"","message":"Unauthorized. (request id: …)"}}
