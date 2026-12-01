@@ -105,6 +105,7 @@ data/
 | `CLASH_API` | 空 | mihomo 控制端口；不设就不做换 IP |
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
 | `CACHE_RATIO` | 空（按 `1`） | 缓存命中数透传比例 `0~1`，`0` 下游恒为 0，`1` 原值；留空用 `policy.json` 里的值 |
+| `AUTO_RELOAD_INTERVAL` | `15` | 每几秒检查一次 `keys.json`，变了就热加载号池；`<=0` 关闭 |
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
 
