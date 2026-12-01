@@ -27,6 +27,14 @@ USAGE = {
     "prompt_cache_hit_tokens": 800,
     "cache_read_input_tokens": 800,
 }
+# 上游完全没命中的版本：模型名里带 nocache 时用它。
+# 用来验证 rate 口径下「不管上游命中多少，下游都是你设的那个比例」。
+USAGE_COLD = {
+    "prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050,
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "prompt_cache_hit_tokens": 0,
+    "cache_read_input_tokens": 0,
+}
 
 
 def bump(key, delta):
@@ -111,6 +119,7 @@ class H(BaseHTTPRequestHandler):
         bump(key, +1)
         try:
             time.sleep(DELAY)
+            usage = USAGE_COLD if "nocache" in str(body.get("model") or "") else USAGE
             if path.endswith("/chat/completions") and body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -124,7 +133,7 @@ class H(BaseHTTPRequestHandler):
                     time.sleep(0.05)
                 # 默认 OpenAI 流式契约：最后一条带 usage
                 u = json.dumps({"id": "mock", "object": "chat.completion.chunk",
-                                "choices": [], "usage": USAGE}, ensure_ascii=False)
+                                "choices": [], "usage": usage}, ensure_ascii=False)
                 uu = ("data: " + u + "\n\n").encode()
                 self.wfile.write(b"%x\r\n" % len(uu) + uu + b"\r\n")
                 self.wfile.flush()
@@ -138,7 +147,7 @@ class H(BaseHTTPRequestHandler):
                 "model": body.get("model", "mock-model"),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": f"ok via {key[-4:]}"},
                              "finish_reason": "stop"}],
-                "usage": USAGE,
+                "usage": usage,
             })
         finally:
             bump(key, -1)

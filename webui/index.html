@@ -372,8 +372,16 @@
         <label for="freeOnly" style="margin:0;color:var(--txt)">只放行关键词匹配的模型，其余请求直接 403</label>
       </div>
       <div class="row" style="margin-top:16px;align-items:flex-end">
+        <div style="min-width:190px">
+          <label for="cacheMode">缓存下发口径</label>
+          <select id="cacheMode" style="width:100%;padding:7px 9px">
+            <option value="rate">固定命中率</option>
+            <option value="scale">按上游命中缩放</option>
+            <option value="pass">原值透传</option>
+          </select>
+        </div>
         <div style="flex:2;min-width:200px">
-          <label for="cacheRatio">缓存数透传比例 <code id="cacheRatioVal">1.00</code></label>
+          <label for="cacheRatio">比例 <code id="cacheRatioVal">1.00</code></label>
           <input id="cacheRatio" type="range" min="0" max="1" step="0.01" value="1" />
         </div>
         <div style="max-width:120px">
@@ -1071,26 +1079,37 @@ function fmtRatio(v) {
   return (Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1).toFixed(2);
 }
 
-function ratioHint(r) {
-  if (r >= 1) return "上游给多少缓存就发多少，下游看到的是<b>真实命中数</b>。";
-  if (r <= 0) return "下游一律看到 <code>cached_tokens: 0</code>：缓存完全不透传（<code>prompt_tokens</code> 不变）。";
-  return `下游看到 <code>round(真实命中数 × ${fmtRatio(r)})</code>：按比例缩减，` +
-         "<code>prompt_cache_miss_tokens</code> 会同步重算，下游自己加得回来。";
+function cacheModeNow() {
+  const el = $("#cacheMode");
+  return (el && el.value) || "rate";
 }
 
-function setRatioInputs(v, skipNum) {
+function ratioHint(mode, r) {
+  if (mode === "pass")
+    return "上游给多少缓存就发多少，下游看到的是<b>上游真实命中数</b>（下面的比例不生效）。";
+  if (r <= 0)
+    return "下游一律看到 <code>cached_tokens: 0</code>：缓存完全不给下游（<code>prompt_tokens</code> 不变）。";
+  if (mode === "scale")
+    return `下游看到 <code>round(上游真实命中 × ${fmtRatio(r)})</code>：上游没命中就还是 0。`;
+  const hit = Math.round(1000 * r);
+  return `下游看到 <code>round(prompt_tokens × ${fmtRatio(r)})</code>：每条请求固定 <b>${(r * 100).toFixed(0)}%</b> 命中，` +
+         `跟上游命中多少无关（例：prompt 1000 → cached ${hit}、miss ${1000 - hit}）。`;
+}
+
+function setRatioInputs(v, skipNum, mode) {
   const s = fmtRatio(v);
+  if (mode && $("#cacheMode")) $("#cacheMode").value = mode;
   if ($("#cacheRatio")) $("#cacheRatio").value = s;
   if (!skipNum && $("#cacheRatioNum")) $("#cacheRatioNum").value = s;
   if ($("#cacheRatioVal")) $("#cacheRatioVal").textContent = s;
-  if ($("#cacheHint")) $("#cacheHint").innerHTML = "缓存数透传比例：" + ratioHint(Number(s));
+  if ($("#cacheHint")) $("#cacheHint").innerHTML = "缓存下发：" + ratioHint(cacheModeNow(), Number(s));
 }
 
 function renderPolicy(p) {
   p = p || {};
   $("#freeOnly").checked = !!p.free_only;
   $("#freePat").value = (p.pattern || []).join(",");
-  setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio);
+  setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio, false, p.cache_mode || "rate");
   $("#policyHint").innerHTML = p.free_only
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
@@ -1102,6 +1121,7 @@ async function applyPolicy() {
     free_only: $("#freeOnly").checked,
     pattern: ($("#freePat").value || "").trim() || "free",
     cache_ratio: fmtRatio($("#cacheRatioNum").value),
+    cache_mode: cacheModeNow(),
   };
   try {
     const r = await fetch("/api/gateway/policy", {
@@ -1112,7 +1132,8 @@ async function applyPolicy() {
     if (!d.ok) throw new Error(d.error || "保存失败");
     renderPolicy(d);
     toast((d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制") +
-          " · 缓存比例 " + fmtRatio(d.cache_ratio));
+          " · 缓存 " + ({ rate: "固定命中率 ", scale: "按上游缩放 ", pass: "原值透传 " }[d.cache_mode] || "") +
+          fmtRatio(d.cache_ratio));
     loadApi();
   } catch (e) {
     toast(String(e.message || e));
@@ -1434,6 +1455,7 @@ $("#savePolicy").addEventListener("click", applyPolicy);
 $("#cacheRatio").addEventListener("input", (e) => setRatioInputs(e.target.value));
 $("#cacheRatioNum").addEventListener("input", (e) => setRatioInputs(e.target.value, true));
 $("#cacheRatioNum").addEventListener("change", (e) => setRatioInputs(e.target.value));
+$("#cacheMode").addEventListener("change", () => setRatioInputs($("#cacheRatioNum").value, true));
 $("#clearTokens").addEventListener("click", clearTokens);
 $("#keySearch").addEventListener("input", renderKeys);
 $("#copyAllKeys").addEventListener("click", () => {

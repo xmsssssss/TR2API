@@ -1297,7 +1297,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 p = gw.save_policy(free_only=(None if fo is None else bool(fo)),
                                    pattern=body.get("pattern"),
-                                   cache_ratio=body.get("cache_ratio"))
+                                   cache_ratio=body.get("cache_ratio"),
+                                   cache_mode=body.get("cache_mode"))
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             MODELS_CACHE.update({"at": 0.0})      # 策略变了，模型数要重新探

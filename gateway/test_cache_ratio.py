@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""端到端验证 cache_ratio：上游命中数按比例改写后再发下游。
+"""端到端验证缓存下发口径：cache_mode + cache_ratio。
 
   python gateway/test_cache_ratio.py
 
-起一个 mock 上游（固定命中 800 / prompt 1000）+ 一个真网关，
-通过 POST /admin/policy 改比例，检查非流式与流式响应里下游拿到的缓存字段。
+起一个 mock 上游（prompt 1000，命中 800；模型名带 nocache 时命中 0）+ 一个真网关，
+通过 POST /admin/policy 改口径，检查非流式与流式响应里下游拿到的缓存字段。
+
+三种口径：
+  rate  下游 = round(prompt_tokens × ratio)，与上游命中多少无关（默认）
+  scale 下游 = round(上游真实命中 × ratio)
+  pass  原值透传
 """
 import json
 import os
@@ -27,9 +32,10 @@ POLICY = os.path.join(TMP, "policy_ratio.json")
 TOKENS = os.path.join(TMP, "tokens_ratio.json")
 REQ = os.path.join(TMP, "requests_ratio.jsonl")
 
-# 上游固定值：命中 800，prompt 1000
-HIT, PROMPT = 800, 1000
-EXPECT = {1.0: 800, 0.5: 400, 0.25: 200, 0.0: 0, 0.75: 600, 0.33: 264}
+# 上游固定值：prompt 1000，命中 800
+PROMPT, HIT = 1000, 800
+RATE = {1.0: 1000, 0.5: 500, 0.25: 250, 0.1: 100, 0.33: 330, 0.0: 0}
+SCALE = {1.0: 800, 0.5: 400, 0.1: 80, 0.0: 0}
 
 PROCS = []
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -68,7 +74,7 @@ def call(path, body=None, timeout=60):
         return e.code, e.read().decode()
 
 
-def u_of(body):
+def usage_of(body):
     return json.loads(body)["usage"]
 
 
@@ -88,15 +94,60 @@ def stream_usage(text):
     return got
 
 
+def set_mode(mode, ratio):
+    """改口径；返回 (ok, 说明)。"""
+    st, pb = call("/admin/policy", {"cache_ratio": ratio, "cache_mode": mode})
+    try:
+        p = json.loads(pb)
+    except Exception:
+        p = {}
+    ok = (st == 200 and abs(float(p.get("cache_ratio", -1)) - float(ratio)) < 1e-9
+          and p.get("cache_mode") == mode)
+    return ok, f"{st} {pb[:120]}"
+
+
+def chat(model="mock", stream=False):
+    body = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+    if stream:
+        body["stream"] = True
+    st, text = call("/v1/chat/completions", body)
+    if st != 200:
+        return st, None, text
+    if stream:
+        return st, stream_usage(text), text
+    try:
+        return st, usage_of(text), text
+    except Exception:
+        return st, None, text
+
+
+def check(u, want, fails, tag):
+    """校验一条下发给下游的 usage。"""
+    if not isinstance(u, dict):
+        fails.append(f"{tag} 没有 usage")
+        return False
+    got = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+    deep = u.get("prompt_cache_hit_tokens")
+    anth = u.get("cache_read_input_tokens")
+    miss = u.get("prompt_cache_miss_tokens")
+    ok = (got == want and deep == want and anth == want
+          and u.get("prompt_tokens") == PROMPT and miss == PROMPT - want)
+    print(f"    {tag:<28} cached={got:<5} hit={deep:<5} read={anth:<5} "
+          f"miss={miss:<5} prompt={u.get('prompt_tokens')} 期望={want} → {'OK' if ok else 'FAIL'}")
+    if not ok:
+        fails.append(f"{tag} 期望 cached={want} 实得 {got}/{deep}/{anth}, miss={miss}")
+    return ok
+
+
 def main():
     with open(KEYS, "w", encoding="utf-8") as f:
         json.dump({"keys": [{"api_key": "sk-aaaa1111"}, {"api_key": "sk-bbbb2222"}]}, f)
     for p in (STATE, POLICY, TOKENS, REQ):
         if os.path.exists(p):
             os.remove(p)
-    # free_only=false：免得 mock-model 被白名单挡掉；比例从 1 开始
+    # 故意不写 cache_ratio / cache_mode：验证老配置的推断（1.0 → pass，原值透传）
     with open(POLICY, "w", encoding="utf-8") as f:
-        json.dump({"free_only": False, "pattern": ["free"], "cache_ratio": 1.0}, f)
+        json.dump({"free_only": False, "pattern": ["free"]}, f)
 
     start([os.path.join(HERE, "mock_upstream.py"), str(MOCK_PORT)], {"MOCK_DELAY": "0"})
     start([os.path.join(HERE, "server.py"), str(GW_PORT)], {
@@ -111,68 +162,76 @@ def main():
 
     fails = []
 
-    # ---- /health 应该带 cache_ratio
+    # ---- 老配置推断：文件里没有 cache_mode，ratio 缺省 → pass，原值透传
     st, hb = call("/health")
     h = json.loads(hb)
-    print(f"[2] /health cache_ratio={h.get('cache_ratio')}")
-    if h.get("cache_ratio") != 1.0:
-        fails.append("health 未带 cache_ratio")
+    print(f"[2] /health cache_ratio={h.get('cache_ratio')} cache_mode={h.get('cache_mode')}"
+          f"（未配置时应为 1.0 / pass）")
+    if not (h.get("cache_ratio") == 1.0 and h.get("cache_mode") == "pass"):
+        fails.append(f"老配置推断不对: ratio={h.get('cache_ratio')} mode={h.get('cache_mode')}")
+    st, u, _ = chat()
+    check(u, HIT, fails, "pass 未配置 → 上游 800")
 
-    # ---- 逐个比例：默认值 + 通过 /admin/policy 改
-    for ratio, want in EXPECT.items():
-        st, pb = call("/admin/policy", {"cache_ratio": ratio})
-        p = json.loads(pb)
-        if st != 200 or abs(float(p.get("cache_ratio", -1)) - ratio) > 1e-9:
-            fails.append(f"policy 设置 {ratio} 失败: {st} {pb[:120]}")
-            continue
-
-        st, body = call("/v1/chat/completions",
-                        {"model": "mock", "messages": [{"role": "user", "content": "hi"}]})
-        if st != 200 or '"usage"' not in body:
-            print(f"[3] ratio={ratio:<5} 非流式 FAIL status={st} body={body[:200]}")
-            fails.append(f"非流式 ratio={ratio} 没拿到响应: {st} {body[:120]}")
-            continue
-        u = u_of(body)
-        got = u["prompt_tokens_details"]["cached_tokens"]
-        deep = u.get("prompt_cache_hit_tokens")
-        miss = u.get("prompt_cache_miss_tokens")
-        ok = (st == 200 and got == want and deep == want
-              and u["prompt_tokens"] == PROMPT and miss == PROMPT - want)
-        print(f"[3] ratio={ratio:<5} 非流式 cached={got:<4} hit={deep:<4} "
-              f"miss={miss:<5} prompt={u['prompt_tokens']} 期望={want} → {'OK' if ok else 'FAIL'}")
+    # ---- rate 口径：下游命中数 = prompt × ratio，跟上游命中 800 无关
+    print("[3] rate 口径（下游 = round(prompt_tokens × ratio)）")
+    for ratio, want in RATE.items():
+        ok, why = set_mode("rate", ratio)
         if not ok:
-            fails.append(f"非流式 ratio={ratio} 期望 {want} 实得 {got}")
+            fails.append(f"设置 rate/{ratio} 失败: {why}")
+            continue
+        st, u, txt = chat()
+        check(u, want, fails, f"rate {ratio}")
+        # 上游命中 0 时，下游仍然是这个比例（这是和 scale 口径的关键区别）
+        st, u0, _ = chat(model="mock-nocache")
+        check(u0, want, fails, f"rate {ratio} + 上游0命中")
 
-        st, text = call("/v1/chat/completions",
-                        {"model": "mock", "stream": True,
-                         "messages": [{"role": "user", "content": "hi"}]})
-        su = stream_usage(text)
-        sgot = (su or {}).get("prompt_tokens_details", {}).get("cached_tokens")
-        sok = st == 200 and su is not None and sgot == want and "[DONE]" in text
-        print(f"    ratio={ratio:<5} 流式   cached={sgot} → {'OK' if sok else 'FAIL'}")
-        if not sok:
-            fails.append(f"流式 ratio={ratio} 期望 {want} 实得 {sgot}")
+    # ---- scale 口径：下游 = 上游真实命中 × ratio，上游没命中就还是 0
+    print("[4] scale 口径（下游 = round(上游真实命中 × ratio)）")
+    for ratio, want in SCALE.items():
+        ok, why = set_mode("scale", ratio)
+        if not ok:
+            fails.append(f"设置 scale/{ratio} 失败: {why}")
+            continue
+        st, u, _ = chat()
+        check(u, want, fails, f"scale {ratio}")
+        st, u0, _ = chat(model="mock-nocache")
+        check(u0, 0, fails, f"scale {ratio} + 上游0命中")
 
-    # ---- 网关自己的统计应记上游真实值（800），不是缩放后的
-    st, rb = call("/admin/requests?n=200")
+    # ---- 流式也要一样
+    print("[5] 流式响应")
+    set_mode("rate", 0.1)
+    st, su, text = chat(stream=True)
+    ok = st == 200 and su is not None and "[DONE]" in text
+    check(su, 100, fails, "rate 0.1 流式")
+    if not ok:
+        fails.append("流式响应结构不对")
+
+    # ---- 网关自己的统计永远记上游真实命中（800），不受口径影响
+    st, rb = call("/admin/requests?n=300")
     rows = [r for r in json.loads(rb)["recent"] if r.get("ok")]
     cached = sorted({r.get("cached_tokens") for r in rows})
-    print(f"[4] 网关统计里的 cached_tokens 取值集合：{cached}（应恒为 {{{HIT}}}）")
-    if cached != [HIT]:
-        fails.append(f"统计被缩放值污染: {cached}")
+    print(f"[6] 网关统计里的 cached_tokens 取值集合：{cached}（应恒为 {{0, 800}}：上游真实值）")
+    if not set(cached) <= {0, HIT} or HIT not in cached:
+        fails.append(f"统计被下发值污染: {cached}")
 
-    # ---- 非法值应被挡回 400
+    # ---- 非法值
     st, eb = call("/admin/policy", {"cache_ratio": "abc"})
-    print(f"[5] cache_ratio=abc → {st} {eb[:90]}")
+    print(f"[7] cache_ratio=abc → {st} {eb[:80]}")
     if st != 400:
         fails.append("非法 cache_ratio 没被拒")
+    st, eb = call("/admin/policy", {"cache_mode": "nope"})
+    print(f"[8] cache_mode=nope → {st} {eb[:80]}")
+    if st != 400:
+        fails.append("非法 cache_mode 没被拒")
 
     # ---- 越界值夹到 0~1
-    st, pb = call("/admin/policy", {"cache_ratio": 5})
+    st, pb = call("/admin/policy", {"cache_ratio": 5, "cache_mode": "rate"})
     v = json.loads(pb).get("cache_ratio")
-    print(f"[6] cache_ratio=5 → {v}（应被夹到 1.0）")
+    print(f"[9] cache_ratio=5 → {v}（应被夹到 1.0）")
     if st != 200 or v != 1.0:
         fails.append("越界值未夹到 1.0")
+    st, u, _ = chat()
+    check(u, PROMPT, fails, "rate 1.0 → 全命中")
 
     print("\n==== 结论：", "全部通过 ✅" if not fails else "失败 ❌ " + "; ".join(fails), "====")
     return 0 if not fails else 1

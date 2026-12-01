@@ -331,11 +331,9 @@ def normalize_usage(j):
     而 OpenAI 兼容客户端只认 prompt_tokens_details.cached_tokens —— 不补的话
     下游永远显示「缓存 0」。反向也补一遍，DeepSeek 原生客户端同样能读。
 
-    cache_ratio 决定「缓存数往下游透传多少」：
-      1 = 原值（默认，行为跟以前完全一样）；
-      0 = 一律发 0，下游看不到缓存；
-      0~1 = 按比例缩放，prompt_tokens 保持不变，只有缓存那一组字段被改，
-             miss = prompt_tokens - 命中数 同步重算，保证下游自己加得回来。
+    下游看到的缓存命中数由本地的 cache_mode + cache_ratio 决定（见 target_cached），
+    不照抄上游：prompt_tokens 永远不动，只有缓存那一组字段被改，
+    miss = prompt_tokens - 命中数 同步重算，保证下游自己加得回来。
     """
     if not isinstance(j, dict):
         return False
@@ -362,12 +360,13 @@ def normalize_usage(j):
         hit = int(raw or 0)
     except (TypeError, ValueError):
         hit = 0
-    sent = scale_cached(hit)
     prompt = 0
     try:
         prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
     except (TypeError, ValueError):
         prompt = 0
+    # 发给下游的缓存命中数：按你配的策略算，不看上游命中多少（rate 口径）
+    sent = target_cached(prompt, hit)
 
     # OpenAI 口径
     if d.get("cached_tokens") != sent:
@@ -455,13 +454,18 @@ def inject_usage(body):
 # ------------------------------------------------------------------ 模型策略
 # 默认只放行名字里带 "free" 的模型，其余一律 403（不消耗号池、不占并发）。
 #
-# cache_ratio：把上游的「缓存命中 token 数」按比例改写后再发给下游。
-#   0    = 不转换：下游永远看到 cached_tokens=0（相当于关闭缓存计费口径）
-#   1    = 原值透传：上游给多少就发多少
-#   0~1  = 按比例缩放：下游看到 round(上游命中数 × ratio)
+# cache_ratio / cache_mode：下游（买你接口的人）能看到的「缓存命中 token 数」
+# 由你这边定，不是照抄上游。cache_mode 两种口径：
+#   rate  = 固定命中率（默认）：下游 cached_tokens = round(prompt_tokens × ratio)。
+#           设 0.1 → 下游每条请求都看到 10% 命中，跟上游命中多少完全无关。
+#   scale = 按上游缩放：下游 = round(上游真实命中 × ratio)，上游没命中就还是 0。
+#   pass  = 原值透传：上游给多少发多少（老版本行为，1.0 且没写 mode 时按这个走）。
+# ratio=0 两种口径都是「下游一律看不到缓存」。
 # prompt_tokens 不动，只改 cached_tokens / prompt_cache_hit_tokens /
-# prompt_cache_miss_tokens 这一组互相咬合的字段。
-_policy = {"free_only": True, "pattern": ["free"], "cache_ratio": 1.0}
+# prompt_cache_miss_tokens / cache_read_input_tokens 这一组互相咬合的字段。
+_CACHE_MODES = ("rate", "scale", "pass")
+_policy = {"free_only": True, "pattern": ["free"],
+           "cache_ratio": 1.0, "cache_mode": "rate"}
 
 
 def _clamp_ratio(v):
@@ -478,7 +482,9 @@ def _clamp_ratio(v):
 
 
 def load_policy():
-    """gateway/policy.json：{"free_only": true, "pattern": ["free"], "cache_ratio": 1.0}"""
+    """gateway/policy.json：
+    {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1, "cache_mode": "rate"}
+    """
     global _policy
     d = {}
     try:
@@ -509,7 +515,17 @@ def load_policy():
         cr = _clamp_ratio(os.environ.get("CACHE_RATIO"))
     if cr is None:
         cr = 1.0
-    _policy = {"free_only": bool(fo), "pattern": pats or ["free"], "cache_ratio": cr}
+    # cache_mode：文件里写了就用文件的，没写按「老配置推断」——
+    #   ratio=1.0（历史默认值，等于不动）→ pass，保持旧行为不变；
+    #   其它中间值（比如你配的 0.1）→ rate，也就是「下游看到的就是这个比例」。
+    cm = str(d.get("cache_mode") or os.environ.get("CACHE_MODE") or "").strip().lower()
+    if not cm:
+        cm = "pass" if cr >= 1.0 else "rate"
+    elif cm not in _CACHE_MODES:
+        log(f"[!] cache_mode={cm!r} 不认识，按 rate 处理（可选：{' / '.join(_CACHE_MODES)}）")
+        cm = "rate"
+    _policy = {"free_only": bool(fo), "pattern": pats or ["free"],
+               "cache_ratio": cr, "cache_mode": cm}
     return _policy
 
 
@@ -517,7 +533,7 @@ def policy():
     return _policy
 
 
-def save_policy(free_only=None, pattern=None, cache_ratio=None):
+def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None):
     d = dict(_policy)
     if free_only is not None:
         d["free_only"] = bool(free_only)
@@ -525,11 +541,21 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None):
         if isinstance(pattern, str):
             pattern = pattern.split(",")
         d["pattern"] = [str(p).strip().lower() for p in pattern if str(p).strip()] or ["free"]
+    if cache_mode is not None:
+        cm = str(cache_mode).strip().lower()
+        if cm not in _CACHE_MODES:
+            raise ValueError(f"cache_mode 只能是 {' / '.join(_CACHE_MODES)}")
+        d["cache_mode"] = cm
     if cache_ratio is not None:
         cr = _clamp_ratio(cache_ratio)
         if cr is None:
             raise ValueError("cache_ratio 必须是 0~1 之间的数字")
         d["cache_ratio"] = cr
+        # 老接口只传 cache_ratio 不传 mode：旧版是「按上游缩放」，但现在默认口径是
+        # 「下游固定命中率」。既没传 mode 又还是 pass 的话，中间值按 rate 生效，
+        # 否则用户设了 0.5 却什么都不改，看着像失效。
+        if cache_mode is None and d.get("cache_mode") == "pass" and cr < 1.0:
+            d["cache_mode"] = "rate"
     try:
         # 原子写。以前直接 open(...,"w") 截断重写：写到一半进程被重启/杀掉，
         # policy.json 就成了半截 JSON，load_policy 解析失败后 cache_ratio 悄悄
@@ -548,21 +574,41 @@ def cache_ratio():
     return _policy.get("cache_ratio", 1.0)
 
 
-def scale_cached(hit, ratio=None):
-    """上游命中数 hit 按比例换算成要发给下游的数。
+def cache_mode():
+    """当前的缓存下发口径：rate / scale / pass。"""
+    return _policy.get("cache_mode", "rate")
 
-    ratio=1 原值、ratio=0 归零、中间值四舍五入。缓存数为 0 时直接 0，
-    保证「本来就没命中」的请求不会因为比例凭空多出缓存。
+
+def target_cached(prompt, hit):
+    """按当前策略算出「要发给下游的缓存命中 token 数」。
+
+    rate  （默认）：下游看到的命中数 = round(prompt_tokens × ratio)，与上游无关；
+    scale：round(上游真实命中 × ratio)，上游没命中就还是 0；
+    pass ：原值透传。
     """
-    hit = int(hit or 0)
-    if hit <= 0:
-        return 0
-    r = cache_ratio() if ratio is None else float(ratio)
-    if r >= 1.0:
+    hit = max(0, int(hit or 0))
+    prompt = max(0, int(prompt or 0))
+    mode = cache_mode()
+    r = float(cache_ratio())
+    if mode == "pass":
         return hit
     if r <= 0.0:
         return 0
-    return int(hit * r + 0.5)
+    if mode == "scale":
+        return hit if r >= 1.0 else int(hit * r + 0.5)
+    # rate：下游命中率就是你配的这个数
+    if prompt <= 0:
+        return hit if r >= 1.0 else 0
+    return max(0, min(prompt, int(prompt * r + 0.5)))
+
+
+def scale_cached(hit, ratio=None):
+    """兼容旧调用：只给命中数（没有 prompt）时按 scale 口径换算。"""
+    hit = max(0, int(hit or 0))
+    r = cache_ratio() if ratio is None else float(ratio)
+    if hit <= 0 or r <= 0.0:
+        return 0
+    return hit if r >= 1.0 else int(hit * r + 0.5)
 
 
 def is_free_model(name):
@@ -1200,6 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
                 "data_dir": DATA_DIR,
                 "proxy": PROXY or "(直连)",
                 "cache_ratio": cache_ratio(),
+                "cache_mode": cache_mode(),
             })
         if path.startswith("/admin/"):
             if not self._admin_ok():
@@ -1299,7 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "keys": n})
 
     def _admin_policy(self, body):
-        """切换模型白名单（free_only + pattern）与缓存透传比例（cache_ratio）。"""
+        """切换模型白名单（free_only + pattern）、缓存下发口径（cache_ratio / cache_mode）。"""
         try:
             d = json.loads(body.decode() or "{}")
         except Exception:
@@ -1308,11 +1355,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             p = save_policy(free_only=(None if fo is None else bool(fo)),
                             pattern=d.get("pattern"),
-                            cache_ratio=d.get("cache_ratio"))
+                            cache_ratio=d.get("cache_ratio"),
+                            cache_mode=d.get("cache_mode"))
         except ValueError as e:
             return self._json(400, {"ok": False, "error": str(e)})
         log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])} "
-            f"cache_ratio={p['cache_ratio']}")
+            f"cache_ratio={p['cache_ratio']} cache_mode={p['cache_mode']}")
         return self._json(200, {"ok": True, **p})
 
     def _admin_tokens(self, body):

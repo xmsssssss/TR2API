@@ -154,13 +154,20 @@ def main():
     print(f"[*] 号池 {len(pool.states)} 个 key · 每 key {gw.KEY_LIMIT} 并发 · "
           f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {gw.UPSTREAM}"
           f"{' · 代理 ' + gw.PROXY if gw.PROXY else ''}", flush=True)
-    # 启动时把当前策略打出来：cache_ratio 想核对「是不是又被谁改回 1」时看这行
+    # 启动时把当前策略打出来：想核对「缓存比例是不是又被谁改回 1」就看这行
     pol = gw.policy()
     cr = pol["cache_ratio"]
+    cm = pol["cache_mode"]
+    if cm == "pass":
+        cd = "原值透传（上游给多少发多少）"
+    elif cr <= 0.0:
+        cd = "下游一律 cached_tokens=0"
+    elif cm == "scale":
+        cd = f"下游 = round(上游真实命中 × {cr:g})"
+    else:
+        cd = f"下游命中率固定 {cr * 100:g}%（prompt × {cr:g}，与上游命中无关）"
     print(f"[*] 模型策略 {'只放行 ' + '/'.join(pol['pattern']) + ' 模型' if pol['free_only'] else '不限制'}"
-          f" · 缓存透传 ratio={cr:g}"
-          + ("（原值透传）" if cr >= 1.0 else
-             "（下游恒为 0）" if cr <= 0.0 else f"（按 {cr:g} 缩放命中数）"), flush=True)
+          f" · 缓存下发 mode={cm} ratio={cr:g} → {cd}", flush=True)
     # 没设登录密码时 web._gate() 直接 return True，整个 /api/* 是敞开的，
     # 包括 /api/export?secrets=1（能一次拖走全部 api_key 明文 + 账号密码 + ck）。
     # 127.0.0.1 自用没问题，但 HOST 一换成 0.0.0.0（Docker 默认）就是公开数据了。
