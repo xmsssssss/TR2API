@@ -152,8 +152,15 @@ def main():
     print(f"    OpenAI 接口    http://{host}:{port}/v1   (base_url)", flush=True)
     print(f"    号池监控页     http://{host}:{port}/pool", flush=True)
     print(f"[*] 号池 {len(pool.states)} 个 key · 每 key {gw.KEY_LIMIT} 并发 · "
-          f"429 冷却 {gw.COOLDOWN}s · 上游 {gw.UPSTREAM}"
+          f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {gw.UPSTREAM}"
           f"{' · 代理 ' + gw.PROXY if gw.PROXY else ''}", flush=True)
+    # 启动时把当前策略打出来：cache_ratio 想核对「是不是又被谁改回 1」时看这行
+    pol = gw.policy()
+    cr = pol["cache_ratio"]
+    print(f"[*] 模型策略 {'只放行 ' + '/'.join(pol['pattern']) + ' 模型' if pol['free_only'] else '不限制'}"
+          f" · 缓存透传 ratio={cr:g}"
+          + ("（原值透传）" if cr >= 1.0 else
+             "（下游恒为 0）" if cr <= 0.0 else f"（按 {cr:g} 缩放命中数）"), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
