@@ -736,6 +736,48 @@ def start_health_loop(pool):
     return t
 
 
+# keys.json 一有变化就自动重载。注册/导入会不断改写这个文件，
+# 网关要是死守启动时那份快照，池子里就全是已作废的旧 key —— 下游全 401。
+AUTO_RELOAD_INTERVAL = int(os.environ.get("AUTO_RELOAD_INTERVAL", "15"))
+_KEYS_SIG = {"sig": None}
+
+
+def _keys_signature(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
+def watch_keys(pool, interval=None):
+    interval = AUTO_RELOAD_INTERVAL if interval is None else interval
+    if interval <= 0:
+        log("热加载：已关闭（AUTO_RELOAD_INTERVAL<=0）")
+        return None
+    _KEYS_SIG["sig"] = _keys_signature(KEYS_FILE)
+
+    def _run():
+        while True:
+            time.sleep(interval)
+            sig = _keys_signature(KEYS_FILE)
+            if not sig or sig == _KEYS_SIG["sig"]:
+                continue
+            _KEYS_SIG["sig"] = sig
+            try:
+                n = reload_pool(pool)
+            except Exception as e:
+                log(f"[!] 自动重载 keys.json 失败: {e}")
+                continue
+            if n:
+                log(f"[reload] keys.json 有变化，号池已更新为 {n} 把 key"
+                    f"（每 {interval}s 检查一次）")
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return t
+
+
 # ------------------------------------------------------------------ 号池
 class NoKeyAvailable(RuntimeError):
     def __init__(self, msg, retry_after=60):
@@ -1512,6 +1554,7 @@ def main():
     log(f"网关地址：http://{HOST}:{PORT}   （OpenAI base_url = http://{HOST}:{PORT}/v1）")
     log(f"监控页：http://{HOST}:{PORT}/pool   池状态 JSON：/admin/pool")
     start_health_loop(POOL)
+    watch_keys(POOL)
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     try:

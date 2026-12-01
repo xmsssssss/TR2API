@@ -105,6 +105,9 @@ def main():
 
     threading.Thread(target=web.worker, daemon=True).start()
     gw.start_health_loop(gw.POOL)
+    # keys.json 一变就重载。注册/导入会不断改写这个文件，网关死守启动时的快照
+    # 就会拿一批已作废的旧 key 转发 —— 下游全 401（这就是那次现场的成因）。
+    gw.watch_keys(gw.POOL)
 
     # 续期/新注册后热加载号池，新 key 立刻可用
     web.ON_RENEW.append(lambda: gw.reload_pool(gw.POOL))
