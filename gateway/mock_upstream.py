@@ -56,6 +56,25 @@ class H(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization") or ""
         return auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
 
+    def _reject(self, key):
+        """模拟上游对 key 的两种拒绝：rate=429，dead=401 Unauthorized。"""
+        if "rate" in key:
+            with LOCK:
+                STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
+            self._send_json(429, {"error": {"message": "rate limit exceeded (mock)",
+                                            "type": "rate_limit_error",
+                                            "code": "rate_limit_exceeded"}})
+            return True
+        if "dead" in key:
+            # 和真实上游一致：{"error":{"code":"","message":"Unauthorized. (request id: …)"}}
+            with LOCK:
+                STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
+            self._send_json(401, {"error": {"code": "",
+                                            "message": "Unauthorized. (request id: mockdead)",
+                                            "type": "api_error"}})
+            return True
+        return False
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/stats":
@@ -63,12 +82,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send_json(200, {"stats": STATS})
         if path == "/v1/models":
             key = self._key()
-            if "rate" in key:
-                with LOCK:
-                    STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
-                return self._send_json(429, {"error": {"message": "rate limit exceeded (mock)",
-                                                       "type": "rate_limit_error",
-                                                       "code": "rate_limit_exceeded"}})
+            if self._reject(key):
+                return
             return self._send_json(200, {"object": "list",
                                          "data": [{"id": "mock-model", "object": "model", "created": 0,
                                                    "owned_by": "mock"}]})
@@ -83,12 +98,8 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             body = {}
         key = self._key()
-        if "rate" in key:
-            with LOCK:
-                STATS.setdefault(key, {"inflight": 0, "peak": 0, "requests": 0, "429": 0})["429"] += 1
-            return self._send_json(429, {"error": {"message": "rate limit exceeded (mock)",
-                                                   "type": "rate_limit_error",
-                                                   "code": "rate_limit_exceeded"}})
+        if self._reject(key):
+            return
         bump(key, +1)
         try:
             time.sleep(DELAY)

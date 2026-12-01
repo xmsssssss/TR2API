@@ -580,10 +580,28 @@ Cherry Studio / OpenWebUI / LobeChat 等只认 `prompt_tokens_details.cached_tok
 - 每 key 最多 **10 并发**（`KEY_LIMIT`），按在飞请求数最少挑 key
 - **429 → 该 key 冷却 86400s**，请求自动换 key 重试
 - `insufficient_user_quota` / `ip_not_allowed` 默认也冷却（`COOLDOWN_CODES`）
+- **上游说 key 失效（`401 Unauthorized` / `invalid api key`）→ 冷却该 key 6h（`DEAD_KEY_COOLDOWN`）并换下一把重试**，绝不把 401 原样甩给下游。一次请求最多连续撞 `DEAD_TRY_LIMIT`（默认 6）把失效 key 就放弃，避免整池都废时空转
 - 后台每 10 分钟体检一次 `/v1/models`：业务级失败冷却 30 分钟；**传输层故障（SSL EOF/超时）不冷却**，只记日志
 - 冷却状态写 `gateway/pool_state.json`，重启继续生效
 - 全池不可用 → 立即 `429` + `Retry-After`，不阻塞客户端
 - 管理接口：`POST /admin/reload`（热加载 keys.json）、`POST /admin/cooldown {"seconds":0}`（清冷却）
+
+### 「下游突然全部 401」怎么查
+
+先看 `/health` 里的 `pool_vs_file`：
+
+```json
+"pool_vs_file": {"in_pool": 432, "in_file": 432, "matched": 432,
+                 "pool_not_in_file": 0, "stale": false}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `matched` | 内存号池里的 key 有多少还在 `keys.json` 里 |
+| `pool_not_in_file` | 进程里有、文件里已经没有了（=已作废的旧 key） |
+| `stale: true` | 内存整批和文件对不上，**号池是过期的** |
+
+`stale: true` 就是「导入/重新注册了新数据，但网关进程还拿着旧 key 在跑」，`POST /admin/reload` 或重启即可。配合上面的失效 key 自动换 key，即使混进少量废 key，下游也不会再看到 401。
 
 ## key 有效期、白名单与自动续期
 

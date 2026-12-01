@@ -36,6 +36,7 @@
 !/gateway/mock_upstream.py
 !/gateway/test_gateway.py
 !/gateway/test_cache_ratio.py
+!/gateway/test_key_dead.py
 
 # --- 注册机 UI ---
 !/webui/

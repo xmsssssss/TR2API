@@ -647,6 +647,26 @@ def cool_seconds(code, reason):
     return None
 
 
+# 上游明确说「这把 key 不认」时的标记。401/403 里命中这些就不是参数问题，
+# 而是 key 本身失效 —— 必须冷却并换下一把，不能把 401 直接甩给下游。
+# 号池里只要混着失效 key（比如导入了一份已作废的旧数据），不换 key 就是
+# 「下游对话全部 401」。
+KEY_DEAD_MARKERS = ("unauthorized", "invalid api key", "invalid_api_key",
+                    "incorrect api key", "api key is invalid", "invalid token",
+                    "token is not valid", "token is invalid", "not authorized",
+                    "authentication failed", "invalid authentication",
+                    "无效的令牌", "令牌无效", "无效的token", "key不存在")
+# 失效 key 的冷却时长：够长，避免反复撞同一把；又不设成永久，万一上游误判还能自愈。
+DEAD_KEY_COOLDOWN = int(os.environ.get("DEAD_KEY_COOLDOWN", str(6 * 3600)))
+# 一次请求里最多连续撞几把失效 key 就放弃，免得整个池子都是废 key 时卡很久。
+DEAD_TRY_LIMIT = int(os.environ.get("DEAD_TRY_LIMIT", "6"))
+
+
+def _is_key_dead(code, reason):
+    blob = f"{code or ''} {reason or ''}".lower()
+    return any(m in blob for m in KEY_DEAD_MARKERS)
+
+
 def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
     """定期体检：不可用的 key 冷却一段时间，出口恢复后自动放回池子。
 
@@ -882,6 +902,29 @@ def load_keys(path):
     return out
 
 
+def _pool_file_overlap():
+    """内存号池和 keys.json 到底对不对得上。
+
+    「下游全部 401」最常见的成因不是代码坏了，而是进程内存里拿的还是旧一批 key
+    （导入/重新注册过 keys.json，但网关没 reload）。matched=0 就是这种情况，
+    一眼可见，不用对着 401 猜。
+    """
+    try:
+        file_keys = set(load_keys(KEYS_FILE))
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    pool_keys = {s.key for s in POOL.states}
+    missing = len(pool_keys - file_keys)
+    return {
+        "in_pool": len(pool_keys),
+        "in_file": len(file_keys),
+        "matched": len(pool_keys & file_keys),
+        # 内存里有、文件里已没有 = 这批 key 已经作废，还留在进程里
+        "pool_not_in_file": missing,
+        "stale": bool(pool_keys) and missing == len(pool_keys),
+    }
+
+
 def _count_keys_in_file(path):
     """文件里的原始条数和能用的条数，分开报。
 
@@ -983,6 +1026,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 把路径和文件里的条数一起报出来，省得对着 0 猜。
                 "keys_file": KEYS_FILE,
                 "keys_in_file": _count_keys_in_file(KEYS_FILE),
+                "pool_vs_file": _pool_file_overlap(),
                 "data_dir": DATA_DIR,
                 "proxy": PROXY or "(直连)",
                 "cache_ratio": cache_ratio(),
@@ -1196,6 +1240,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         max_try = max(2, len(POOL.states))
         last_err = ""
         last_upstream = None  # (status, headers, body) 所有 key 都不可用时原样回给客户端
+        dead_tries = 0        # 本次请求里撞到「key 失效」的次数
 
         for attempt in range(max_try):
             try:
@@ -1233,24 +1278,43 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         code = str(err.get("code") or "").lower()
                     except Exception:
                         pass
+                    secs = None
                     if resp.status == 429:
                         POOL.rate_limited += 1
                         should_cool = True
+                    elif _is_key_dead(code, reason):
+                        # 上游不认这把 key（Unauthorized / invalid api key…）：
+                        # 冷却它、换下一把。直接回 401 的话，号池里只要有一把废 key，
+                        # 撞上它的请求就全 401 —— 这是「下游突然全部 401」的真凶。
+                        should_cool = True
+                        secs = DEAD_KEY_COOLDOWN
+                        dead_tries += 1
+                        log(f"key {st.masked} 失效（{reason[:60]}），"
+                            f"冷却 {secs}s 换下一把 · 本次第 {dead_tries} 把")
                     else:
                         should_cool = self._match_codes(f"{code} {reason}".lower())
                     if not should_cool:
-                        # 不是冷却类错误（如参数错误）：原样回给客户端
+                        # 不是冷却类错误（如参数错误）：原样回给客户端。
+                        # 只有这条路径才打日志 —— 正常请求每一行会把高并发下的
+                        # stdout 管道灌满，反而把网关卡死。
+                        log(f"[{resp.status}] {method} {target} key={st.masked} "
+                            f"→ {reason[:80]}")
                         POOL.failed += 1
                         self._log_req(path, model, t0, resp.status, False, err=reason,
                                       stream=stream_req, key=st.key)
                         self._pipe_raw(resp, raw)
                         return
-                    secs = cool_seconds(code, reason)
-                    POOL.cooldown(st, reason, secs)
+                    POOL.cooldown(st, reason,
+                                  cool_seconds(code, reason) if secs is None else secs)
                     last_err = reason
                     last_upstream = (resp.status, resp.getheaders(), raw)
                     conn.close()
                     conn = None
+                    if dead_tries >= DEAD_TRY_LIMIT:
+                        # 连着好几把都失效：多半整份数据都废了，别再空转整个池子
+                        log(f"[!] 连续 {dead_tries} 把 key 被上游拒绝，"
+                            f"疑似号池数据过期，先放弃本次请求")
+                        break
                     continue  # 换下一个 key
 
                 # 正常响应：流式 or 一次性
