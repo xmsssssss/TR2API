@@ -1114,6 +1114,12 @@ function renderPolicy(p) {
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
     : "当前<b>不限制</b>模型，任何模型都能请求。";
+  if (p.policy_writable === false) {
+    $("#policyHint").innerHTML +=
+      '<br><span style="color:#f87171">策略文件写不进去：<code>' +
+      escapeHtml(p.policy_file || "") + "</code> —— " + escapeHtml(p.policy_problem || "") +
+      "。在这里改会直接报错，改了也不持久（查目录是否存在 / 权限 / 是否只读挂载）。</span>";
+  }
 }
 
 async function applyPolicy() {

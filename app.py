@@ -168,6 +168,12 @@ def main():
         cd = f"下游命中率固定 {cr * 100:g}%（prompt × {cr:g}，与上游命中无关）"
     print(f"[*] 模型策略 {'只放行 ' + '/'.join(pol['pattern']) + ' 模型' if pol['free_only'] else '不限制'}"
           f" · 缓存下发 mode={cm} ratio={cr:g} → {cd}", flush=True)
+    # 策略文件写不进去时，页面点「保存」会 500（以前是 200 + 旧值，看着像成功）
+    _ps = gw.policy_storage()
+    if not _ps["writable"]:
+        print(f"[!] 策略文件写不进去：{_ps['file']} —— {_ps['reason']}", flush=True)
+        print("    页面里改「模型策略」会直接报错，改了也不持久；"
+              "检查目录是否存在 / 权限 / 是否只读挂载（DATA_DIR 指对了吗）", flush=True)
     # 没设登录密码时 web._gate() 直接 return True，整个 /api/* 是敞开的，
     # 包括 /api/export?secrets=1（能一次拖走全部 api_key 明文 + 账号密码 + ck）。
     # 127.0.0.1 自用没问题，但 HOST 一换成 0.0.0.0（Docker 默认）就是公开数据了。

@@ -533,7 +533,33 @@ def policy():
     return _policy
 
 
+class PolicyWriteError(RuntimeError):
+    """policy.json 落盘失败。改动已在内存生效，但重启会丢 —— 必须让调用方看见。"""
+
+    def __init__(self, error, applied):
+        super().__init__(f"写 {POLICY_FILE} 失败：{error}（本次改动已在本进程生效，重启后会丢）")
+        self.error = error
+        self.applied = applied
+
+
+def policy_storage():
+    """policy.json 到底能不能写。给 /health 和启动日志用。"""
+    p = POLICY_FILE
+    d = os.path.dirname(p) or "."
+    if not os.path.isdir(d):
+        return {"file": p, "writable": False, "reason": f"目录不存在：{d}"}
+    probe = f"{p}.{os.getpid()}.probe"
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("{}")
+        os.remove(probe)
+    except Exception as e:
+        return {"file": p, "writable": False, "reason": f"{type(e).__name__}: {e}"}
+    return {"file": p, "writable": True, "reason": ""}
+
+
 def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None):
+    global _policy
     d = dict(_policy)
     if free_only is not None:
         d["free_only"] = bool(free_only)
@@ -556,16 +582,26 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
         # 否则用户设了 0.5 却什么都不改，看着像失效。
         if cache_mode is None and d.get("cache_mode") == "pass" and cr < 1.0:
             d["cache_mode"] = "rate"
+    _policy = d                       # 先让本进程按新值走，落盘成不成都不白设
+    tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         # 原子写。以前直接 open(...,"w") 截断重写：写到一半进程被重启/杀掉，
         # policy.json 就成了半截 JSON，load_policy 解析失败后 cache_ratio 悄悄
         # 回到 1.0 —— 和「设了 0.1 自己变回 1」是同一个现象。
-        tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         os.replace(tmp, POLICY_FILE)
     except Exception as e:
+        # 以前这里只写一行日志、然后 return load_policy()：接口照样回 200 + ok:true，
+        # 返回的却是磁盘上的旧值。外部表现就是「点了保存、页面提示成功、值没变」。
+        # 目录不存在 / 只读挂载 / 权限不够，全都会落到这条路上。
         log(f"[!] 写 {POLICY_FILE} 失败: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise PolicyWriteError(f"{type(e).__name__}: {e}", dict(_policy))
     return load_policy()
 
 
@@ -1231,6 +1267,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path in ("/health", "/healthz"):
             st = POOL.stats()
+            ps = policy_storage()
             return self._json(200, {
                 "ok": True, "upstream": UPSTREAM, "keys": st["keys"],
                 "limit_per_key": st["limit_per_key"], "cooldown_seconds": st["cooldown_seconds"],
@@ -1247,6 +1284,11 @@ class Handler(BaseHTTPRequestHandler):
                 "proxy": PROXY or "(直连)",
                 "cache_ratio": cache_ratio(),
                 "cache_mode": cache_mode(),
+                # 策略能不能落盘：true 才代表「页面点保存」能持久化。
+                # 目录不存在 / 只读挂载 / 权限不够时这里是 false，改策略会返回 500。
+                "policy_file": ps["file"],
+                "policy_writable": ps["writable"],
+                "policy_problem": ps["reason"],
             })
         if path.startswith("/admin/"):
             if not self._admin_ok():
@@ -1359,6 +1401,9 @@ class Handler(BaseHTTPRequestHandler):
                             cache_mode=d.get("cache_mode"))
         except ValueError as e:
             return self._json(400, {"ok": False, "error": str(e)})
+        except PolicyWriteError as e:
+            return self._json(500, {"ok": False, "error": str(e),
+                                    "policy_file": POLICY_FILE, "policy": e.applied})
         log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])} "
             f"cache_ratio={p['cache_ratio']} cache_mode={p['cache_mode']}")
         return self._json(200, {"ok": True, **p})

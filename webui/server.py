@@ -1068,7 +1068,11 @@ class Handler(BaseHTTPRequestHandler):
             gw = _gw()
             if not gw:
                 return self._json({"ok": False, "error": "网关未加载"}, 500)
-            return self._json({"ok": True, **gw.policy()})
+            ps = gw.policy_storage()
+            return self._json({"ok": True, **gw.policy(),
+                               "policy_file": ps["file"],
+                               "policy_writable": ps["writable"],
+                               "policy_problem": ps["reason"]})
         if path == "/api/gateway/requests":
             gw = _gw()
             if not gw:
@@ -1301,6 +1305,12 @@ class Handler(BaseHTTPRequestHandler):
                                    cache_mode=body.get("cache_mode"))
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
+            except gw.PolicyWriteError as e:
+                # 磁盘写不进去（目录不存在 / 只读挂载 / 权限）时必须报错，
+                # 不能像以前那样 200 + ok:true 把旧值当成功返回。
+                return self._json({"ok": False, "error": str(e),
+                                   "policy_file": gw.POLICY_FILE,
+                                   "policy": e.applied}, 500)
             MODELS_CACHE.update({"at": 0.0})      # 策略变了，模型数要重新探
             return self._json({"ok": True, **p})
         if path == "/api/renew":

@@ -543,6 +543,7 @@ free 模型    -> 200（正常返回，usage 照常记账）
 - 流式和非流式都生效（流式改的是 `data:` 里最后那条带 `usage` 的事件）
 - 网关自己的统计（`requests.jsonl` / 页面「缓存命中」）记的是**上游真实值**，不跟下发给客户端的数混淆
 - UI「模型策略」卡片里先选口径、再拖滑块，点保存即生效；也可以直接改 `policy.json` 或设 `CACHE_RATIO` / `CACHE_MODE`
+- 保存要能落盘才算成功：`/health` 里 `policy_writable=false`（或 `policy_problem` 非空）表示 `policy.json` 写不进去——目录不存在、只读挂载、权限不够。这种情况下改策略会直接返回 **500 + 原因**，而不是像以前那样回 `200 ok:true` 却把磁盘上的旧值当结果发回来
 - 升级提示：旧版本里 `cache_ratio=0.5` 指的是「上游命中 × 0.5」，等于现在的 `cache_mode=scale`。配置文件里没写 `cache_mode` 时：`cache_ratio` 缺省或 `1.0` → 按 `pass` 走（老行为不变），其它中间值 → 按 `rate` 走
 
 ## 请求记录（用量 / 缓存 / 成败）

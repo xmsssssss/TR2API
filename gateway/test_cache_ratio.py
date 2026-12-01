@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 MOCK_PORT = 8799
 GW_PORT = 8899
+GW_PORT2 = 8901          # 第二个实例：POLICY_FILE 指向不存在的目录，验证「写不进去要报错」
 TMP = os.path.join(HERE, "_test")
 os.makedirs(TMP, exist_ok=True)
 KEYS = os.path.join(TMP, "keys_ratio.json")
@@ -62,8 +63,8 @@ def wait(url, timeout=25):
     return False
 
 
-def call(path, body=None, timeout=60):
-    url = f"http://127.0.0.1:{GW_PORT}{path}"
+def call(path, body=None, timeout=60, port=None):
+    url = f"http://127.0.0.1:{port or GW_PORT}{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
                                  headers={"Content-Type": "application/json"})
@@ -232,6 +233,27 @@ def main():
         fails.append("越界值未夹到 1.0")
     st, u, _ = chat()
     check(u, PROMPT, fails, "rate 1.0 → 全命中")
+
+    # ---- 策略文件写不进去时必须报错，不能 200 + 旧值
+    print("[10] POLICY_FILE 不可写：必须 500 + 原因，不能 200 + 旧值")
+    bad = os.path.join(TMP, "nope", "policy.json")      # nope 目录不存在
+    start([os.path.join(HERE, "server.py"), str(GW_PORT2)], {
+        "PORT": str(GW_PORT2), "UPSTREAM": f"http://127.0.0.1:{MOCK_PORT}",
+        "KEYS_FILE": KEYS, "STATE_FILE": os.path.join(TMP, "state_bad.json"),
+        "POLICY_FILE": bad, "TOKENS_FILE": os.path.join(TMP, "tokens_bad.json"),
+        "REQ_FILE": os.path.join(TMP, "req_bad.jsonl"), "KEY_LIMIT": "10",
+    })
+    assert wait(f"http://127.0.0.1:{GW_PORT2}/health"), "第二实例未就绪"
+    st, hb = call("/health", port=GW_PORT2)
+    hb = json.loads(hb)
+    print(f"    /health policy_writable={hb.get('policy_writable')} "
+          f"policy_problem={hb.get('policy_problem')}")
+    if hb.get("policy_writable") is not False or not hb.get("policy_problem"):
+        fails.append("不可写的 POLICY_FILE 没在 /health 里报出来")
+    st, eb = call("/admin/policy", {"cache_ratio": 0.1, "cache_mode": "rate"}, port=GW_PORT2)
+    print(f"    POST /admin/policy -> {st} {eb[:120]}")
+    if st != 500 or json.loads(eb).get("ok") is not False:
+        fails.append(f"写不进策略文件却返回 {st}（应 500 + ok:false）")
 
     print("\n==== 结论：", "全部通过 ✅" if not fails else "失败 ❌ " + "; ".join(fails), "====")
     return 0 if not fails else 1
