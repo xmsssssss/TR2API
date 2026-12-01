@@ -127,11 +127,44 @@ def load_keys():
 
 
 def save_keys(d):
-    with open(KEYS_FILE, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
+    # 原子写 + 和 accounts 共用同一把锁。
+    # 以前这里是裸的 open(...,"w") 截断重写，而 accounts.save_all 用的是
+    # tmp+replace —— 两套写法操作同一份 keys.json：
+    #   · 写到一半进程被杀 → keys.json 变成半截 JSON，432 把 key 一次丢光
+    #   · 写到一半被别人读到 → load_keys 解析失败返回空表，号池瞬间清零
+    lock = getattr(acc, "KEYS_LOCK", None)
+    if lock is not None:
+        with lock:
+            _write_keys(d)
+    else:
+        _write_keys(d)
+
+
+def _write_keys(d):
+    tmp = f"{KEYS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, KEYS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
 
 
 def record_key(res, password, batch=None):
+    # 读-改-写整段加锁：注册线程改的是「读出来、插入、整个写回」，
+    # 和 webui 的关闭账号 / 去重共用同一个文件，不锁就是后写覆盖先写。
+    lock = getattr(acc, "KEYS_LOCK", None)
+    if lock is not None:
+        with lock:
+            return _record_key(res, password, batch)
+    return _record_key(res, password, batch)
+
+
+def _record_key(res, password, batch=None):
     d = load_keys()
     d.setdefault("keys", [])
     # deviceId 已在注册流程里坐实（密码+邮箱码走过一次），这里只负责落盘。
@@ -190,18 +223,31 @@ def load_stats():
 
 
 def save_stats(d):
-    tmp = STATS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATS_FILE)
+    tmp = f"{STATS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+STATS_LOCK = threading.RLock()
 
 
 def record_attempt(rec):
-    d = load_stats()
-    d["attempts"].append(rec)
-    if len(d["attempts"]) > MAX_ATTEMPTS:
-        del d["attempts"][: len(d["attempts"]) - MAX_ATTEMPTS]
-    save_stats(d)
+    # 读-改-写加锁：多个注册 worker 同时记一笔时会互相覆盖，
+    # 表现为统计账本里少了成功的记录（而 key 明明已经落库）。
+    with STATS_LOCK:
+        d = load_stats()
+        d["attempts"].append(rec)
+        if len(d["attempts"]) > MAX_ATTEMPTS:
+            del d["attempts"][: len(d["attempts"]) - MAX_ATTEMPTS]
+        save_stats(d)
 
 
 def first_err_step(task):
@@ -1314,10 +1360,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/dedupe":
             # 对本地整表去重（按 email，没有 email 退回 api_key）
             try:
-                d = load_keys()
-                before = len(d.get("keys") or [])
-                d["keys"] = trans.dedupe_keys(d.get("keys"))
-                save_keys(d)
+                # 整表重写：必须和注册线程互斥，否则会把这段时间新注册的 key 抹掉
+                lock = getattr(acc, "KEYS_LOCK", None)
+                if lock is not None:
+                    lock.acquire()
+                try:
+                    d = load_keys()
+                    before = len(d.get("keys") or [])
+                    d["keys"] = trans.dedupe_keys(d.get("keys"))
+                    save_keys(d)
+                finally:
+                    if lock is not None:
+                        lock.release()
                 tok = None
                 gw = _gw()
                 tf = getattr(gw, "TOKENS_FILE", None) if gw else None

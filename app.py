@@ -161,6 +161,20 @@ def main():
           f" · 缓存透传 ratio={cr:g}"
           + ("（原值透传）" if cr >= 1.0 else
              "（下游恒为 0）" if cr <= 0.0 else f"（按 {cr:g} 缩放命中数）"), flush=True)
+    # 没设登录密码时 web._gate() 直接 return True，整个 /api/* 是敞开的，
+    # 包括 /api/export?secrets=1（能一次拖走全部 api_key 明文 + 账号密码 + ck）。
+    # 127.0.0.1 自用没问题，但 HOST 一换成 0.0.0.0（Docker 默认）就是公开数据了。
+    try:
+        locked = web.auth.enabled()
+    except Exception:
+        locked = False
+    if not locked:
+        loopback = host in ("127.0.0.1", "localhost", "::1")
+        print("[!] 未设置登录密码：/api/* 全部开放，"
+              "/api/export?secrets=1 可导出全部 api_key 明文 / 账号密码 / ck", flush=True)
+        if not loopback:
+            print(f"[!] 且 HOST={host} 不是回环 —— 同网段或公网都能直接访问，"
+                  "请立刻在页面上设置登录密码", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

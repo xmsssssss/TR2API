@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,12 +54,42 @@ DAY = 86400
 
 
 # ------------------------------------------------------------------ 存储
+# keys.json 的「读 → 改 → 写」必须成串。
+#   注册线程在不停往 keys.json 里加新 key，而 webui 的关闭账号 / 整表去重、
+#   续期循环、补 ck 都会「读一份 → 改 → 整个写回」。save_all 的原子替换只保证
+#   文件不写坏，管不住 lost update：后写的那一方会拿旧快照把中间新增的 key 抹掉。
+# 实测两个线程各写 60 条，最后只剩 60 条。
+KEYS_LOCK = threading.RLock()
+
+
+class _KeysTxn:
+    """with keys_txn() as d: 改 d —— 出块时在锁内整体写回。"""
+
+    def __enter__(self):
+        KEYS_LOCK.acquire()
+        self.d = load_all()
+        return self.d
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                save_all(self.d)
+        finally:
+            KEYS_LOCK.release()
+        return False
+
+
+def keys_txn():
+    return _KeysTxn()
+
+
 def load_all():
-    try:
-        with open(KEYS_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        d = {}
+    with KEYS_LOCK:
+        try:
+            with open(KEYS_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
     if not isinstance(d.get("keys"), list):
         d["keys"] = []
     if not isinstance(d.get("history"), list):
@@ -67,10 +98,66 @@ def load_all():
 
 
 def save_all(d):
-    tmp = KEYS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, KEYS_FILE)
+    # tmp 名带上 pid + 线程 id：以前所有写入者共用一个 keys.json.tmp，
+    # Windows 上两个线程同时 replace 会直接 PermissionError（WinError 32），
+    # 那次保存就整个失败了。
+    tmp = f"{KEYS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, KEYS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def _same_rec(a, b):
+    ta, tb = a.get("token_id"), b.get("token_id")
+    if ta and tb:
+        return str(ta) == str(tb)
+    return (a.get("email") or "").lower() == (b.get("email") or "").lower()
+
+
+def commit_rec(rec):
+    """把「单条记录 rec 的改动」合并回文件：锁内重新读，只换掉那一行。
+
+    长循环（续期 / 补 ck）的 d 是循环开头加载的快照，跑一遍几十分钟；
+    期间注册线程会往 keys.json 追加新 key。直接 save_all(那份旧快照) 会把
+    这期间新增的 key 全部抹掉，所以每次落地都重新读一遍，只改自己这条。
+    """
+    with KEYS_LOCK:
+        d = load_all()
+        for i, r in enumerate(d["keys"]):
+            if _same_rec(r, rec):
+                d["keys"][i] = rec
+                save_all(d)
+                return True
+        return False
+
+
+def commit_renew(old_rec, new_rec):
+    """续期落地：旧记录挪进 history，新记录进 keys。锁内重读，不覆盖别人的新增。"""
+    with KEYS_LOCK:
+        d = load_all()
+        d["keys"] = [r for r in d["keys"] if not _same_rec(r, old_rec)]
+        old_rec["superseded"] = True
+        old_rec["superseded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        old_rec["replaced_by"] = new_rec["token_id"]
+        d["history"].insert(0, old_rec)
+        d["keys"].append(new_rec)
+        save_all(d)
+
+
+def remove_rec(rec):
+    with KEYS_LOCK:
+        d = load_all()
+        before = len(d["keys"])
+        d["keys"] = [r for r in d["keys"] if not _same_rec(r, rec)]
+        if len(d["keys"]) != before:
+            save_all(d)
 
 
 # ------------------------------------------------------------------ 关闭 / 启用
@@ -81,19 +168,19 @@ def is_disabled(rec):
 def set_disabled(email, on=True):
     """关闭或启用一个账号。关闭后：不参与续期扫描、不进网关号池、不进"待续期"统计。
     记录本身留在 keys.json 里（key 也留着），随时可以再启用。返回命中的条数。"""
-    d = load_all()
     hit = 0
-    for rec in d["keys"]:
-        if (rec.get("email") or "").lower() == (email or "").lower():
-            if on:
-                rec["disabled"] = True
-                rec["disabled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            else:
-                rec.pop("disabled", None)
-                rec.pop("disabled_at", None)
-            hit += 1
-    if hit:
-        save_all(d)
+    # 锁内读-改-写：这个操作要重写整份 9MB 的 keys.json，如果和注册线程
+    # 刚追加的新 key 撞上，会把那些新 key 一起覆盖掉。
+    with keys_txn() as d:
+        for rec in d["keys"]:
+            if (rec.get("email") or "").lower() == (email or "").lower():
+                if on:
+                    rec["disabled"] = True
+                    rec["disabled_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                else:
+                    rec.pop("disabled", None)
+                    rec.pop("disabled_at", None)
+                hit += 1
     return hit
 
 
@@ -275,13 +362,9 @@ def renew_due(before_days=DEFAULT_BEFORE, days=DEFAULT_DAYS, log=print, dry=Fals
             ip, seg, _ = rot.ensure_clean(log=log)
             log(f"    出口 {ip or '?'}")
             new = renew_one(rec, days=days, log=log)
-            d["keys"].remove(rec)
-            rec["superseded"] = True
-            rec["superseded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            rec["replaced_by"] = new["token_id"]
-            d["history"].insert(0, rec)
-            d["keys"].append(new)
-            save_all(d)
+            # 不用 save_all(d)：d 是循环开头那份快照，跑一次要几十分钟，
+            # 拿它整个写回会把期间注册线程新增的 key 全抹掉。
+            commit_renew(rec, new)
             renewed += 1
         except tr_login.LoginThrottled as e:
             # 限流是出口的锅，不是账号的锅：记一笔就换节点，别把号标成失败，
@@ -322,8 +405,9 @@ def capture_ck(log=print):
         try:
             rot.ensure_clean(log=log)
             con, auth = session_for(rec, log=log)
-            save_all(d)
-            done += 1
+            # 只落地这一条，不写整份快照（原因同 renew_due 里的 commit_renew）
+            if commit_rec(rec):
+                done += 1
         except tr_login.LoginThrottled as e:
             log(f"    [!] {e} · 换出口")
             failed.append({"email": rec["email"], "error": str(e), "throttled": True})
@@ -399,6 +483,31 @@ def _batch_map():
     return {e: v["batch"] for e, v in _attempt_map().items() if v.get("batch")}
 
 
+def _merge_backfill(updated):
+    """backfill 落地：锁内重读当前文件，按 email 只合并补出来的那几个字段。
+
+    不直接 save_all(updated)：那份是扫描开始时的快照，整份写回会盖掉
+    扫描期间注册线程追加的新 key。
+    """
+    patch = {}
+    for r in updated.get("keys") or []:
+        e = (r.get("email") or "").strip().lower()
+        if not e:
+            continue
+        fields = {k: r[k] for k in ("batch", "registered_at", "renewals") if k in r}
+        if fields:
+            patch[e] = fields
+    if not patch:
+        return
+    with KEYS_LOCK:
+        d = load_all()
+        for r in d["keys"]:
+            e = (r.get("email") or "").strip().lower()
+            if e in patch:
+                r.update(patch[e])
+        save_all(d)
+
+
 def backfill_batch(dry=False):
     """给老记录补 batch / registered_at / renewals。
 
@@ -431,7 +540,7 @@ def backfill_batch(dry=False):
             rec["renewals"] = 1
             n_ren += 1
     if not dry:
-        save_all(d)
+        _merge_backfill(d)
     return {"batch_by_stats": n_batch, "batch_by_date": n_date,
             "registered_at": n_time, "renewals": n_ren,
             "already_tagged": n_skip, "dry": dry}

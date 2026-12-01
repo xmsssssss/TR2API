@@ -120,7 +120,9 @@ def _load_tokens():
 
 
 def _save_tokens():
-    tmp = TOKENS_FILE + ".tmp"
+    # tmp 名带 pid+线程：多个线程同时写同一个固定 .tmp，Windows 上 os.replace 会
+    # 直接 PermissionError(WinError 32)，那次保存就悄悄失败了。
+    tmp = f"{TOKENS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"tokens": TOKENS}, f, ensure_ascii=False, indent=1)
@@ -482,7 +484,13 @@ def load_policy():
     try:
         with open(POLICY_FILE, encoding="utf-8") as f:
             d = json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        d = {}
+    except Exception as e:
+        # 读不出来就当「什么都没配」→ cache_ratio 掉回 1.0。
+        # 以前这里静默吞掉，外部表现就是「我设的 0.1 自己变回 1 了」，查不到原因。
+        log(f"[!] {POLICY_FILE} 解析失败，策略按默认值处理"
+            f"（cache_ratio 会变成 1.0）：{type(e).__name__}: {e}")
         d = {}
     if not isinstance(d, dict):
         d = {}
@@ -523,8 +531,13 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None):
             raise ValueError("cache_ratio 必须是 0~1 之间的数字")
         d["cache_ratio"] = cr
     try:
-        with open(POLICY_FILE, "w", encoding="utf-8") as f:
+        # 原子写。以前直接 open(...,"w") 截断重写：写到一半进程被重启/杀掉，
+        # policy.json 就成了半截 JSON，load_policy 解析失败后 cache_ratio 悄悄
+        # 回到 1.0 —— 和「设了 0.1 自己变回 1」是同一个现象。
+        tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, POLICY_FILE)
     except Exception as e:
         log(f"[!] 写 {POLICY_FILE} 失败: {e}")
     return load_policy()
@@ -918,7 +931,7 @@ class Pool:
                     "last_error": s.last_error,
                 }
         try:
-            tmp = STATE_FILE + ".tmp"
+            tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
             os.replace(tmp, STATE_FILE)
