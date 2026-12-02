@@ -4,9 +4,19 @@
 
   python gateway/test_body_fix.py
 
-mock 上游按真上游（Rust + serde）的严格度校验：reasoning_effort 只认
-low/high/xhigh/max（顶层另外认 medium/minimal），/v1/responses 的 input 只认
-message / reasoning / function_call_output。脏请求直连 mock 会 400，走网关应该 200。
+mock 上游按真上游（Rust + serde）的严格度校验，取值全部来自 2026-12 的实测：
+
+  chat  reasoning_effort ............ minimal low medium high xhigh max（整数直接 400）
+  chat  chat_template_kwargs.……  .... low high xhigh max（minimal/medium/"50" 400，整数可以）
+  chat  reasoning.effort ............ 不校验
+  resp  reasoning_effort ............ 同上，宽松（整数、none 都可以）
+  resp  reasoning.effort ............ 只有 low high；带 reasoning 却没 effort 也 400
+  chat  content 块 .................. 只有 {type:text} / {type:image_url,{url}}
+  resp  content 块 .................. 只有文本类，图片/文件一律 ResponseMessageContent 失败
+  resp  input 条目 .................. message / function_call_output / 字符串 input
+
+本测试同时断言「网关到底改成了什么」（mock 的 /last 回显最后一个请求体），
+所以不是只看状态码。
 """
 import json
 import os
@@ -19,8 +29,9 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 MOCK_PORT = 8801
-GW_PORT = 8901
-GW_PORT_NOFIX = 8903          # EFFORT_FIX=0：验证开关真的能关
+GW_PORT = 8901              # 三道闸全开
+GW_PORT_RETRY = 8905        # 只开兜底重试（形状归一化关掉），验证兜底真能救
+GW_PORT_NOFIX = 8903        # 全关：原样透传，脏值照样 400
 TMP = os.path.join(HERE, "_test")
 os.makedirs(TMP, exist_ok=True)
 KEYS = os.path.join(TMP, "keys_body.json")
@@ -32,13 +43,15 @@ PROCS = []
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MODEL = "mock-model"
 
+IMG = {"url": "https://example.invalid/x.png"}
+
 
 def start(args, env=None):
     e = dict(os.environ)
     e.update(env or {})
     e["NO_PROXY"] = "127.0.0.1,localhost"
-    p = subprocess.Popen([PY] + args, env=e, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([PY] + args, env=e, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, text=True)
     PROCS.append(p)
     return p
 
@@ -65,6 +78,11 @@ def post(port, path, body, timeout=60):
         return e.code, e.read().decode()
 
 
+def last(path):
+    with OPENER.open(f"http://127.0.0.1:{MOCK_PORT}/last", timeout=5) as r:
+        return json.loads(r.read().decode())["last"].get(path) or {}
+
+
 def main():
     with open(KEYS, "w", encoding="utf-8") as f:
         json.dump({"keys": [{"api_key": "sk-body1111"}]}, f)
@@ -82,110 +100,252 @@ def main():
     }
     start([os.path.join(HERE, "server.py"), str(GW_PORT)],
           {**base_env, "PORT": str(GW_PORT)})
+    start([os.path.join(HERE, "server.py"), str(GW_PORT_RETRY)],
+          {**base_env, "PORT": str(GW_PORT_RETRY), "EFFORT_FIX": "0", "SHAPE_FIX": "0",
+           "REQ_FILE": os.path.join(TMP, "requests_body_retry.jsonl"),
+           "STATE_FILE": os.path.join(TMP, "state_body_retry.json")})
     start([os.path.join(HERE, "server.py"), str(GW_PORT_NOFIX)],
-          {**base_env, "PORT": str(GW_PORT_NOFIX), "EFFORT_FIX": "0",
+          {**base_env, "PORT": str(GW_PORT_NOFIX), "EFFORT_FIX": "0", "SHAPE_FIX": "0",
+           "SAFE_RETRY": "0",
            "REQ_FILE": os.path.join(TMP, "requests_body_nofix.jsonl"),
            "STATE_FILE": os.path.join(TMP, "state_body_nofix.json")})
     assert wait(f"http://127.0.0.1:{MOCK_PORT}/stats"), "mock 未就绪"
-    assert wait(f"http://127.0.0.1:{GW_PORT}/health"), "gateway 未就绪"
-    assert wait(f"http://127.0.0.1:{GW_PORT_NOFIX}/health"), "第二实例未就绪"
+    for port in (GW_PORT, GW_PORT_RETRY, GW_PORT_NOFIX):
+        assert wait(f"http://127.0.0.1:{port}/health"), f"gateway {port} 未就绪"
     print("[1] 服务就绪")
 
     fails = []
 
-    def chat(effort=None, extra=None):
+    def chat(extra=None):
         body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
-        if effort is not None:
-            body["reasoning_effort"] = effort
         body.update(extra or {})
         return body
 
-    # ---- 对照组：脏请求直连 mock，必须真的是 400（否则本测试没有意义）
-    st, _ = post(MOCK_PORT, "/v1/chat/completions", chat("none"))
-    print(f"[2] 对照：直连 mock reasoning_effort=none → {st}（应 400）")
-    if st != 400:
-        fails.append(f"mock 没按真上游拒绝脏值（{st}），测试无意义")
+    def resp(extra=None):
+        body = {"model": MODEL, "input": [{"role": "user", "content": "hi"}]}
+        body.update(extra or {})
+        return body
 
-    # ---- 各种脏 reasoning_effort 走网关，都应该是 200
-    print("[3] reasoning_effort 脏值走网关")
-    dirty = ["none", "off", "disabled", "3", "abc", "auto", 50, 200, 0, 1.5, "MINIMAL", "medium"]
+    # ---------------- chat：reasoning_effort 三个字段
+    print("[2] chat reasoning_effort 脏值")
+    dirty = ["none", "off", "disabled", "3", "abc", "auto", 50, 200, 0, 1.5, "MAX", "medium"]
     for v in dirty:
-        st, body = post(GW_PORT, "/v1/chat/completions", chat(v))
-        ok = st == 200
-        print(f"    reasoning_effort={v!r:<12} → {st} {'OK' if ok else 'FAIL ' + body[:90]}")
-        if not ok:
-            fails.append(f"reasoning_effort={v!r} 仍被拒: {st} {body[:80]}")
-
-    # ---- 干净值不该被改坏
-    print("[4] 合法值原样通过")
-    for v in ["low", "high", "xhigh", "max", "medium"]:
-        st, _ = post(GW_PORT, "/v1/chat/completions", chat(v))
-        print(f"    reasoning_effort={v!r:<8} → {st} {'OK' if st == 200 else 'FAIL'}")
+        body = chat({"reasoning_effort": v})
+        ctrl, _ = post(MOCK_PORT, "/v1/chat/completions", body)
+        st, txt = post(GW_PORT, "/v1/chat/completions", body)
+        sent = last("/v1/chat/completions").get("reasoning_effort", "<缺>")
+        print(f"    reasoning_effort={str(v)!r:<10} 直连={ctrl} 走网关={st} 实发={sent!r}"
+              f" {'OK' if st == 200 else 'FAIL ' + txt[:70]}")
         if st != 200:
-            fails.append(f"合法值 {v} 反而失败: {st}")
+            fails.append(f"reasoning_effort={v!r} 仍被拒: {st} {txt[:60]}")
 
-    # ---- chat_template_kwargs 那条更严：medium 会被真上游拒
-    st, _ = post(MOCK_PORT, "/v1/chat/completions",
-                 chat(extra={"chat_template_kwargs": {"reasoning_effort": "medium"}}))
-    print(f"[5] 对照：直连 mock chat_template_kwargs.medium → {st}（应 400）")
-    if st != 400:
-        fails.append("mock 没按真上游拒绝模板层 medium")
-    st, body = post(GW_PORT, "/v1/chat/completions",
-                    chat(extra={"chat_template_kwargs": {"reasoning_effort": "medium"}}))
-    print(f"    走网关 → {st} {'OK' if st == 200 else 'FAIL ' + body[:90]}")
-    if st != 200:
-        fails.append(f"chat_template_kwargs 没被归一化: {st} {body[:80]}")
+    print("[3] chat reasoning_effort 合法值不该被改坏")
+    for v in ["low", "high", "xhigh", "max", "medium", "minimal"]:
+        st, _ = post(GW_PORT, "/v1/chat/completions", chat({"reasoning_effort": v}))
+        sent = last("/v1/chat/completions").get("reasoning_effort")
+        ok = st == 200 and sent == v
+        print(f"    {v:<9} → {st} 实发={sent!r} {'OK' if ok else 'FAIL'}")
+        if not ok:
+            fails.append(f"合法值 {v} 被改坏: {st} 实发={sent!r}")
 
-    # ---- /v1/responses 的 input 形状
-    print("[6] /v1/responses input 脏形状走网关")
-    cases = {
+    print("[4] chat chat_template_kwargs.reasoning_effort（只认 low/high/xhigh/max）")
+    for v, want in [("medium", "high"), ("minimal", "low"), ("xhigh", "xhigh"),
+                    ("max", "max"), (50, "high"), ("high", "high")]:
+        body = chat({"chat_template_kwargs": {"reasoning_effort": v}})
+        ctrl, _ = post(MOCK_PORT, "/v1/chat/completions", body)
+        st, txt = post(GW_PORT, "/v1/chat/completions", body)
+        sent = (last("/v1/chat/completions").get("chat_template_kwargs") or {}).get("reasoning_effort")
+        good = st == 200 and (want is None or sent == want)
+        print(f"    ctk.reasoning_effort={str(v)!r:<9} 直连={ctrl} 网关={st} 实发={sent!r}"
+              f" {'OK' if good else 'FAIL ' + txt[:60]}")
+        if not good:
+            fails.append(f"ctk {v!r}: 网关={st} 实发={sent!r} 期望={want!r}")
+
+    print("[5] chat reasoning.effort 这条路径不校验：原样放过")
+    body = chat({"reasoning": {"effort": "max", "summary": "auto"}})
+    st, _ = post(GW_PORT, "/v1/chat/completions", body)
+    sent = last("/v1/chat/completions").get("reasoning") or {}
+    ok = st == 200 and sent.get("effort") == "max" and sent.get("summary") == "auto"
+    print(f"    走网关={st} 实发={sent} {'OK' if ok else 'FAIL'}")
+    if not ok:
+        fails.append(f"chat reasoning.effort 被动了: {sent}")
+
+    # ---------------- responses：reasoning.effort 只认 low/high
+    print("[6] resp reasoning.effort（只有 low/high 能过：serde 认四档，模板层又只认 low/high）")
+    for v, want in [("max", "high"), ("xhigh", "high"), ("medium", "high"),
+                    ("minimal", "low"), ("low", "low"), ("high", "high"), (50, "high")]:
+        body = resp({"reasoning": {"effort": v}})
+        ctrl, _ = post(MOCK_PORT, "/v1/responses", body)
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        sent = (last("/v1/responses").get("reasoning") or {}).get("effort", "<缺>")
+        good = st == 200 and sent == want
+        print(f"    reasoning.effort={str(v)!r:<9} 直连={ctrl} 网关={st} 实发={sent!r}"
+              f" {'OK' if good else 'FAIL ' + txt[:60]}")
+        if not good:
+            fails.append(f"resp reasoning.effort {v!r}: 网关={st} 实发={sent!r} 期望={want!r}")
+
+    print("[7] resp reasoning 没给 effort（含空对象 / 只有 summary）：整块删掉才能过")
+    for r in ({}, {"summary": "auto"}, {"effort": "none"}):
+        body = resp({"reasoning": r})
+        ctrl, _ = post(MOCK_PORT, "/v1/responses", body)
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        sent = last("/v1/responses")
+        good = st == 200 and "reasoning" not in sent
+        print(f"    reasoning={str(r):<22} 直连={ctrl} 网关={st} "
+              f"实发 reasoning={'在' if 'reasoning' in sent else '已删'} "
+              f"{'OK' if good else 'FAIL ' + txt[:60]}")
+        if not good:
+            fails.append(f"resp reasoning={r}: 网关={st} 未删干净")
+
+    print("[8] resp reasoning_effort 宽松：整数 / none 都该原样通过")
+    for v in (50, "none", "max", "minimal"):
+        body = resp({"reasoning_effort": v})
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        sent = last("/v1/responses").get("reasoning_effort", "<缺>")
+        print(f"    reasoning_effort={str(v)!r:<8} 走网关={st} 实发={sent!r}"
+              f" {'OK' if st == 200 else 'FAIL ' + txt[:60]}")
+        if st != 200:
+            fails.append(f"resp reasoning_effort={v!r}: {st}")
+
+    # ---------------- chat content 块
+    print("[9] chat messages[].content 脏形状（上游 MessageContent 只认 text / image_url）")
+    chat_cases = {
+        "content type=input_text": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        "content type=input_image": [{"role": "user", "content": [
+            {"type": "input_text", "text": "看图"}, {"type": "input_image", "image_url": "https://e/x.png"}]}],
+        "content 裸字符串块": [{"role": "user", "content": ["hi"]}],
+        "content 无 type 的块": [{"role": "user", "content": [{"text": "hi"}]}],
+        "content 对象": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+        "content 空字符串": [{"role": "user", "content": ""}],
+        "content 空数组": [{"role": "user", "content": []}],
+        "content null": [{"role": "user", "content": None}],
+        "content text 是数字": [{"role": "user", "content": [{"type": "text", "text": 5}]}],
+        "role 不认识": [{"role": "boss", "content": "hi"}],
+        "role tool 缺 tool_call_id": [{"role": "tool", "content": "结果"}],
+        "role function 缺 name": [{"role": "function", "content": "结果"}],
+        "content type=input_file": [{"role": "user", "content": [
+            {"type": "text", "text": "附件"}, {"type": "input_file", "file_id": "f1"}]}],
+    }
+    for name, msgs in chat_cases.items():
+        body = {"model": MODEL, "messages": msgs}
+        ctrl, _ = post(MOCK_PORT, "/v1/chat/completions", body)
+        st, txt = post(GW_PORT, "/v1/chat/completions", body)
+        print(f"    {name:<32} 直连={ctrl} 走网关={st} {'OK' if st == 200 else 'FAIL ' + txt[:70]}")
+        if st != 200:
+            fails.append(f"chat {name}: {st} {txt[:60]}")
+
+    print("[10] chat content 里的图片块转成 image_url 保留，而不是整条丢")
+    body = {"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "input_text", "text": "看图"}, {"type": "input_image", "image_url": "https://e/x.png"}]}]}
+    post(GW_PORT, "/v1/chat/completions", body)
+    sent = (last("/v1/chat/completions").get("messages") or [{}])[0].get("content")
+    kinds = [p.get("type") for p in sent or []]
+    ok = kinds == ["text", "image_url"]
+    print(f"    实发块类型={kinds} {'OK' if ok else 'FAIL 期望 text,image_url'}")
+    if not ok:
+        fails.append(f"chat 图片块没保住: {kinds}")
+
+    # ---------------- responses input / content
+    print("[11] /v1/responses input 脏形状")
+    resp_cases = {
+        # 就是用户贴的那两个报错
+        "content 里带 input_image": {"model": MODEL, "input": [
+            {"role": "user", "content": [{"type": "text", "text": "看图"},
+                                         {"type": "input_image", "image_url": "https://e/x.png"}]}]},
+        "content type=input_file": {"model": MODEL, "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "附件"},
+                                         {"type": "input_file", "file_id": "f1"}]}]},
+        "reasoning.effort=max": {"model": MODEL, "input": [{"role": "user", "content": "hi"}],
+                                 "reasoning": {"effort": "max"}},
         "input 对象": {"model": MODEL, "input": {"role": "user", "content": "hi"}},
         "裸 input_text 条目": {"model": MODEL, "input": [{"type": "input_text", "text": "hi"}]},
-        "裸 text 条目": {"model": MODEL, "input": [{"type": "text", "text": "hi"}]},
-        "content type=text": {"model": MODEL, "input": [
-            {"type": "message", "role": "user", "content": [{"type": "text", "text": "hi"}]}]},
-        "content 裸字符串": {"model": MODEL, "input": [
-            {"type": "message", "role": "user", "content": ["hi"]}]},
+        "裸字符串条目": {"model": MODEL, "input": ["hi"]},
+        "content 空字符串": {"model": MODEL, "input": [{"role": "user", "content": ""}]},
+        "content 空数组": {"model": MODEL, "input": [{"role": "user", "content": []}]},
+        "content 缺失": {"model": MODEL, "input": [{"role": "user"}]},
+        "content 对象": {"model": MODEL, "input": [
+            {"role": "user", "content": {"type": "input_text", "text": "hi"}}]},
+        "content text 是数字": {"model": MODEL, "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": 5}]}]},
         "item_reference": {"model": MODEL, "input": [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-            {"type": "item_reference", "id": "msg_1"}]},
-        "function_call + output 数组": {"model": MODEL, "input": [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "1+1"}]},
-            {"type": "function_call", "call_id": "c1", "name": "add", "arguments": "{\"a\":1}"},
+            {"role": "user", "content": "hi"}, {"type": "item_reference", "id": "msg_1"}]},
+        "function_call 条目": {"model": MODEL, "input": [
+            {"role": "user", "content": "1+1"},
+            {"type": "function_call", "call_id": "c1", "name": "add", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "2"}]},
+        "reasoning 条目": {"model": MODEL, "input": [
+            {"role": "user", "content": "hi"},
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"role": "assistant", "content": "yo"}]},
+        "function_call_output 数组 output": {"model": MODEL, "input": [
+            {"role": "user", "content": "1+1"},
             {"type": "function_call_output", "call_id": "c1",
              "output": [{"type": "input_text", "text": "2"}]}]},
-        "role 不认识": {"model": MODEL, "input": [
-            {"type": "message", "role": "tool", "content": [{"type": "input_text", "text": "hi"}]}]},
+        "role 不认识": {"model": MODEL, "input": [{"type": "message", "role": "tool",
+                                                   "content": "hi"}]},
+        "message 缺 role": {"model": MODEL, "input": [{"type": "message", "content": "hi"}]},
+        "整条没有 message": {"model": MODEL, "input": [
+            {"type": "function_call_output", "call_id": "c1", "output": "2"}]},
     }
-    for name, body in cases.items():
-        st, txt = post(MOCK_PORT, "/v1/responses", body)
-        ctrl = st
-        st2, txt2 = post(GW_PORT, "/v1/responses", body)
-        ok = st2 == 200 and ctrl == 400
-        print(f"    {name:<28} 直连={ctrl} 走网关={st2} {'OK' if ok else 'FAIL ' + txt2[:80]}")
+    for name, body in resp_cases.items():
+        ctrl, ctxt = post(MOCK_PORT, "/v1/responses", body)
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        ok = ctrl == 400 and st == 200
+        print(f"    {name:<30} 直连={ctrl} 走网关={st} {'OK' if ok else 'FAIL ' + (txt or ctxt)[:70]}")
         if not ok:
-            fails.append(f"{name}: 直连={ctrl} 网关={st2}")
+            fails.append(f"resp {name}: 直连={ctrl} 网关={st}")
 
-    # ---- 干净的 responses 请求不该被改动
-    print("[7] 干净的 responses 请求")
-    clean = {"model": MODEL, "input": [
+    print("[12] 本来就合法的形状不该被改动")
+    legal_resp = {"model": MODEL, "input": [
+        {"type": "message", "role": "user", "content": ["hi"]}]}   # 裸字符串块，上游认
+    ctrl, _ = post(MOCK_PORT, "/v1/responses", legal_resp)
+    st, _ = post(GW_PORT, "/v1/responses", legal_resp)
+    print(f"    responses content 裸字符串块: 直连={ctrl} 走网关={st}")
+    if not (ctrl == 200 and st == 200):
+        fails.append(f"合法的裸字符串块被改坏: {ctrl}/{st}")
+
+    clean_resp = {"model": MODEL, "input": [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-        {"type": "reasoning", "id": "rs_1", "summary": []},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "yo"}]}]}
-    st, _ = post(MOCK_PORT, "/v1/responses", clean)
-    st2, body2 = post(GW_PORT, "/v1/responses", clean)
-    print(f"    直连={st} 走网关={st2} {'OK' if st == 200 and st2 == 200 else 'FAIL'}")
-    if not (st == 200 and st2 == 200):
-        fails.append(f"干净请求被改坏: {st}/{st2} {body2[:80]}")
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "yo"}]},
+        {"role": "user", "content": "再来"}]}
+    ctrl, _ = post(MOCK_PORT, "/v1/responses", clean_resp)
+    st, txt = post(GW_PORT, "/v1/responses", clean_resp)
+    sent = last("/v1/responses")
+    same = (json.dumps(sent, sort_keys=True, ensure_ascii=False)
+            == json.dumps(clean_resp, sort_keys=True, ensure_ascii=False))
+    print(f"    直连={ctrl} 走网关={st} 送到上游的体未改动={'是' if same else '否'}")
+    if not (ctrl == 200 and st == 200 and same):
+        fails.append(f"干净请求被改坏: {ctrl}/{st} same={same} {txt[:60]}")
 
-    # ---- 开关：EFFORT_FIX=0 时原样透传，脏值照样 400
-    print("[8] EFFORT_FIX=0 开关")
-    st, txt = post(GW_PORT_NOFIX, "/v1/chat/completions", chat("none"))
-    print(f"    关闭归一化后 reasoning_effort=none → {st}（应 400：真的透传了）")
-    if st != 400:
-        fails.append(f"EFFORT_FIX=0 没生效: {st}")
+    # ---------------- 兜底重试独立生效
+    print("[13] 只开 SAFE_RETRY（形状归一化关掉）：兜底重试自己也能救")
+    body = {"model": MODEL, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "看图"},
+                                     {"type": "input_image", "image_url": "https://e/x.png"}]}]}
+    ctrl, _ = post(MOCK_PORT, "/v1/responses", body)
+    st, txt = post(GW_PORT_RETRY, "/v1/responses", body)
+    sent = last("/v1/responses")
+    flat = json.dumps(sent, ensure_ascii=False)
+    good = ctrl == 400 and st == 200 and "input_image" not in flat
+    print(f"    直连={ctrl} 走网关={st} 实发体已扁平化={'是' if 'input_image' not in flat else '否'}"
+          f" {'OK' if good else 'FAIL ' + txt[:70]}")
+    if not good:
+        fails.append(f"兜底重试没生效: 直连={ctrl} 网关={st}")
 
-    print("\n==== 结论：", "全部通过 ✅" if not fails else "失败 ❌ " + "; ".join(fails), "====")
+    # ---------------- 全关：原样透传，脏值照样 400
+    print("[14] 三道闸全关：原样透传")
+    for name, path, body in [
+        ("chat reasoning_effort=none", "/v1/chat/completions", chat({"reasoning_effort": "none"})),
+        ("resp input_image 块", "/v1/responses", {"model": MODEL, "input": [
+            {"role": "user", "content": [{"type": "input_image", "image_url": "https://e/x.png"}]}]}),
+        ("resp reasoning.effort=max", "/v1/responses", resp({"reasoning": {"effort": "max"}})),
+    ]:
+        st, _ = post(GW_PORT_NOFIX, path, body)
+        print(f"    {name:<30} → {st}（应 400）")
+        if st != 400:
+            fails.append(f"开关没生效，{name} 仍是 {st}")
+
+    print("\n==== 结论：", "全部通过" if not fails else "失败 " + "; ".join(fails), "====")
     return 0 if not fails else 1
 
 

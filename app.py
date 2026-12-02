@@ -168,6 +168,10 @@ def main():
         cd = f"下游命中率固定 {cr * 100:g}%（prompt × {cr:g}，与上游命中无关）"
     print(f"[*] 模型策略 {'只放行 ' + '/'.join(pol['pattern']) + ' 模型' if pol['free_only'] else '不限制'}"
           f" · 缓存下发 mode={cm} ratio={cr:g} → {cd}", flush=True)
+    # 请求体归一化：三个开关的状态直接打出来，免得下游报 400 时猜是没开还是没捏对
+    print(f"[*] 请求体归一化 effort={gw.EFFORT_FIX} shape={gw.SHAPE_FIX} "
+          f"safe_retry={gw.SAFE_RETRY}"
+          f"（全开时下游带脏 effort / 混合 content 也不会变成上游 400）", flush=True)
     # 策略文件写不进去时，页面点「保存」会 500（以前是 200 + 旧值，看着像成功）
     _ps = gw.policy_storage()
     if not _ps["writable"]:

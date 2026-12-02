@@ -154,7 +154,7 @@ def main():
     if secs > 30:
         fails.append(f"整池全死时耗时太长 {secs:.1f}s（应受 DEAD_TRY_LIMIT 限制）")
 
-    print("\n==== 结论：", "全部通过 ✅" if not fails else "失败 ❌ " + "; ".join(fails), "====")
+    print("\n==== 结论：", "全部通过 PASS" if not fails else "失败 FAIL " + "; ".join(fails), "====")
     return 0 if not fails else 1
 
 

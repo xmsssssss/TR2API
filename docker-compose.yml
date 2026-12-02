@@ -55,10 +55,15 @@ services:
       CACHE_MODE: "${CACHE_MODE:-}"
       CACHE_RATIO: "${CACHE_RATIO:-}"
 
-      # 请求体归一化：下游带来的 reasoning_effort（none / "3" / 整数 / 各种别名）
-      # 先捏成上游认的 low/high/xhigh/max 再发，否则上游直接 400。
-      # 1 = 开（默认），0 = 原样透传。
+      # 请求体归一化：上游是 Rust + serde，形状不对整条 400（换 key 没用）。
+#   EFFORT_FIX  三处 effort 字段投到该路径真实可选集合里（resp 的 reasoning.effort
+#               实际只认 low/high，max/xhigh 会 400）
+#   SHAPE_FIX   content 块 / responses 的 input 条目 / role 捏成上游认的形状
+#   SAFE_RETRY  万一还是撞上 serde 形状 400，压成纯文本最小请求重发一次（日志 [retry]）
+      # 都是 1 = 开（默认），0 = 原样透传
       EFFORT_FIX: "${EFFORT_FIX:-1}"
+      SHAPE_FIX: "${SHAPE_FIX:-1}"
+      SAFE_RETRY: "${SAFE_RETRY:-1}"
 
       # 续期：ck 只有 7 天，所以 6 天换一把 30 天的新 key
       RENEW_BEFORE: "6"

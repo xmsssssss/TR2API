@@ -118,7 +118,9 @@ data/
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
 | `CACHE_RATIO` | 空（按 `1`） | 下游能看到的缓存命中比例 `0~1`；留空用 `policy.json` 里的值 |
 | `CACHE_MODE` | 空（按 `rate`） | 缓存下发口径：`rate` 下游命中率固定为你设的比例 / `scale` 按上游命中缩放 / `pass` 原值透传 |
-| `EFFORT_FIX` | `1` | 转发前把下游的 `reasoning_effort` 捏成上游认的取值；`0` = 原样透传 |
+| `EFFORT_FIX` | `1` | 转发前把三处 `reasoning_effort` / `reasoning.effort` 投到上游认的取值；`0` = 原样透传 |
+| `SHAPE_FIX` | `1` | 把 `content` 块、`/v1/responses` 的 `input` 条目、`role` 捏成上游认的形状；`0` = 原样透传 |
+| `SAFE_RETRY` | `1` | 万一还是撞上 serde 形状 400，压成纯文本最小请求重发一次（会打 `[retry]` 日志）；`0` = 不兜底 |
 | `AUTO_RELOAD_INTERVAL` | `15` | 每几秒检查一次 `keys.json`，变了就热加载号池；`<=0` 关闭 |
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
@@ -548,25 +550,58 @@ free 模型    -> 200（正常返回，usage 照常记账）
 
 ### 请求体归一化（上游 400 的自愈）
 
-上游是 Rust + serde 写的，字段形状严格匹配：一个不认识的 item 类型、一个越界的取值，整条请求就 400，换 key 也没用。而这些形状几乎全是下游客户端造的。网关在转发前会先捏一遍，改动都会打一行 `[fix]` 日志。
+上游是 Rust + serde 写的，字段形状严格匹配：一个不认识的 item 类型、一个越界的取值，整条请求就 400，而且换 key 也没用（是格式问题，不是号池问题）。这些形状几乎全是下游客户端造的。网关在转发前先捏一遍，改动了哪几处都会打一行 `[fix]` 日志。
 
-实测（2026-12，DeepSeek V4.1 flash free）的接受面：
+#### effort 三个字段，三条路径各认各的
 
-| 位置 | 上游接受 | 上游 400 |
+同一件事有三处写法，上游对它们的校验完全不同 —— 照 OpenAI 文档猜一定会踩坑：
+
+| 路径 | 字段 | 上游实际接受 | 400 的样子 |
+|---|---|---|---|
+| chat | `reasoning_effort` | `minimal` `low` `medium` `high` `xhigh` `max`（大小写不论） | 整数 1/50/100 回 `Bad request.`（文案说有 1~100，实际没有）；`none`/`off`/`"3"`/其它词 |
+| chat | `chat_template_kwargs.reasoning_effort` | 只 `low` `high` `xhigh` `max`，或 1~100 的整数 | `minimal` / `medium` / `"50"`（字符串数字） |
+| chat | `reasoning.effort` | 不校验，原样放过 | — |
+| resp | `reasoning_effort` | 同上六档 + 整数 + `none` 都行 | 基本不挑 |
+| resp | `reasoning.effort` | **只有 `low` `high`** | `max`/`xhigh` → `unknown variant ... expected one of minimal, low, medium, high`；`minimal`/`medium` 过了 serde 又被模板层拒；整数 → `Bad request.` |
+| resp | `chat_template_kwargs.reasoning_effort` | 不校验，原样放过 | — |
+| resp | `reasoning` 对象没给 `effort`（`{}`、只有 `summary`） | — | 一定 400（模板层那句） |
+
+也就是说 `reasoning.effort` 比文档窄得多：serde 认四档，但真正落到模板层只剩 `low`/`high`。`max` 就是这么变成 400 的。
+
+#### `content` 块：两条路径各一套，混用就 400
+
+| 路径 | 接受 | 400 |
 |---|---|---|
-| `reasoning_effort`（顶层） | `low` `high` `xhigh` `max` `medium` `minimal`（大小写不论） | `none` / `off` / `"3"` / 其它词；**整数 1/50/100 也拒**（报错文案说有 1~100，实际回 `Bad request.`） |
-| `chat_template_kwargs.reasoning_effort` | 只 `low` `high` `xhigh` `max` | `medium` 就 400（`reasoning.effort` 会走到这条路径） |
-| `/v1/responses` 的 `input` | `message`（`type` 可省，`content` 字符串或 `[{type:input_text\|output_text}]`）、`reasoning`、`function_call_output`（`output` 必须是字符串）；`role` 只认 `user` `system` `developer` `assistant` | 裸内容块当条目、`item_reference`、`function_call`、`content` 里 `type:"text"`、`content` 里裸字符串、`input` 直接是对象、`role:"tool"` |
+| chat `messages[].content` | 字符串；`[{type:text,text}]`；`[{type:image_url,image_url:{url}}]`（真发图，会做多模态预处理） | `type:input_text`、`image_url` 给字符串、`input_image`、`input_file`、自定义 `type`、没有 `type`、裸字符串块、`content` 空数组/空字符串/给对象/给 null；`role:tool` 缺 `tool_call_id`、`role:function` 缺 `name` |
+| resp `input[].content` | 字符串；`[{type:input_text\|output_text\|text,text}]`；裸字符串块 | 任何图片/文件/音频块 → `input[0]: data did not match any variant of untagged enum ResponseMessageContent`、`content` 空数组/空字符串、给对象、`text` 不是字符串 |
 
-网关的映射规则：
+`/v1/responses` 的 `input` 条目：接受 `message`（`type` 可省、`role` 必填、`content` 必填）、`function_call_output`、`input` 直接给字符串；400 的有：裸内容块当条目、裸字符串当条目、`item_reference`、`function_call`、`reasoning`、`{type:message}` 缺 `role`、`role:"tool"`、整条里一条 `message` 都没有。
 
-- `none` / `off` / `disabled` / 空 → **删掉这个字段**（等于不指定档位）
-- `minimal` → `low`；整数或数字字符串 → 按档位换成字符串（≤25 `low`、≤50 `medium`、≤75 `high`、其余 `xhigh`）
-- 模板层（`chat_template_kwargs` / `reasoning.effort`）不认 `medium` → 降成 `high`
-- 完全不认识的词 → `high`
-- `/v1/responses`：裸内容块包成 `message`；`type:"text"` → `input_text`/`output_text`；`content` 里的裸字符串包成内容块；`item_reference` 丢掉；`function_call` 折成一条 assistant 文本（上下文不丢）；`function_call_output.output` 是数组/对象就摊平成字符串；`role` 不认识改成 `user`；`input` 是对象就包成数组
+#### 网关怎么捏
 
-`EFFORT_FIX=0` 可以关掉 reasoning_effort 这一段（默认开）。
+- effort 统一做「投影」：先解析成档位（`minimal`=0 … `max`=5，别名 `auto`/`moderate`→medium、`min`/`light`→minimal、`highest`/`ultra`→max、数字 ≤25 low / ≤50 medium / ≤75 high / 其余 xhigh），再投到该字段在该路径上的真实可选集合里，取最近一档，等距取高
+  - `none` / `off` / `disabled` / `false` / `0` / 空 → **删掉这个字段**（等于不指定）
+  - resp 的 `reasoning` 没有合法 `effort` → **整块删掉**（留着必 400）
+  - 哪条路径不校验的字段（chat 的 `reasoning.effort`、resp 的 `chat_template_kwargs`）**原样放过**，不改客户端的东西
+- chat `content`：`input_text`/`output_text` → `text`；`input_image` → `image_url`（图片保住，不会被丢掉）；`input_file`/`input_audio`/自定义块 → 文本占位；裸字符串块 → `{type:text}`；`content` 空字符串/空数组/null → 一个空文本块；`content` 给对象 → 包成数组
+- chat 角色：`tool` 缺 `tool_call_id`、`function` 缺 `name`、其它不认识的 `role` → `user`
+- resp `content`：只留文本块；图片/文件/音频块丢掉并记数（这类块上游一定报 `ResponseMessageContent`）；`text` 不是字符串就转成字符串；`content` 空/缺 → 空文本块
+- resp 条目：裸字符串条目 → `message`；裸内容块 → `message`；`item_reference`/`reasoning` 丢掉；`function_call` 折成一条 assistant 文本（上下文不丢）；`function_call_output.output` 数组/对象摊平成字符串、缺 `call_id` 补一个；整条没有 `message` 就补一条空的（上游硬要求）
+- **兜底重试**：万一还是撞上 serde 形状 400（报错里出现 `did not match any variant` / `unknown variant` / `missing field` / `Invalid JSON data` / `Validation error` / `cannot be empty` 等），网关把请求压成「纯文本最小形状」再发一次，打一行 `[retry]`。所以下游不会看到这类 400，最多在日志里看到网关替你降级了
+
+三个开关（默认都开）：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `EFFORT_FIX` | `1` | effort 投影那一段 |
+| `SHAPE_FIX` | `1` | `content` 块 / `input` 条目 / 角色归一化那一段 |
+| `SAFE_RETRY` | `1` | 兜底重试（压平后重发一次） |
+
+`/health` 里有 `effort_fix` / `shape_fix` / `safe_retry` 三个布尔，可以确认当前进程是不是开着。
+
+代价要清楚：resp 的 `reasoning.effort` 只认 `low`/`high`，所以 `max`/`xhigh`/`medium` 会变成 `high`、`minimal` 会变成 `low`——不这么投就是 400；resp 的图片/文件块会被丢掉（这个上游的多模态只支持 chat 那条路径）；`item_reference`/`reasoning` 条目会被丢掉（上游解析不了，留着整条 400）。
+
+回归测试：`python gateway/test_body_fix.py` —— mock 上游按上面这张表校验，对照组直连 mock 必须真 400，走网关必须 200，同时用 mock 的 `/last` 断言网关到底把值改成了什么。
 - 升级提示：旧版本里 `cache_ratio=0.5` 指的是「上游命中 × 0.5」，等于现在的 `cache_mode=scale`。配置文件里没写 `cache_mode` 时：`cache_ratio` 缺省或 `1.0` → 按 `pass` 走（老行为不变），其它中间值 → 按 `rate` 走
 
 ## 请求记录（用量 / 缓存 / 成败）

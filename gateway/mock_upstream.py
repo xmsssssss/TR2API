@@ -17,6 +17,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATS = {}
+LAST = {}          # path → 收到的最后一个请求体，测试用来断言网关到底改成了什么
 LOCK = threading.Lock()
 DELAY = float(__import__("os").environ.get("MOCK_DELAY", "0.25"))
 # 假用量：带缓存命中，专门用来验证网关按 cache_ratio 改写后发下游。
@@ -47,11 +48,154 @@ def bump(key, delta):
 
 
 # ---- 按真上游（Rust + serde）的严格度校验请求体，用来验证网关的归一化
-# 真实取值见 test_upstream_compat 那组探针：这些形状上游一律 400。
-_LOOSE_EFFORT = ("minimal", "low", "medium", "high", "xhigh", "max")   # 顶层认 medium
-_STRICT_EFFORT = ("low", "high", "xhigh", "max")                       # 模板里不认 medium
+# 这里是逐条对着 2026-12 的真实探测结果抄的，不是照 OpenAI 文档写的：
+_TOP_EFFORT = ("minimal", "low", "medium", "high", "xhigh", "max")   # 顶层认六档
+_TEMPLATE_EFFORT = ("low", "high", "xhigh", "max")                   # chat 模板里不认 minimal/medium
+_RESP_EFFORT = ("minimal", "low", "medium", "high")                  # responses 的 reasoning.effort serde
 _MSG_EFFORT = "reasoning_effort must be low, high, xhigh, max, or an integer within [1, 100]"
 _RESP_INPUT = "input: data did not match any variant of untagged enum ResponseInput"
+_RESP_CONTENT = "input[0]: data did not match any variant of untagged enum ResponseMessageContent"
+_CHAT_CONTENT = "messages[0]: data did not match any variant of untagged enum MessageContent"
+_TEXT_PART_TYPES = ("text", "input_text", "output_text")
+_RESP_ROLES = ("user", "system", "developer", "assistant")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _check_chat(body):
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return "Bad request."
+    for m in msgs:
+        if not isinstance(m, dict):
+            return _CHAT_CONTENT
+        role = str(m.get("role") or "").lower()
+        if role not in ("system", "user", "assistant", "tool", "function", "developer"):
+            return f"messages[0].role: unknown variant `{role}`, expected one of `system`, `user`, `assistant`, `tool`, `function`, `developer`"
+        if role == "tool" and not m.get("tool_call_id"):
+            return "messages[0]: missing field `tool_call_id`"
+        if role == "function" and not m.get("name"):
+            return "messages[0]: missing field `name`"
+        c = m.get("content")
+        if c is None:
+            if role == "assistant" and m.get("tool_calls"):
+                continue
+            return _CHAT_CONTENT
+        if isinstance(c, str):
+            if c == "":
+                return "messages: Validation error: message content cannot be empty"
+            continue
+        if not isinstance(c, list):
+            return _CHAT_CONTENT
+        if not c:
+            return "messages: Validation error: message content parts cannot be empty"
+        for p in c:
+            if not isinstance(p, dict):
+                return _CHAT_CONTENT                 # 真上游不认裸字符串块
+            t = str(p.get("type") or "").lower()
+            if t == "text":
+                if not isinstance(p.get("text"), str):
+                    return _CHAT_CONTENT
+            elif t == "image_url":
+                u = p.get("image_url")
+                if not (isinstance(u, dict) and isinstance(u.get("url"), str)):
+                    return _CHAT_CONTENT
+            else:
+                return _CHAT_CONTENT                 # input_text / input_image / 自定义 type 全 400
+    eff = body.get("reasoning_effort")
+    if eff is not None:
+        if _num(eff):
+            return "Bad request."                    # 顶层整数直接拒
+        if str(eff).strip().lower() not in _TOP_EFFORT:
+            return "DeepSeek V4.1 " + _MSG_EFFORT
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and "reasoning_effort" in ctk:
+        v = ctk["reasoning_effort"]
+        if _num(v):
+            if not (1 <= float(v) <= 100):
+                return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+        elif str(v).strip().lower() not in _TEMPLATE_EFFORT:
+            return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+    return None
+
+
+def _check_responses(body):
+    inp = body.get("input")
+    if isinstance(inp, dict):
+        return _RESP_INPUT
+    if isinstance(inp, list):
+        has_msg = False
+        for it in inp:
+            if isinstance(it, str):
+                return _RESP_INPUT               # 裸字符串当条目 400
+            if not isinstance(it, dict):
+                return _RESP_INPUT
+            t = str(it.get("type") or "").lower()
+            if t in ("input_text", "text", "output_text", "item_reference",
+                     "function_call", "reasoning"):
+                return _RESP_INPUT               # 这些只能是 content 块，不能当条目
+            if t == "function_call_output":
+                if isinstance(it.get("output"), (list, dict)):
+                    return _RESP_INPUT
+                continue
+            if t not in ("", "message"):
+                return _RESP_INPUT
+            role = str(it.get("role") or "").lower()
+            if not role:
+                return _RESP_INPUT
+            if role not in _RESP_ROLES:
+                return _RESP_INPUT               # 真上游：unknown variant `tool`
+            c = it.get("content")
+            if c is None:
+                return _RESP_INPUT
+            if isinstance(c, str):
+                if c == "":
+                    return "input: Message content cannot be empty"
+                has_msg = True
+                continue
+            if not isinstance(c, list):
+                return _RESP_INPUT
+            if not c:
+                return "input: Message content parts cannot be empty"
+            for p in c:
+                if isinstance(p, str):
+                    continue
+                if not isinstance(p, dict):
+                    return _RESP_INPUT
+                pt = str(p.get("type") or "").lower()
+                if pt not in _TEXT_PART_TYPES:
+                    return _RESP_CONTENT         # 图片/文件/音频块一律不匹配
+                if not isinstance(p.get("text"), str):
+                    return _RESP_INPUT
+            has_msg = True
+        if not has_msg:
+            return "__all__: Input items must contain at least one message"
+    elif isinstance(inp, str):
+        pass
+    # reasoning.effort：serde 认 minimal..high，随后模板层只认 low/high
+    r = body.get("reasoning")
+    if isinstance(r, dict):
+        if "effort" in r:
+            v = r["effort"]
+            if _num(v):
+                return "Bad request."
+            s = str(v).strip().lower()
+            if s not in _RESP_EFFORT:
+                return (f"Invalid JSON data: Failed to deserialize the JSON body into the "
+                        f"target type: reasoning.effort: unknown variant `{v}`, expected "
+                        f"one of `minimal`, `low`, `medium`, `high` at line 1 column 1")
+            if s not in _TEMPLATE_EFFORT:
+                return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+        else:
+            return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+    eff = body.get("reasoning_effort")
+    if eff is not None and isinstance(eff, str):
+        s = eff.strip().lower()
+        if s not in _TOP_EFFORT and s != "none":
+            return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+    return None
 
 
 def _check_shape(path, body):
@@ -59,49 +203,8 @@ def _check_shape(path, body):
     if not isinstance(body, dict):
         return None
     if path.endswith("/responses"):
-        inp = body.get("input")
-        if isinstance(inp, dict):
-            return _RESP_INPUT
-        if isinstance(inp, list):
-            for it in inp:
-                if isinstance(it, str):
-                    continue
-                if not isinstance(it, dict):
-                    return _RESP_INPUT
-                t = str(it.get("type") or "").lower()
-                if t in ("input_text", "text", "output_text", "item_reference", "function_call"):
-                    return _RESP_INPUT
-                if t == "function_call_output":
-                    if not isinstance(it.get("output"), str):
-                        return _RESP_INPUT
-                    continue
-                if t in ("", "message"):
-                    role = str(it.get("role") or "").lower()
-                    if role and role not in ("user", "system", "developer", "assistant"):
-                        return _RESP_INPUT      # 真上游：unknown variant `tool`
-                    c = it.get("content")
-                    if isinstance(c, list):
-                        for p in c:
-                            if not isinstance(p, dict):
-                                return _RESP_INPUT
-                            if str(p.get("type") or "").lower() not in (
-                                    "input_text", "output_text", "input_image"):
-                                return _RESP_INPUT
-                    continue
-                if t == "reasoning":
-                    continue
-                return _RESP_INPUT
-    eff = body.get("reasoning_effort")
-    if eff is not None:
-        if isinstance(eff, (int, float)) and not isinstance(eff, bool):
-            return "Bad request."          # 真上游对整数直接这么回
-        if str(eff).strip().lower() not in _LOOSE_EFFORT:
-            return _MSG_EFFORT
-    ctk = body.get("chat_template_kwargs")
-    if isinstance(ctk, dict) and "reasoning_effort" in ctk:
-        if str(ctk["reasoning_effort"]).strip().lower() not in _STRICT_EFFORT:
-            return ("DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs")
-    return None
+        return _check_responses(body)
+    return _check_chat(body)
 
 
 class H(BaseHTTPRequestHandler):
@@ -154,6 +257,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/stats":
             with LOCK:
                 return self._send_json(200, {"stats": STATS})
+        if path == "/last":
+            with LOCK:
+                return self._send_json(200, {"last": LAST})
         if path == "/v1/models":
             key = self._key()
             if self._reject(key):
@@ -172,6 +278,8 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             body = {}
         key = self._key()
+        with LOCK:
+            LAST[path] = body       # 校验之前先记下来：被拒的体也要能看到
         if self._reject(key):
             return
         bad = _check_shape(path, body)

@@ -122,7 +122,9 @@ def main():
 
     # ---- 冷却后再打一轮，应全部成功
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [ex.submit(call, "/v1/chat/completions", {"model": "m", "messages": []}) for _ in range(8)]
+        futs = [ex.submit(call, "/v1/chat/completions",
+                          {"model": "m", "messages": [{"role": "user", "content": "x"}]})
+                for _ in range(8)]
         r2 = [f.result() for f in futs]
     ok2 = sum(1 for st, _ in r2 if st == 200)
     print(f"[6] 冷却后 8 请求：200×{ok2}")
@@ -144,7 +146,7 @@ def main():
     print(f"[9] 手动解除冷却后：冷却 {p2['cooling']} 个")
 
     verdict = (codes.get(200, 0) >= 80 and peak_ok and rate_cooled and ok2 == 8 and sse_ok)
-    print("\n==== 结论：", "全部通过 ✅" if verdict else "存在失败项 ❌", "====")
+    print("\n==== 结论：", "全部通过 PASS" if verdict else "存在失败项 FAIL", "====")
     return 0 if verdict else 1
 
 

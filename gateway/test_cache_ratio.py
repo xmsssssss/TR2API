@@ -255,7 +255,7 @@ def main():
     if st != 500 or json.loads(eb).get("ok") is not False:
         fails.append(f"写不进策略文件却返回 {st}（应 500 + ok:false）")
 
-    print("\n==== 结论：", "全部通过 ✅" if not fails else "失败 ❌ " + "; ".join(fails), "====")
+    print("\n==== 结论：", "全部通过 PASS" if not fails else "失败 FAIL " + "; ".join(fails), "====")
     return 0 if not fails else 1
 
 
