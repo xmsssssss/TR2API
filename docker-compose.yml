@@ -54,6 +54,8 @@ services:
       # 留空 = 用 policy.json 里的值，都没有就按 rate/1.0。页面「模型策略」里也能改。
       CACHE_MODE: "${CACHE_MODE:-}"
       CACHE_RATIO: "${CACHE_RATIO:-}"
+      # 留空 = /data/gateway/policy.json；目录不可写时自动退到 /data/policy.json
+      POLICY_FILE: "${POLICY_FILE:-}"
 
       # 请求体归一化：上游是 Rust + serde，形状不对整条 400（换 key 没用）。
 #   EFFORT_FIX  三处 effort 字段投到该路径真实可选集合里（resp 的 reasoning.effort

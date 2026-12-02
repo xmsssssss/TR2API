@@ -25,6 +25,7 @@ PY = sys.executable
 MOCK_PORT = 8799
 GW_PORT = 8899
 GW_PORT2 = 8901          # 第二个实例：POLICY_FILE 指向不存在的目录，验证「写不进去要报错」
+GW_PORT3 = 8907          # 第三个实例：gateway/ 不可写，验证退到 DATA_DIR/policy.json
 TMP = os.path.join(HERE, "_test")
 os.makedirs(TMP, exist_ok=True)
 KEYS = os.path.join(TMP, "keys_ratio.json")
@@ -254,6 +255,97 @@ def main():
     print(f"    POST /admin/policy -> {st} {eb[:120]}")
     if st != 500 or json.loads(eb).get("ok") is not False:
         fails.append(f"写不进策略文件却返回 {st}（应 500 + ok:false）")
+    # 报错里必须带得走人的修法（容器里 99% 是 bind mount 属主问题）
+    hint = json.loads(eb).get("error", "")
+    print(f"    错误文案含修法提示：{'是' if 'chown' in hint else '否'}")
+    if "chown" not in hint:
+        fails.append("500 的错误文案没给出 chown 修法")
+
+    # ---- Docker 场景：<DATA_DIR>/gateway 不可写（被宿主机 root 目录盖住）时
+    #      自动退到 <DATA_DIR>/policy.json，比例还能存下来
+    print("[11] gateway/ 目录不可写：退到 DATA_DIR/policy.json")
+    alt_root = os.path.join(TMP, "alt")
+    os.makedirs(alt_root, exist_ok=True)
+    # 把 gateway 这个「目录」做成文件：os.path.isdir 为假、也无法建文件
+    blocker = os.path.join(alt_root, "gateway")
+    if os.path.exists(blocker):
+        os.remove(blocker) if os.path.isfile(blocker) else None
+    with open(blocker, "w", encoding="utf-8") as f:
+        f.write("not a dir")
+    start([os.path.join(HERE, "server.py"), str(GW_PORT3)], {
+        "PORT": str(GW_PORT3), "UPSTREAM": f"http://127.0.0.1:{MOCK_PORT}",
+        "DATA_DIR": alt_root,
+        "KEYS_FILE": KEYS, "STATE_FILE": os.path.join(TMP, "state_alt.json"),
+        "TOKENS_FILE": os.path.join(TMP, "tokens_alt.json"),
+        "REQ_FILE": os.path.join(TMP, "req_alt.jsonl"), "KEY_LIMIT": "10",
+        # 故意不设 POLICY_FILE：让网关自己挑落点
+    })
+    assert wait(f"http://127.0.0.1:{GW_PORT3}/health"), "第三实例未就绪"
+    st, hb = call("/health", port=GW_PORT3)
+    hb = json.loads(hb)
+    picked = hb.get("policy_file")
+    want_alt = os.path.join(alt_root, "policy.json")
+    print(f"    policy_file={picked}")
+    print(f"    note={hb.get('policy_file_note')}")
+    if os.path.normcase(picked or "") != os.path.normcase(want_alt):
+        fails.append(f"没退到 {want_alt}（实际 {picked}）")
+    st, pb = call("/admin/policy", {"cache_ratio": 0.25, "cache_mode": "rate"}, port=GW_PORT3)
+    ok = st == 200 and os.path.exists(want_alt)
+    saved = {}
+    if ok:
+        with open(want_alt, encoding="utf-8") as f:
+            saved = json.load(f)
+    print(f"    POST /admin/policy -> {st} 落盘文件存在={os.path.exists(want_alt)} "
+          f"内容 cache_ratio={saved.get('cache_ratio')}")
+    if not ok or saved.get("cache_ratio") != 0.25:
+        fails.append(f"退到 DATA_DIR 后仍存不下比例: {st} {saved}")
+
+    # ---- 落点选择：gateway/ 不可写时退到 DATA_DIR，并把已有配置迁移过去
+    print("[12] 落点选择（不依赖真实权限：直接注入 _dir_writable）")
+    import importlib.util
+
+    root = os.path.join(TMP, "pick")
+    gwdir = os.path.join(root, "gateway")
+    os.makedirs(gwdir, exist_ok=True)
+    old_policy = os.path.join(gwdir, "policy.json")
+    with open(old_policy, "w", encoding="utf-8") as f:
+        json.dump({"cache_ratio": 0.33, "cache_mode": "scale"}, f)
+    keep = {k: os.environ.get(k) for k in ("DATA_DIR", "POLICY_FILE")}
+    os.environ["DATA_DIR"] = root
+    os.environ.pop("POLICY_FILE", None)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "gw_pick", os.path.join(HERE, "server.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        # 目录可写 → 原地
+        m._dir_writable = lambda d: True
+        p_ok, note_ok = m._resolve_policy_file()
+        # 目录不可写（只让 gateway/ 不可写，DATA_DIR 仍可写）→ 退到 DATA_DIR，并把旧配置复制过来
+        m._dir_writable = lambda d: os.path.normcase(d) != os.path.normcase(gwdir)
+        p_alt, note_alt = m._resolve_policy_file()
+        moved = os.path.join(root, "policy.json")
+        copied = {}
+        if os.path.exists(moved):
+            with open(moved, encoding="utf-8") as f:
+                copied = json.load(f)
+        print(f"    目录可写 → {os.path.basename(os.path.dirname(p_ok))}/policy.json")
+        print(f"    目录不可写 → {p_alt}")
+        print(f"    note = {note_alt}")
+        print(f"    旧配置已迁移：cache_ratio={copied.get('cache_ratio')} "
+              f"cache_mode={copied.get('cache_mode')}")
+        if os.path.normcase(p_ok) != os.path.normcase(old_policy):
+            fails.append(f"可写时没留在 gateway/：{p_ok}")
+        if os.path.normcase(p_alt) != os.path.normcase(moved):
+            fails.append(f"不可写时没退到 DATA_DIR：{p_alt}")
+        if copied.get("cache_ratio") != 0.33 or copied.get("cache_mode") != "scale":
+            fails.append(f"旧配置没迁移过来：{copied}")
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     print("\n==== 结论：", "全部通过 PASS" if not fails else "失败 FAIL " + "; ".join(fails), "====")
     return 0 if not fails else 1

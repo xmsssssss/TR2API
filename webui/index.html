@@ -1115,10 +1115,18 @@ function renderPolicy(p) {
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
     : "当前<b>不限制</b>模型，任何模型都能请求。";
   if (p.policy_writable === false) {
+    // 容器里最常见的就是这个：bind mount 把镜像里 chown 过的 /data 盖掉，
+    // 宿主机上的 gateway/ 还是 root 的，进程（uid 10001）写不进去。
     $("#policyHint").innerHTML +=
       '<br><span style="color:#f87171">策略文件写不进去：<code>' +
       escapeHtml(p.policy_file || "") + "</code> —— " + escapeHtml(p.policy_problem || "") +
-      "。在这里改会直接报错，改了也不持久（查目录是否存在 / 权限 / 是否只读挂载）。</span>";
+      "。在这里改会返回 500，改了重启就丢。</span>" +
+      (p.policy_dir ? '<br><span style="color:#fbbf24">目录 <code>' +
+        escapeHtml(p.policy_dir) + "</code> 不可写；宿主机执行 " +
+        "<code>sudo chown -R 10001:10001 ./data</code> 后重启容器即可。</span>" : "");
+  } else if (p.policy_file_note) {
+    $("#policyHint").innerHTML +=
+      '<br><span style="color:#fbbf24">' + escapeHtml(p.policy_file_note) + "</span>";
   }
 }
 

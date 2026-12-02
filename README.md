@@ -125,14 +125,20 @@ data/
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
 
-### 数据目录权限（接口 502 的常见原因）
+### 数据目录权限（接口 502 / 保存失败的常见原因）
 
 容器里的应用跑在 uid **10001**（用户 `tr`）下，而宿主机上的 `./data` 如果是由 root
-创建的，写不进去。表现是**设密码、注册存 key、存统计全部失败**；早期版本因为异常
-没兜住会直接断连接，反代看到「后端没响应就断开」就回 **502 Bad Gateway**。
+创建的，写不进去。表现是**设密码、注册存 key、存统计、保存缓存比例全部失败**；早期版本
+因为异常没兜住会直接断连接，反代看到「后端没响应就断开」就回 **502 Bad Gateway**。
 
-镜像里的 `docker-entrypoint.sh` 已经处理了这件事：以 root 启动 → 检测 `/data` 对 `tr`
-是否可写 → 不可写就 `chown -R tr:tr` → 再 `setpriv` 降权到 `tr` 运行（进程本身不是 root）。
+镜像里的 `docker-entrypoint.sh` 已经处理了这件事：以 root 启动 → 检测 `/data` **和
+`/data/gateway`** 对 `tr` 是否可写 → 不可写就 `chown -R tr:tr` → 再 `setpriv` 降权到
+`tr` 运行（进程本身不是 root）。
+
+> 为什么两个目录都要查：`-v ./data:/data` 会把镜像里 `chown` 过的 `/data` **整个盖掉**。
+> 宿主机上很可能 `/data` 可写、`/data/gateway` 却是 `root:root 755`。只检查顶层目录时
+> 检查通过、chown 被跳过，结果 `policy.json` / `gateway_tokens.json` / `requests.jsonl`
+> 全都写不进去 —— 这就是「保存缓存比例报 Permission denied」的真凶。
 
 老镜像或手动起的容器，在宿主机上执行一次即可：
 
@@ -144,17 +150,42 @@ docker compose restart
 判断当前是否正常：
 
 ```bash
-curl -s http://127.0.0.1:8090/api/health | jq .data_dir_writable   # true 才对
-docker compose logs | head -5    # 启动时会打 [*] 数据目录 /data 可写
+curl -s http://127.0.0.1:8090/health | jq '{policy_file, policy_writable, policy_dir, policy_dir_writable, uid}'
+# policy_writable 和 policy_dir_writable 都要是 true
 ```
 
-写不了的话启动日志会直接给出原因和命令：
+保存失败时的 500 长这样，`error` 里直接带修法：
+
+```json
+{"ok": false,
+ "error": "写 /data/gateway/policy.json 失败：PermissionError: [Errno 13] Permission denied: '/data/gateway/policy.json.7.124106053781184.tmp'；目录属主 0:0 权限 0o755，当前进程 uid=10001 gid=10001。容器里跑的是 uid 10001，宿主机执行 `sudo chown -R 10001:10001 ./data`（或 `docker compose exec -u root tokenrouter chown -R tr:tr /data`）后重试（本次改动已在本进程生效，重启后会丢）",
+ "policy_file": "/data/gateway/policy.json", "policy": {"cache_ratio": 0.1, "cache_mode": "rate"}}
+```
+
+页面「模型策略」卡片也会把目录和那句 `chown` 直接显示出来，不用去翻日志。
+
+#### 兜底：`gateway/` 不可写时自动换个落点
+
+如果 `<DATA_DIR>/gateway` 目录不可写（只读挂载、属主改不了），网关会**自动退到
+`<DATA_DIR>/policy.json`**，并在启动日志和 `/health.policy_file_note` 里说明：
 
 ```
-[!] 数据目录 /data 写不了：PermissionError: [Errno 13] Permission denied: '/data/.write_test'
-[!] 设密码 / 注册存 key / 存统计都会返回 500。
-[!] Docker 里通常是 ./data 被宿主机 root 占用，执行：sudo chown -R 10001:10001 ./data
+[!] /data/gateway 不可写，策略改存 /data/policy.json（已把原位置的配置复制过来）
 ```
+
+如果原位置已经有一份 `policy.json`，会**先把内容复制过去**再切换——已经配好的比例不会丢。
+始终只有一个生效文件，不会出现「页面显示的」和「实际生效的」是两份的情况。
+
+这样即使权限暂时修不了，比例也能存下来，重启不回默认值。想强制指定落点就设
+`POLICY_FILE`，设了就不做任何兜底。
+
+在 WSL 里按真实权限复现过三种情况（`/tmp` 下临时目录 + `mount -o ro,bind`，跑完清理）：
+
+| 场景 | 结果 |
+|---|---|
+| `/data` 可写、`/data/gateway` 是 `root:root 755` | 旧脚本只查顶层 → 跳过 chown → 写失败（你遇到的）；新脚本查出 `gateway/` 单独 chown，写成功 |
+| `gateway/` 只读挂载 | chown 失败，打印修法；应用退到 `/data/policy.json`，保存 0.1 成功，重启后仍是 0.1 |
+| `gateway/` 只读且里面已有 `policy.json`（0.33/scale） | 读到 0.33，复制到 `/data/policy.json`，改成 0.1/rate 保存，重启后仍是 0.1/rate |
 
 现在所有未捕获异常都会变成**可读的 500 JSON**（带异常类型和路径），不再是静默断连接：
 

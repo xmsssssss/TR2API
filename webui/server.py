@@ -1072,7 +1072,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, **gw.policy(),
                                "policy_file": ps["file"],
                                "policy_writable": ps["writable"],
-                               "policy_problem": ps["reason"]})
+                               "policy_problem": ps["reason"],
+                               "policy_dir": ps.get("dir"),
+                               "policy_dir_writable": ps.get("dir_writable"),
+                               "policy_file_note": ps.get("note")})
         if path == "/api/gateway/requests":
             gw = _gw()
             if not gw:
@@ -1312,7 +1315,14 @@ class Handler(BaseHTTPRequestHandler):
                                    "policy_file": gw.POLICY_FILE,
                                    "policy": e.applied}, 500)
             MODELS_CACHE.update({"at": 0.0})      # 策略变了，模型数要重新探
-            return self._json({"ok": True, **p})
+            ps = gw.policy_storage()
+            return self._json({"ok": True, **p,
+                               "policy_file": ps["file"],
+                               "policy_writable": ps["writable"],
+                               "policy_problem": ps["reason"],
+                               "policy_dir": ps.get("dir"),
+                               "policy_dir_writable": ps.get("dir_writable"),
+                               "policy_file_note": ps.get("note")})
         if path == "/api/renew":
             if RENEW_STATE["running"]:
                 return self._json({"ok": True, "started": False, "reason": "已在运行"})

@@ -50,7 +50,58 @@ KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(GW_DATA, "pool_state.json")
 TOKENS_FILE = os.environ.get("TOKENS_FILE") or os.path.join(GW_DATA, "gateway_tokens.json")
 REQ_FILE = os.environ.get("REQ_FILE") or os.path.join(GW_DATA, "requests.jsonl")
-POLICY_FILE = os.environ.get("POLICY_FILE") or os.path.join(GW_DATA, "policy.json")
+def _dir_writable(d):
+    """目录能不能新建文件（只判写，不判读）。"""
+    try:
+        if not os.path.isdir(d):
+            return False
+        probe = os.path.join(d, f".wprobe.{os.getpid()}.{threading.get_ident()}")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("{}")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_policy_file():
+    """policy.json 落在哪，返回 (路径, 说明)。
+
+    Docker 里最常见的坑：`-v ./data:/data` 会把镜像里 chown 过的 /data 整个盖掉，
+    宿主机上由 root 建出来的 ./data/gateway 就还是 root:root 755，而进程跑在
+    uid 10001 → 目录不可写，保存比例必然 PermissionError。
+
+    兜底策略（显式 POLICY_FILE 就照办，不做任何兜底）：
+      · <DATA_DIR>/gateway 可写，或文件还不存在 → 用 <DATA_DIR>/gateway/policy.json
+      · 那个目录不可写 → 退到 <DATA_DIR>/policy.json；如果原位置已经有 policy.json，
+        先把内容复制过去，免得「已经配好的比例」丢掉
+    始终只有一个生效文件，不会出现「页面显示的和实际生效的是两份」。
+    """
+    env = os.environ.get("POLICY_FILE", "").strip()
+    if env:
+        return env, ""
+    primary = os.path.join(GW_DATA, "policy.json")
+    if _dir_writable(GW_DATA):
+        return primary, ""
+    alt = os.path.join(DATA_DIR, "policy.json")
+    can_alt = os.path.isdir(DATA_DIR) and _dir_writable(DATA_DIR) and \
+        os.path.normcase(alt) != os.path.normcase(primary)
+    if not can_alt:
+        return primary, ""
+    note = f"{GW_DATA} 不可写，策略改存 {alt}"
+    if os.path.exists(primary) and not os.path.exists(alt):
+        try:
+            with open(primary, encoding="utf-8") as f:
+                cur = f.read()
+            with open(alt, "w", encoding="utf-8") as f:
+                f.write(cur)
+            note += "（已把原位置的配置复制过来）"
+        except Exception:
+            return primary, ""      # 复制不了就留在原地，写失败会给出修法
+    return alt, note
+
+
+POLICY_FILE, POLICY_FILE_NOTE = _resolve_policy_file()
 # 归一化之后本地预校验还是不过的请求体，落一份到这儿（DEBUG_BODY=1 才写）。
 # 上游那串 400 只说 column 多少，不看体根本不知道是哪个条目坏的。
 BAD_BODY_FILE = (os.environ.get("BAD_BODY_FILE")
@@ -1207,20 +1258,45 @@ class PolicyWriteError(RuntimeError):
         self.applied = applied
 
 
+def _owner_of(p):
+    """(uid, gid, mode) —— 拿不到就返回 None。"""
+    try:
+        st = os.stat(p)
+        return st.st_uid, st.st_gid, oct(st.st_mode & 0o777)
+    except Exception:
+        return None
+
+
+def _perm_hint(d):
+    """目录不可写时给一句能直接照抄的修法。"""
+    uid, gid = (os.getuid(), os.getgid()) if hasattr(os, "getuid") else (None, None)
+    own = _owner_of(d)
+    who = f"目录属主 {own[0]}:{own[1]} 权限 {own[2]}" if own else "目录信息读不到"
+    me = f"当前进程 uid={uid} gid={gid}" if uid is not None else "当前进程 uid 未知"
+    return (f"{who}，{me}。容器里跑的是 uid 10001，宿主机执行 "
+            f"`sudo chown -R 10001:10001 ./data`（或 "
+            f"`docker compose exec -u root tokenrouter chown -R tr:tr /data`）后重试")
+
+
 def policy_storage():
-    """policy.json 到底能不能写。给 /health 和启动日志用。"""
+    """policy.json 到底能不能写。给 /health、启动日志和 500 的错误文案用。"""
     p = POLICY_FILE
     d = os.path.dirname(p) or "."
     if not os.path.isdir(d):
-        return {"file": p, "writable": False, "reason": f"目录不存在：{d}"}
+        return {"file": p, "writable": False, "dir": d, "dir_writable": False,
+                "note": POLICY_FILE_NOTE,
+                "reason": f"目录不存在：{d}（检查 DATA_DIR / 数据卷是否挂上）"}
     probe = f"{p}.{os.getpid()}.probe"
     try:
         with open(probe, "w", encoding="utf-8") as f:
             f.write("{}")
         os.remove(probe)
     except Exception as e:
-        return {"file": p, "writable": False, "reason": f"{type(e).__name__}: {e}"}
-    return {"file": p, "writable": True, "reason": ""}
+        return {"file": p, "writable": False, "dir": d, "dir_writable": False,
+                "note": POLICY_FILE_NOTE,
+                "reason": f"{type(e).__name__}: {e}；{_perm_hint(d)}"}
+    return {"file": p, "writable": True, "dir": d, "dir_writable": True,
+            "note": POLICY_FILE_NOTE, "reason": ""}
 
 
 def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None):
@@ -1266,7 +1342,8 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
                 os.remove(tmp)
         except Exception:
             pass
-        raise PolicyWriteError(f"{type(e).__name__}: {e}", dict(_policy))
+        d = os.path.dirname(POLICY_FILE) or "."
+        raise PolicyWriteError(f"{type(e).__name__}: {e}；{_perm_hint(d)}", dict(_policy))
     return load_policy()
 
 
@@ -1960,6 +2037,13 @@ class Handler(BaseHTTPRequestHandler):
                 "policy_file": ps["file"],
                 "policy_writable": ps["writable"],
                 "policy_problem": ps["reason"],
+                # 目录级诊断：容器里「保存比例失败」几乎都是这里——bind mount 把
+                # 镜像里 chown 过的 /data 盖掉，宿主机上的 gateway/ 还是 root 的。
+                "policy_dir": ps.get("dir"),
+                "policy_dir_writable": ps.get("dir_writable"),
+                "policy_file_note": ps.get("note"),
+                "uid": os.getuid() if hasattr(os, "getuid") else None,
+                "gid": os.getgid() if hasattr(os, "getgid") else None,
             })
         if path.startswith("/admin/"):
             if not self._admin_ok():
@@ -2480,6 +2564,13 @@ def main():
     log(f"请求记录：{REQLOG.agg['requests']} 条（含历史 {_REQ_HISTORY} 行）  {REQ_FILE}")
     p = policy()
     log(f"模型策略：{'只放行 ' + '/'.join(p['pattern']) + ' 模型' if p['free_only'] else '不限制'}  {POLICY_FILE}")
+    if POLICY_FILE_NOTE:
+        log(f"[!] {POLICY_FILE_NOTE}")
+    _ps = policy_storage()
+    if not _ps["writable"]:
+        log(f"[!] 策略文件写不进去：{_ps['file']}")
+        log(f"    {_ps['reason']}")
+        log("    页面里改「模型策略 / 缓存比例」会返回 500；改完重启就丢。")
     cr = p["cache_ratio"]
     log("缓存透传："
         + ("原值透传" if cr >= 1.0 else
