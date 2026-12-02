@@ -51,6 +51,10 @@ STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(GW_DATA, "pool_state.j
 TOKENS_FILE = os.environ.get("TOKENS_FILE") or os.path.join(GW_DATA, "gateway_tokens.json")
 REQ_FILE = os.environ.get("REQ_FILE") or os.path.join(GW_DATA, "requests.jsonl")
 POLICY_FILE = os.environ.get("POLICY_FILE") or os.path.join(GW_DATA, "policy.json")
+# 归一化之后本地预校验还是不过的请求体，落一份到这儿（DEBUG_BODY=1 才写）。
+# 上游那串 400 只说 column 多少，不看体根本不知道是哪个条目坏的。
+BAD_BODY_FILE = (os.environ.get("BAD_BODY_FILE")
+                 or os.path.join(os.path.dirname(POLICY_FILE), "bad_bodies.jsonl"))
 COOLDOWN_CODES = [c.strip().lower() for c in
                   os.environ.get("COOLDOWN_CODES",
                                  "429,insufficient_user_quota,ip_not_allowed").split(",") if c.strip()]
@@ -497,6 +501,7 @@ def inject_usage(body):
 EFFORT_FIX = os.environ.get("EFFORT_FIX", "1").strip().lower() not in ("0", "false", "no", "off")
 SHAPE_FIX = os.environ.get("SHAPE_FIX", "1").strip().lower() not in ("0", "false", "no", "off")
 SAFE_RETRY = os.environ.get("SAFE_RETRY", "1").strip().lower() not in ("0", "false", "no", "off")
+DEBUG_BODY = os.environ.get("DEBUG_BODY", "0").strip().lower() not in ("0", "false", "no", "off")
 
 _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_RANK = {n: i for i, n in enumerate(_EFFORT_ORDER)}
@@ -776,6 +781,11 @@ def fix_responses_input(parsed):
     if isinstance(inp, str):
         inp = [{"role": "user", "content": inp}]
         notes.append("input 字符串→message")
+    if inp is None or isinstance(inp, (bool, int, float)):
+        # input 直接给数字/布尔/null：serde 那层整条 ResponseInput 都匹配不上
+        parsed["input"] = [_resp_msg("user", _as_text(inp))]
+        notes.append(f"input {inp!r}（既不是数组也不是字符串）→message")
+        return notes
     if not isinstance(inp, list):
         return notes
     if not inp:
@@ -938,6 +948,144 @@ def shape_error(raw):
     return any(h in txt for h in _SHAPE_HINTS)
 
 
+# ---- 本地预校验：把实测的接受面写成断言，发出去之前先自己过一遍。
+# 只查「一定会 400」的硬伤，不追求跟上游的 serde 一模一样 —— 宁可放过，也不要
+# 把本来能用的请求压成纯文本。
+_RESP_ROLES = ("user", "assistant", "system", "developer")
+_RESP_PART_TYPES = ("input_text", "output_text", "text")
+_RESP_ITEM_ONLY = ("input_text", "text", "output_text", "item_reference",
+                   "function_call", "reasoning")
+
+
+def _resp_input_ok(parsed):
+    """这份 /v1/responses 的 input 会不会撞上 ResponseInput / ResponseMessageContent 那两句。"""
+    inp = parsed.get("input")
+    if inp is None:
+        return True                  # 缺 input 是另一条必填校验，不归这里管
+    if isinstance(inp, str):
+        return inp != ""
+    if not isinstance(inp, list) or not inp:
+        return False
+    has_msg = False
+    for it in inp:
+        if isinstance(it, str):
+            return False             # 裸字符串当条目
+        if not isinstance(it, dict):
+            return False
+        t = str(it.get("type") or "").strip().lower()
+        if t in _RESP_ITEM_ONLY:
+            return False             # 这些只能是 content 块
+        if t == "function_call_output":
+            if isinstance(it.get("output"), (list, dict)):
+                return False         # output 只能是标量/字符串
+            continue
+        if t not in ("", "message"):
+            return False
+        if str(it.get("role") or "").strip().lower() not in _RESP_ROLES:
+            return False
+        c = it.get("content")
+        if isinstance(c, str):
+            if c == "":
+                return False
+            has_msg = True
+            continue
+        if not isinstance(c, list) or not c:
+            return False
+        for p in c:
+            if isinstance(p, str):
+                continue
+            if not isinstance(p, dict):
+                return False
+            if str(p.get("type") or "").lower() not in _RESP_PART_TYPES:
+                return False         # 图片/文件/音频块 → ResponseMessageContent
+            if not isinstance(p.get("text"), str):
+                return False
+        has_msg = True
+    return has_msg
+
+
+def _resp_reasoning_ok(parsed):
+    """resp 的 reasoning.effort 实际只有 low / high；带 reasoning 不给 effort 必 400。"""
+    r = parsed.get("reasoning")
+    if not isinstance(r, dict):
+        return True
+    if "effort" not in r:
+        return False
+    return str(r["effort"]).strip().lower() in ("low", "high")
+
+
+def _chat_valid(parsed):
+    """这份 chat 请求的 messages 会不会撞上 MessageContent / role 那几句。"""
+    msgs = parsed.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return True                  # 空 messages 是语义错误，压平也救不了，交给上游
+    for m in msgs:
+        if not isinstance(m, dict):
+            return False
+        role = str(m.get("role") or "").strip().lower()
+        if role not in ("system", "user", "assistant", "tool", "function", "developer"):
+            return False
+        if role == "tool" and not m.get("tool_call_id"):
+            return False
+        if role == "function" and not m.get("name"):
+            return False
+        c = m.get("content")
+        if c is None:
+            if role == "assistant" and m.get("tool_calls"):
+                continue
+            return False
+        if isinstance(c, str):
+            if c == "":
+                return False
+            continue
+        if not isinstance(c, list) or not c:
+            return False
+        for p in c:
+            if not isinstance(p, dict):
+                return False         # 裸字符串块
+            t = str(p.get("type") or "").lower()
+            if t == "text":
+                if not isinstance(p.get("text"), str):
+                    return False
+            elif t == "image_url":
+                u = p.get("image_url")
+                if not (isinstance(u, dict) and isinstance(u.get("url"), str)):
+                    return False
+            else:
+                return False         # input_text / input_image / input_file / 自定义
+    return True
+
+
+def body_problem(parsed, path):
+    """归一化之后还有什么硬伤；没有就返回空串。"""
+    if not isinstance(parsed, dict):
+        return "body 不是 JSON 对象"
+    if _is_resp_path(path):
+        if SHAPE_FIX and not _resp_input_ok(parsed):
+            return "responses input"
+        if EFFORT_FIX and not _resp_reasoning_ok(parsed):
+            return "responses reasoning.effort"
+        return ""
+    if SHAPE_FIX and not _chat_valid(parsed):
+        return "chat messages"
+    return ""
+
+
+def dump_bad(path, problem, parsed, err=""):
+    """DEBUG_BODY=1 时把过不去的请求体落一份，方便下次照着 column 找条目。"""
+    if not DEBUG_BODY:
+        return
+    try:
+        raw = json.dumps(parsed, ensure_ascii=False)
+        with open(BAD_BODY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "path": path,
+                                "problem": problem, "error": err[:300],
+                                "bytes": len(raw.encode("utf-8")),
+                                "body": raw[:262144]}, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log(f"[!] 写 {BAD_BODY_FILE} 失败：{e}")
+
+
 def prepare_request_body(body, path):
     """发上游前把请求体捏成上游认的形状。
 
@@ -957,6 +1105,14 @@ def prepare_request_body(body, path):
     if notes:
         body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
     safe = flatten_request(parsed, path) if SAFE_RETRY else None
+    # 预校验：归一化之后还有硬伤，就别发出去等那串 400 了，直接压成纯文本最小形状。
+    # 这是「下游再也看不到 deserialize 报错」的最后一层保险。
+    problem = body_problem(parsed, path)
+    if problem and safe:
+        log(f"[pre] {path} 本地预校验不过（{problem}），改发纯文本最小形状")
+        dump_bad(path, problem, parsed)
+        body = safe
+        notes.append(f"预校验不过（{problem}）→扁平化")
     return body, parsed, notes, safe
 
 
@@ -1795,6 +1951,8 @@ class Handler(BaseHTTPRequestHandler):
                 "effort_fix": EFFORT_FIX,
                 "shape_fix": SHAPE_FIX,
                 "safe_retry": SAFE_RETRY,
+                "debug_body": DEBUG_BODY,
+                "bad_body_file": BAD_BODY_FILE,
                 "cache_ratio": cache_ratio(),
                 "cache_mode": cache_mode(),
                 # 策略能不能落盘：true 才代表「页面点保存」能持久化。
@@ -2137,21 +2295,24 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 兜底：形状归一化还没覆盖到的写法，上游会回 serde 那句 400。
                 # 这种 400 换 key / 重发同样的体永远一样，所以把请求压成纯文本再发一次，
                 # 让下游拿到答案而不是一串 deserialize 报错。
-                if (SAFE_RETRY and not safe_used and safe_body
-                        and resp.status in (400, 422) and shape_error(raw)):
-                    safe_used = True
-                    body = safe_body
+                if (resp.status in (400, 422) and shape_error(raw)):
                     note = ""
                     try:
                         note = (json.loads(raw.decode("utf-8", "replace"))
-                                .get("error", {}).get("message") or "")[:70]
+                                .get("error", {}).get("message") or "")[:120]
                     except Exception:
                         pass
-                    log(f"[retry] {path} 上游 {resp.status} 形状错误（{note}），"
-                        f"改用扁平化请求重试一次")
-                    conn.close()
-                    conn = None
-                    continue
+                    if SAFE_RETRY and not safe_used and safe_body:
+                        safe_used = True
+                        body = safe_body
+                        log(f"[retry] {path} 上游 {resp.status} 形状错误（{note}），"
+                            f"改用扁平化请求重试一次")
+                        dump_bad(path, "上游 serde 400（压平前）", parsed_body, note)
+                        conn.close()
+                        conn = None
+                        continue
+                    # 压平了还是 400：真不是形状问题，落一份体，别让人对着 column 猜
+                    dump_bad(path, "上游 serde 400（压平后仍 400）", parsed_body, note)
                 usage = None
                 if _policy["free_only"] and path.rstrip("/") == "/v1/models":
                     raw = filter_models(raw)

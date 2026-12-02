@@ -35,6 +35,7 @@ gateway/gateway_tokens.json
 gateway/policy.json
 gateway/requests.jsonl
 gateway/pool_state.json
+gateway/bad_bodies.jsonl
 
 # 测试/模拟脚本，不进生产镜像
 gateway/mock_upstream.py

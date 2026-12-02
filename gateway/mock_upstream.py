@@ -125,6 +125,9 @@ def _check_responses(body):
     inp = body.get("input")
     if isinstance(inp, dict):
         return _RESP_INPUT
+    if not isinstance(inp, (list, str)):
+        # 数字 / 布尔 / null：整条 ResponseInput 一个 variant 都匹配不上
+        return "input: data did not match any variant of untagged enum ResponseInput at line 1 column 20"
     if isinstance(inp, list):
         has_msg = False
         for it in inp:

@@ -596,8 +596,32 @@ free 模型    -> 200（正常返回，usage 照常记账）
 | `EFFORT_FIX` | `1` | effort 投影那一段 |
 | `SHAPE_FIX` | `1` | `content` 块 / `input` 条目 / 角色归一化那一段 |
 | `SAFE_RETRY` | `1` | 兜底重试（压平后重发一次） |
+| `DEBUG_BODY` | `0` | 归一化后本地预校验仍不过的请求体落一份到 `gateway/bad_bodies.jsonl`，排查用 |
 
-`/health` 里有 `effort_fix` / `shape_fix` / `safe_retry` 三个布尔，可以确认当前进程是不是开着。
+`/health` 里有 `effort_fix` / `shape_fix` / `safe_retry` / `debug_body` / `bad_body_file`，可以确认当前进程是不是开着。
+
+#### 最后一层：本地预校验 + 坏体落盘
+
+三道闸之外还有一道：发出去之前先按实测的接受面自己校验一遍（`body_problem()`）。归一化之后还有硬伤的（比如 `input` 直接给数字、`input` 空数组、条目里混进数字、`content` 块是纯数字），**不等上游那串 400**，直接改发纯文本最小形状，日志打一行 `[pre]`：
+
+```
+[pre] /v1/responses 本地预校验不过（responses input），改发纯文本最小形状
+```
+
+这类请求以前会在 `[retry]` 里兜住（先吃一次 400 再重发），现在连那次 400 都不用吃。
+
+上游那串 400 只说 `at line 1 column 88525`，不看请求体根本不知道是哪个条目坏的。`DEBUG_BODY=1` 时会把过不去的体落一份到 `BAD_BODY_FILE`（默认 `gateway/bad_bodies.jsonl`），每行一条 `{ts, path, problem, error, bytes, body}`，`body` 最多截 256KB。默认关闭，排查完记得关掉——里面有下游的完整对话内容。
+
+```bash
+# 定位某次 400 到底是哪个条目
+python - <<'PY'
+import json
+for line in open("gateway/bad_bodies.jsonl", encoding="utf-8"):
+    r = json.loads(line)
+    if r["bytes"] > 80000:            # 报错里说 column 88525，就找这个量级的
+        print(r["ts"], r["path"], r["problem"], r["bytes"], r["error"][:120])
+PY
+```
 
 代价要清楚：resp 的 `reasoning.effort` 只认 `low`/`high`，所以 `max`/`xhigh`/`medium` 会变成 `high`、`minimal` 会变成 `low`——不这么投就是 400；resp 的图片/文件块会被丢掉（这个上游的多模态只支持 chat 那条路径）；`item_reference`/`reasoning` 条目会被丢掉（上游解析不了，留着整条 400）。
 

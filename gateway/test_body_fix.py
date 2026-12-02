@@ -38,6 +38,7 @@ KEYS = os.path.join(TMP, "keys_body.json")
 POLICY = os.path.join(TMP, "policy_body.json")
 TOKENS = os.path.join(TMP, "tokens_body.json")
 REQ = os.path.join(TMP, "requests_body.jsonl")
+BAD = os.path.join(TMP, "bad_bodies.jsonl")
 
 PROCS = []
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -86,7 +87,7 @@ def last(path):
 def main():
     with open(KEYS, "w", encoding="utf-8") as f:
         json.dump({"keys": [{"api_key": "sk-body1111"}]}, f)
-    for p in (POLICY, TOKENS, REQ):
+    for p in (POLICY, TOKENS, REQ, BAD):
         if os.path.exists(p):
             os.remove(p)
     with open(POLICY, "w", encoding="utf-8") as f:
@@ -99,7 +100,8 @@ def main():
         "TOKENS_FILE": TOKENS, "REQ_FILE": REQ, "KEY_LIMIT": "10",
     }
     start([os.path.join(HERE, "server.py"), str(GW_PORT)],
-          {**base_env, "PORT": str(GW_PORT)})
+          {**base_env, "PORT": str(GW_PORT), "DEBUG_BODY": "1",
+           "BAD_BODY_FILE": BAD})
     start([os.path.join(HERE, "server.py"), str(GW_PORT_RETRY)],
           {**base_env, "PORT": str(GW_PORT_RETRY), "EFFORT_FIX": "0", "SHAPE_FIX": "0",
            "REQ_FILE": os.path.join(TMP, "requests_body_retry.jsonl"),
@@ -331,6 +333,46 @@ def main():
           f" {'OK' if good else 'FAIL ' + txt[:70]}")
     if not good:
         fails.append(f"兜底重试没生效: 直连={ctrl} 网关={st}")
+
+    # ---------------- 本地预校验：形状归一化覆盖不到的东西，直接压平，别等上游 400
+    print("[15] 本地预校验（归一化覆盖不到的写法）")
+    pre_cases = {
+        "input 是数字": {"model": MODEL, "input": 42},
+        "input 是布尔": {"model": MODEL, "input": True},
+        "input 是 null": {"model": MODEL, "input": None},
+        "input 条目里混了个数字": {"model": MODEL, "input": [
+            {"role": "user", "content": "hi"}, 7]},
+        "content 块是纯数字": {"model": MODEL, "input": [
+            {"role": "user", "content": [1, 2]}]},
+    }
+    for name, body in pre_cases.items():
+        ctrl, _ = post(MOCK_PORT, "/v1/responses", body)
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        ok = ctrl == 400 and st == 200
+        print(f"    {name:<26} 直连={ctrl} 走网关={st} {'OK' if ok else 'FAIL ' + txt[:70]}")
+        if not ok:
+            fails.append(f"预校验 {name}: 直连={ctrl} 网关={st}")
+
+    # ---------------- DEBUG_BODY=1 时坏体要落盘，方便照着 column 找条目
+    print("[16] DEBUG_BODY=1：预校验不过的体落一份")
+    # input 空数组归一化救不了（上游要求至少一条 message，压平才有意义）
+    dump_body = {"model": MODEL, "input": []}
+    ctrl, _ = post(MOCK_PORT, "/v1/responses", dump_body)
+    st, txt = post(GW_PORT, "/v1/responses", dump_body)
+    print(f"    input=[] 直连={ctrl} 走网关={st} {'OK' if ctrl == 400 and st == 200 else 'FAIL ' + txt[:60]}")
+    if not (ctrl == 400 and st == 200):
+        fails.append(f"input=[] 没被兜住: 直连={ctrl} 网关={st}")
+    dumped = 0
+    if os.path.exists(BAD):
+        with open(BAD, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        dumped = len(rows)
+        print(f"    {os.path.basename(BAD)} 里有 {dumped} 条，最后一条 problem="
+              f"{rows[-1].get('problem') if rows else '-'!r}")
+    else:
+        print(f"    {os.path.basename(BAD)} 不存在 FAIL")
+    if dumped < 1:
+        fails.append("坏体没落盘（DEBUG_BODY=1 没生效）")
 
     # ---------------- 全关：原样透传，脏值照样 400
     print("[14] 三道闸全关：原样透传")

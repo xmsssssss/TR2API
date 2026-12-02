@@ -64,6 +64,8 @@ services:
       EFFORT_FIX: "${EFFORT_FIX:-1}"
       SHAPE_FIX: "${SHAPE_FIX:-1}"
       SAFE_RETRY: "${SAFE_RETRY:-1}"
+      # 1 = 预校验不过的请求体落一份到 gateway/bad_bodies.jsonl，排查用
+      DEBUG_BODY: "${DEBUG_BODY:-0}"
 
       # 续期：ck 只有 7 天，所以 6 天换一把 30 天的新 key
       RENEW_BEFORE: "6"
