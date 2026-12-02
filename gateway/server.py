@@ -451,6 +451,216 @@ def inject_usage(body):
     return json.dumps(j, ensure_ascii=False).encode("utf-8"), j
 
 
+# ------------------------------------------------------------------ 请求体兼容
+# 上游是 Rust + serde 写的，字段形状严格匹配：一个不认识的 item 类型、一个多出来的
+# 取值，整条请求就 400，而且换 key 也没用（是格式问题，不是号池问题）。这些形状
+# 全是下游客户端自己造的，实测（2026-12，DeepSeek V4.1 free）：
+#
+#   /v1/chat/completions 的 reasoning_effort
+#     接受：low / high / xhigh / max（大小写不论）、medium、minimal
+#     400：none、off、数字字符串 "3"、其它词
+#     400：整数 1 / 50 / 100 —— 报错文案说有 1~100，实际直接 "Bad request."
+#   chat_template_kwargs.reasoning_effort（Responses 的 reasoning.effort 会走到这）
+#     只接受 low / high / xhigh / max，medium 就 400
+#
+#   /v1/responses 的 input
+#     接受：message（type 可省，content 字符串或 [{type:input_text|output_text}]）、
+#           reasoning、function_call_output（output 必须是字符串）
+#     400：裸内容块 {"type":"input_text"} 当前提条目、item_reference、function_call、
+#          content 里 type:"text"、content 里放裸字符串、input 直接给对象
+#
+# 所以发上游前统一捏一遍，捏了哪几处都写日志，别让它变成查不出原因的 400。
+EFFORT_FIX = os.environ.get("EFFORT_FIX", "1").strip().lower() not in ("0", "false", "no", "off")
+_EFFORT_SAFE = ("low", "high", "xhigh", "max")     # 两条路径都认的取值
+_EFFORT_ALIAS = {
+    "minimal": "low", "min": "low", "light": "low", "lowest": "low",
+    "medium": "medium", "moderate": "medium", "normal": "medium", "default": "medium",
+    "mid": "medium", "auto": "medium",
+    "highest": "max", "maximum": "max", "ultra": "max",
+    "x-high": "xhigh", "extra-high": "xhigh", "extra_high": "xhigh", "very-high": "xhigh",
+}
+_EFFORT_DROP = ("none", "off", "disabled", "no", "false", "")
+
+
+def _effort_value(v, strict=False):
+    """把任意 reasoning_effort 捏成上游认的值。返回 (新值, 是否删除)。
+
+    strict=True 用于 chat_template_kwargs / reasoning.effort：那条路径不认 medium，
+    所以 medium 一律降成 high。
+    """
+    if v is None:
+        return None, True
+    if isinstance(v, bool):
+        return (None, True) if not v else ("high", False)
+    if isinstance(v, (int, float)):
+        n = float(v)
+    elif isinstance(v, str):
+        s = v.strip().lower()
+        if s in _EFFORT_DROP:
+            return None, True
+        if s in _EFFORT_SAFE:
+            return s, False
+        if s in _EFFORT_ALIAS:
+            val = _EFFORT_ALIAS[s]
+            return ("high", False) if (strict and val == "medium") else (val, False)
+        try:
+            n = float(s)
+        except ValueError:
+            return "high", False          # 完全不认识的词：给一个能过的档
+    else:
+        return "high", False
+    # 数字：上游文档说有 1~100，实测整数直接被拒，所以按档位换成字符串
+    if n <= 25:
+        return "low", False
+    if n <= 50:
+        return ("high" if strict else "medium"), False
+    if n <= 75:
+        return "high", False
+    return "xhigh", False
+
+
+def _fix_efforts(parsed):
+    """就地归一化三处 reasoning_effort，返回改动说明。"""
+    notes = []
+
+    def put(holder, key, strict):
+        if not isinstance(holder, dict) or key not in holder:
+            return
+        old = holder[key]
+        new, drop = _effort_value(old, strict)
+        if drop:
+            holder.pop(key, None)
+            notes.append(f"{key}={old!r}→删除")
+        elif new != old:
+            holder[key] = new
+            notes.append(f"{key}={old!r}→{new!r}")
+
+    put(parsed, "reasoning_effort", False)
+    if isinstance(parsed.get("reasoning"), dict):
+        put(parsed["reasoning"], "effort", True)
+    if isinstance(parsed.get("chat_template_kwargs"), dict):
+        put(parsed["chat_template_kwargs"], "reasoning_effort", True)
+    return notes
+
+
+def _resp_part(part, role):
+    """content 里的一个块：裸字符串 / type:text 都要换成 input_text|output_text。"""
+    pt = "output_text" if role == "assistant" else "input_text"
+    if isinstance(part, str):
+        return {"type": pt, "text": part}, True
+    if isinstance(part, dict):
+        t = str(part.get("type") or "").lower()
+        if t in ("", "text"):
+            out = dict(part)
+            out["type"] = pt
+            return out, True
+    return part, False
+
+
+def _flat_text(o):
+    """function_call_output.output 只能给字符串：数组/对象先摊平。"""
+    if isinstance(o, str):
+        return o
+    if isinstance(o, list):
+        return "".join(str(x.get("text") or "") if isinstance(x, dict) else str(x) for x in o)
+    return json.dumps(o, ensure_ascii=False)
+
+
+def fix_responses_input(parsed):
+    """/v1/responses 的 input 只留下游上游认的三类条目，返回改动说明。"""
+    if not isinstance(parsed, dict) or "input" not in parsed:
+        return []
+    inp, notes = parsed["input"], []
+    if isinstance(inp, dict):
+        inp = [inp]
+        notes.append("input 对象→数组")
+    if isinstance(inp, str) or inp is None:
+        return notes
+    if not isinstance(inp, list):
+        return notes
+    out = []
+    for it in inp:
+        if isinstance(it, str):
+            out.append(it)
+            continue
+        if not isinstance(it, dict):
+            notes.append(f"丢弃非对象条目 {type(it).__name__}")
+            continue
+        t = str(it.get("type") or "").strip().lower()
+        if t in ("input_text", "text", "output_text"):
+            role = "assistant" if t == "output_text" else "user"
+            out.append({"type": "message", "role": role,
+                        "content": [{"type": "output_text" if role == "assistant" else "input_text",
+                                     "text": str(it.get("text") or "")}]})
+            notes.append(f"裸 {t} 条目→message")
+            continue
+        if t == "item_reference":
+            notes.append(f"丢弃 item_reference {it.get('id')!r}")
+            continue
+        if t == "function_call":
+            args = it.get("arguments")
+            txt = f"[调用 {it.get('name') or 'tool'}] " + (
+                args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))
+            out.append({"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": txt}]})
+            notes.append("function_call 条目→assistant 文本")
+            continue
+        if t == "function_call_output":
+            if not isinstance(it.get("output"), str):
+                it = dict(it)
+                it["output"] = _flat_text(it.get("output"))
+                notes.append("function_call_output.output→字符串")
+            out.append(it)
+            continue
+        if t == "reasoning":
+            out.append(it)
+            continue
+        if t in ("", "message"):
+            it = dict(it)
+            it.pop("type", None)
+            role = str(it.get("role") or "user").lower()
+            if role not in ("user", "assistant", "system", "developer"):
+                role = "user"
+                notes.append(f"role {it.get('role')!r}→user")
+            it["role"] = role
+            c = it.get("content")
+            if isinstance(c, list):
+                parts, changed = [], False
+                for p in c:
+                    np, ch = _resp_part(p, role)
+                    parts.append(np)
+                    changed = changed or ch
+                if changed:
+                    it["content"] = parts
+                    notes.append("content 里裸字符串/text→input_text")
+            out.append(it)
+            continue
+        if it.get("content") is not None and it.get("role"):
+            it = dict(it)
+            it.pop("type", None)
+            out.append(it)
+            notes.append(f"未知条目 {t}→message")
+            continue
+        notes.append(f"丢弃未知条目 {t or '(无 type)'}")
+    parsed["input"] = out
+    return notes
+
+
+def prepare_request_body(body, path):
+    """发上游前把请求体捏成上游认的形状。返回 (body, parsed, 改动说明)。"""
+    body, parsed = inject_usage(body)
+    if not isinstance(parsed, dict):
+        return body, parsed, []
+    notes = []
+    if EFFORT_FIX:
+        notes += _fix_efforts(parsed)
+    if path.startswith("/v1/responses") or path.startswith("/responses"):
+        notes += fix_responses_input(parsed)
+    if notes:
+        body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    return body, parsed, notes
+
+
 # ------------------------------------------------------------------ 模型策略
 # 默认只放行名字里带 "free" 的模型，其余一律 403（不消耗号池、不占并发）。
 #
@@ -1492,7 +1702,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         prefix = parsed.path.rstrip("/")
         target = prefix + path
-        body, parsed_body = inject_usage(body)
+        body, parsed_body, body_notes = prepare_request_body(body, path)
+        if body_notes:
+            log(f"[fix] {path} 请求体归一化: {'; '.join(body_notes)}")
         model, stream_req = "", False
         if isinstance(parsed_body, dict):
             model = str(parsed_body.get("model") or "")

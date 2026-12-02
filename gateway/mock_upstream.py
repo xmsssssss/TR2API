@@ -46,6 +46,64 @@ def bump(key, delta):
             s["peak"] = max(s["peak"], s["inflight"])
 
 
+# ---- 按真上游（Rust + serde）的严格度校验请求体，用来验证网关的归一化
+# 真实取值见 test_upstream_compat 那组探针：这些形状上游一律 400。
+_LOOSE_EFFORT = ("minimal", "low", "medium", "high", "xhigh", "max")   # 顶层认 medium
+_STRICT_EFFORT = ("low", "high", "xhigh", "max")                       # 模板里不认 medium
+_MSG_EFFORT = "reasoning_effort must be low, high, xhigh, max, or an integer within [1, 100]"
+_RESP_INPUT = "input: data did not match any variant of untagged enum ResponseInput"
+
+
+def _check_shape(path, body):
+    """返回错误文案（模拟真实 400），没问题返回 None。"""
+    if not isinstance(body, dict):
+        return None
+    if path.endswith("/responses"):
+        inp = body.get("input")
+        if isinstance(inp, dict):
+            return _RESP_INPUT
+        if isinstance(inp, list):
+            for it in inp:
+                if isinstance(it, str):
+                    continue
+                if not isinstance(it, dict):
+                    return _RESP_INPUT
+                t = str(it.get("type") or "").lower()
+                if t in ("input_text", "text", "output_text", "item_reference", "function_call"):
+                    return _RESP_INPUT
+                if t == "function_call_output":
+                    if not isinstance(it.get("output"), str):
+                        return _RESP_INPUT
+                    continue
+                if t in ("", "message"):
+                    role = str(it.get("role") or "").lower()
+                    if role and role not in ("user", "system", "developer", "assistant"):
+                        return _RESP_INPUT      # 真上游：unknown variant `tool`
+                    c = it.get("content")
+                    if isinstance(c, list):
+                        for p in c:
+                            if not isinstance(p, dict):
+                                return _RESP_INPUT
+                            if str(p.get("type") or "").lower() not in (
+                                    "input_text", "output_text", "input_image"):
+                                return _RESP_INPUT
+                    continue
+                if t == "reasoning":
+                    continue
+                return _RESP_INPUT
+    eff = body.get("reasoning_effort")
+    if eff is not None:
+        if isinstance(eff, (int, float)) and not isinstance(eff, bool):
+            return "Bad request."          # 真上游对整数直接这么回
+        if str(eff).strip().lower() not in _LOOSE_EFFORT:
+            return _MSG_EFFORT
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and "reasoning_effort" in ctk:
+        if str(ctk["reasoning_effort"]).strip().lower() not in _STRICT_EFFORT:
+            return ("DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs")
+    return None
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -116,6 +174,10 @@ class H(BaseHTTPRequestHandler):
         key = self._key()
         if self._reject(key):
             return
+        bad = _check_shape(path, body)
+        if bad:
+            return self._send_json(400, {"error": {"message": bad, "type": "Bad Request",
+                                                  "code": 400}})
         bump(key, +1)
         try:
             time.sleep(DELAY)

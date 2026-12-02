@@ -38,6 +38,7 @@
 !/gateway/test_cache_ratio.py
 !/gateway/test_key_dead.py
 !/gateway/test_rate_storm.py
+!/gateway/test_body_fix.py
 
 # --- 注册机 UI ---
 !/webui/

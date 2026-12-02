@@ -55,6 +55,11 @@ services:
       CACHE_MODE: "${CACHE_MODE:-}"
       CACHE_RATIO: "${CACHE_RATIO:-}"
 
+      # 请求体归一化：下游带来的 reasoning_effort（none / "3" / 整数 / 各种别名）
+      # 先捏成上游认的 low/high/xhigh/max 再发，否则上游直接 400。
+      # 1 = 开（默认），0 = 原样透传。
+      EFFORT_FIX: "${EFFORT_FIX:-1}"
+
       # 续期：ck 只有 7 天，所以 6 天换一把 30 天的新 key
       RENEW_BEFORE: "6"
       RENEW_DAYS: "30"

@@ -118,6 +118,7 @@ data/
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
 | `CACHE_RATIO` | 空（按 `1`） | 下游能看到的缓存命中比例 `0~1`；留空用 `policy.json` 里的值 |
 | `CACHE_MODE` | 空（按 `rate`） | 缓存下发口径：`rate` 下游命中率固定为你设的比例 / `scale` 按上游命中缩放 / `pass` 原值透传 |
+| `EFFORT_FIX` | `1` | 转发前把下游的 `reasoning_effort` 捏成上游认的取值；`0` = 原样透传 |
 | `AUTO_RELOAD_INTERVAL` | `15` | 每几秒检查一次 `keys.json`，变了就热加载号池；`<=0` 关闭 |
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
@@ -544,6 +545,28 @@ free 模型    -> 200（正常返回，usage 照常记账）
 - 网关自己的统计（`requests.jsonl` / 页面「缓存命中」）记的是**上游真实值**，不跟下发给客户端的数混淆
 - UI「模型策略」卡片里先选口径、再拖滑块，点保存即生效；也可以直接改 `policy.json` 或设 `CACHE_RATIO` / `CACHE_MODE`
 - 保存要能落盘才算成功：`/health` 里 `policy_writable=false`（或 `policy_problem` 非空）表示 `policy.json` 写不进去——目录不存在、只读挂载、权限不够。这种情况下改策略会直接返回 **500 + 原因**，而不是像以前那样回 `200 ok:true` 却把磁盘上的旧值当结果发回来
+
+### 请求体归一化（上游 400 的自愈）
+
+上游是 Rust + serde 写的，字段形状严格匹配：一个不认识的 item 类型、一个越界的取值，整条请求就 400，换 key 也没用。而这些形状几乎全是下游客户端造的。网关在转发前会先捏一遍，改动都会打一行 `[fix]` 日志。
+
+实测（2026-12，DeepSeek V4.1 flash free）的接受面：
+
+| 位置 | 上游接受 | 上游 400 |
+|---|---|---|
+| `reasoning_effort`（顶层） | `low` `high` `xhigh` `max` `medium` `minimal`（大小写不论） | `none` / `off` / `"3"` / 其它词；**整数 1/50/100 也拒**（报错文案说有 1~100，实际回 `Bad request.`） |
+| `chat_template_kwargs.reasoning_effort` | 只 `low` `high` `xhigh` `max` | `medium` 就 400（`reasoning.effort` 会走到这条路径） |
+| `/v1/responses` 的 `input` | `message`（`type` 可省，`content` 字符串或 `[{type:input_text\|output_text}]`）、`reasoning`、`function_call_output`（`output` 必须是字符串）；`role` 只认 `user` `system` `developer` `assistant` | 裸内容块当条目、`item_reference`、`function_call`、`content` 里 `type:"text"`、`content` 里裸字符串、`input` 直接是对象、`role:"tool"` |
+
+网关的映射规则：
+
+- `none` / `off` / `disabled` / 空 → **删掉这个字段**（等于不指定档位）
+- `minimal` → `low`；整数或数字字符串 → 按档位换成字符串（≤25 `low`、≤50 `medium`、≤75 `high`、其余 `xhigh`）
+- 模板层（`chat_template_kwargs` / `reasoning.effort`）不认 `medium` → 降成 `high`
+- 完全不认识的词 → `high`
+- `/v1/responses`：裸内容块包成 `message`；`type:"text"` → `input_text`/`output_text`；`content` 里的裸字符串包成内容块；`item_reference` 丢掉；`function_call` 折成一条 assistant 文本（上下文不丢）；`function_call_output.output` 是数组/对象就摊平成字符串；`role` 不认识改成 `user`；`input` 是对象就包成数组
+
+`EFFORT_FIX=0` 可以关掉 reasoning_effort 这一段（默认开）。
 - 升级提示：旧版本里 `cache_ratio=0.5` 指的是「上游命中 × 0.5」，等于现在的 `cache_mode=scale`。配置文件里没写 `cache_mode` 时：`cache_ratio` 缺省或 `1.0` → 按 `pass` 走（老行为不变），其它中间值 → 按 `rate` 走
 
 ## 请求记录（用量 / 缓存 / 成败）
