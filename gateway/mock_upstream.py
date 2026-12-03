@@ -78,6 +78,30 @@ def _check_chat(body):
             return "messages[0]: missing field `tool_call_id`"
         if role == "function" and not m.get("name"):
             return "messages[0]: missing field `name`"
+        tcs = m.get("tool_calls")
+        if tcs is not None:
+            if not isinstance(tcs, list):
+                return _CHAT_CONTENT
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    return _CHAT_CONTENT
+                if not isinstance(tc.get("id"), str):
+                    if "id" not in tc:
+                        return "messages[0]: missing field `id`"
+                    return ("messages[0]: invalid type: integer, expected a string "
+                            "at line 1 column 1")
+                if "type" not in tc:
+                    return "messages[0]: missing field `type`"
+                if str(tc.get("type") or "").lower() != "function":
+                    return "Only function tool calls are supported."
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    return ("messages[0]: invalid type: null, expected struct "
+                            "FunctionCallResponse at line 1 column 1")
+                if not isinstance(fn.get("name"), str):
+                    return "messages[0]: missing field `name`"
+                if "arguments" in fn and not isinstance(fn["arguments"], str):
+                    return "messages[0]: invalid type, expected a string at line 1 column 1"
         c = m.get("content")
         if c is None:
             if role == "assistant" and m.get("tool_calls"):
@@ -110,6 +134,27 @@ def _check_chat(body):
             return "Bad request."                    # 顶层整数直接拒
         if str(eff).strip().lower() not in _TOP_EFFORT:
             return "DeepSeek V4.1 " + _MSG_EFFORT
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            return "Bad request."
+        for t in tools:
+            if not isinstance(t, dict):
+                return "Only function tools are supported."
+            if t.get("type") != "function":       # 大小写敏感：FUNCTION 也是 400
+                return "Only function tools are supported."
+            fn = t.get("function")
+            if not isinstance(fn, dict):
+                return "tools[0].function: missing field `parameters` at line 1 column 1"
+            if not isinstance(fn.get("parameters"), dict):
+                return "tools[0].function: missing field `parameters` at line 1 column 1"
+    tc = body.get("tool_choice")
+    if isinstance(tc, dict):
+        fn = tc.get("function")
+        if not (isinstance(fn, dict) and isinstance(fn.get("name"), str)):
+            return ("Invalid JSON data: Failed to deserialize the JSON body into the "
+                    "target type: tool_choice: data did not match any variant of "
+                    "untagged enum ToolChoice at line 1 column 1")
     ctk = body.get("chat_template_kwargs")
     if isinstance(ctk, dict) and "reasoning_effort" in ctk:
         v = ctk["reasoning_effort"]
@@ -198,6 +243,38 @@ def _check_responses(body):
         s = eff.strip().lower()
         if s not in _TOP_EFFORT and s != "none":
             return "DeepSeek V4.1 " + _MSG_EFFORT + " in chat_template_kwargs"
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            return _RESP_INPUT
+        for t in tools:
+            if not isinstance(t, dict):
+                return _RESP_INPUT
+            typ = t.get("type")                 # 大小写敏感
+            if typ == "function":
+                if not (isinstance(t.get("name"), str) and t["name"].strip()
+                        and isinstance(t.get("parameters"), dict)):
+                    return "tools: Function tool must have a function definition"
+                continue
+            if typ == "namespace":
+                inner = t.get("tools")
+                ok = (isinstance(t.get("name"), str) and t["name"].strip()
+                      and isinstance(inner, list) and inner
+                      and all(isinstance(x, dict)
+                              and str(x.get("type") or "").lower() == "function"
+                              and isinstance(x.get("parameters"), dict) for x in inner))
+                if not ok:
+                    return "tools: namespace tool must have a tools list"
+                continue
+            return ("Invalid JSON data: Failed to deserialize the JSON body into the "
+                    f"target type: tools[0]: unknown variant `{typ}`, expected one of "
+                    "`function`, `web_search_preview`, `code_interpreter`, `mcp`, "
+                    "`namespace` at line 1 column 1")
+    tc = body.get("tool_choice")
+    if tc is not None and not isinstance(tc, str):
+        return ("Invalid JSON data: Failed to deserialize the JSON body into the "
+                "target type: tool_choice: data did not match any variant of untagged "
+                "enum ToolChoice at line 1 column 1")
     return None
 
 

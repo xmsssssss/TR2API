@@ -608,6 +608,19 @@ free 模型    -> 200（正常返回，usage 照常记账）
 
 `/v1/responses` 的 `input` 条目：接受 `message`（`type` 可省、`role` 必填、`content` 必填）、`function_call_output`、`input` 直接给字符串；400 的有：裸内容块当条目、裸字符串当条目、`item_reference`、`function_call`、`reasoning`、`{type:message}` 缺 `role`、`role:"tool"`、整条里一条 `message` 都没有。
 
+#### `tools` 和 `tool_calls`：两个「字段级必填」
+
+这两条 400 最容易误判成「号池问题」，其实跟 key 无关：
+
+| 路径 | 接受 | 400 |
+|---|---|---|
+| chat `messages[].tool_calls[]` | `{id:"字符串", type:"function", function:{name, arguments}}`；`arguments` 可省；`tool_calls: []` 和老的 `function_call` 都能过 | 缺 `id` → `messages[110]: missing field \`id\``（**报的是消息下标，指的却是这条调用**）；缺 `type` → `missing field \`type\``；`function: null` → `expected struct FunctionCallResponse`；`type` 不是 `function` → `Only function tool calls are supported.`；`id` 给数字 → `expected a string` |
+| chat `tools[]` | 只有 `{type:"function", function:{name, parameters}}`，`parameters` 必填（给 `null` 也算缺） | 别的 type（`tool_search`/`custom`/`web_search_preview`/`mcp`/`local_shell`）→ `tools[0].function: missing field \`parameters\`` 或 `Only function tools are supported.`；`type` 大小写敏感，`FUNCTION` 也 400 |
+| resp `tools[]` | `{type:"function", name, parameters}`（**平铺**，不是 chat 那种嵌套）、`{type:"namespace", name, tools:[平铺 function]}` | `tool_search` → `tools[11]: unknown variant \`tool_search\`, expected one of \`function\`, \`web_search_preview\`, \`code_interpreter\`, \`mcp\`, \`namespace\``；嵌套写法 `{type:function, function:{...}}` → `Function tool must have a function definition` |
+| resp `tool_choice` | 只有字符串（`auto` / `required` / `none`） | 对象写法，嵌套和平铺都试过 → `data did not match any variant of untagged enum ToolChoice` |
+
+补充一条实测：**同一条上游链路上不同后端的 `tools` 白名单不一样**。有的只认 `function` / `namespace`（给 `web_search_preview` 就 `expected \`function\` or \`namespace\``），有的还认 `web_search_preview` / `code_interpreter` / `mcp`。号池里 432 把 key 落到哪个后端不由你决定，所以网关只保留两边交集的 `function` + `namespace`，其余丢弃并记数 —— 否则同一个请求换把 key 就 400，看起来像「号池坏了」。
+
 #### 网关怎么捏
 
 - effort 统一做「投影」：先解析成档位（`minimal`=0 … `max`=5，别名 `auto`/`moderate`→medium、`min`/`light`→minimal、`highest`/`ultra`→max、数字 ≤25 low / ≤50 medium / ≤75 high / 其余 xhigh），再投到该字段在该路径上的真实可选集合里，取最近一档，等距取高
@@ -618,14 +631,17 @@ free 模型    -> 200（正常返回，usage 照常记账）
 - chat 角色：`tool` 缺 `tool_call_id`、`function` 缺 `name`、其它不认识的 `role` → `user`
 - resp `content`：只留文本块；图片/文件/音频块丢掉并记数（这类块上游一定报 `ResponseMessageContent`）；`text` 不是字符串就转成字符串；`content` 空/缺 → 空文本块
 - resp 条目：裸字符串条目 → `message`；裸内容块 → `message`；`item_reference`/`reasoning` 丢掉；`function_call` 折成一条 assistant 文本（上下文不丢）；`function_call_output.output` 数组/对象摊平成字符串、缺 `call_id` 补一个；整条没有 `message` 就补一条空的（上游硬要求）
-- **兜底重试**：万一还是撞上 serde 形状 400（报错里出现 `did not match any variant` / `unknown variant` / `missing field` / `Invalid JSON data` / `Validation error` / `cannot be empty` 等），网关把请求压成「纯文本最小形状」再发一次，打一行 `[retry]`。所以下游不会看到这类 400，最多在日志里看到网关替你降级了
+- chat `tool_calls`：缺 `id` 先拿**紧跟其后的 `tool` 消息的 `tool_call_id`** 补（保持调用/结果配对），没有就用 `call_<消息序号>_<调用序号>`；缺 `type` 补 `function`；`id` 给数字转字符串；`function` 是 `null` 或平铺成 `{id,name,arguments}` → 重组成 `{name, arguments}`；`type` 不是 `function`、或者 `function` 里连 `name` 都没有 → 丢掉那条调用（全丢就删 `tool_calls`，`content` 补空文本块）
+- chat `tools`：只留 `type:"function"`，`function.parameters` 缺/`null` 补空 schema `{"type":"object","properties":{}}`，平铺写法转嵌套；`tool_choice` 平铺写法 → 嵌套 `{type:function,function:{name}}`，指向被丢的工具 → 删掉
+- resp `tools`：只留 `function` / `namespace`，嵌套 `function` 摊平成 `{type,name,description?,parameters,strict?}`，`parameters` 缺就补空 schema；`tool_choice` 对象写法 → `auto`（一个工具都不剩就删掉）
+- **兜底重试**：万一还是撞上 serde 形状 400（报错里出现 `did not match any variant` / `unknown variant` / `missing field` / `Invalid JSON data` / `Validation error` / `cannot be empty` 等），网关把请求压成「纯文本最小形状」再发一次，打一行 `[retry]`。所以下游不会看到这类 400，最多在日志里看到网关替你降级了。压平会丢图片和条目结构，但**归一化过的 `tools` 会带上**（以前整块丢掉，模型就直接不调工具了）
 
 三个开关（默认都开）：
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
 | `EFFORT_FIX` | `1` | effort 投影那一段 |
-| `SHAPE_FIX` | `1` | `content` 块 / `input` 条目 / 角色归一化那一段 |
+| `SHAPE_FIX` | `1` | `content` 块 / `input` 条目 / 角色归一化 / `tools` / `tool_calls` 那一段 |
 | `SAFE_RETRY` | `1` | 兜底重试（压平后重发一次） |
 | `DEBUG_BODY` | `0` | 归一化后本地预校验仍不过的请求体落一份到 `gateway/bad_bodies.jsonl`，排查用 |
 
@@ -633,7 +649,7 @@ free 模型    -> 200（正常返回，usage 照常记账）
 
 #### 最后一层：本地预校验 + 坏体落盘
 
-三道闸之外还有一道：发出去之前先按实测的接受面自己校验一遍（`body_problem()`）。归一化之后还有硬伤的（比如 `input` 直接给数字、`input` 空数组、条目里混进数字、`content` 块是纯数字），**不等上游那串 400**，直接改发纯文本最小形状，日志打一行 `[pre]`：
+三道闸之外还有一道：发出去之前先按实测的接受面自己校验一遍（`body_problem()`）。归一化之后还有硬伤的（比如 `input` 直接给数字、`input` 空数组、条目里混进数字、`content` 块是纯数字、`tools` 里塞了上游不认的类型），**不等上游那串 400**，直接改发纯文本最小形状，日志打一行 `[pre]`：
 
 ```
 [pre] /v1/responses 本地预校验不过（responses input），改发纯文本最小形状

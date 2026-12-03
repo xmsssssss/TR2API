@@ -12,8 +12,11 @@ mock 上游按真上游（Rust + serde）的严格度校验，取值全部来自
   resp  reasoning_effort ............ 同上，宽松（整数、none 都可以）
   resp  reasoning.effort ............ 只有 low high；带 reasoning 却没 effort 也 400
   chat  content 块 .................. 只有 {type:text} / {type:image_url,{url}}
+  chat  tool_calls[] ................ id / type 都必填（缺 id 报的正是 messages[i]）
+  chat  tools[] ..................... 只有 function；function.parameters 必填
   resp  content 块 .................. 只有文本类，图片/文件一律 ResponseMessageContent 失败
   resp  input 条目 .................. message / function_call_output / 字符串 input
+  resp  tools[] ..................... function / namespace；平铺写法，tool_choice 只认字符串
 
 本测试同时断言「网关到底改成了什么」（mock 的 /last 回显最后一个请求体），
 所以不是只看状态码。
@@ -319,6 +322,143 @@ def main():
     if not (ctrl == 200 and st == 200 and same):
         fails.append(f"干净请求被改坏: {ctrl}/{st} same={same} {txt[:60]}")
 
+    # ---------------- chat tool_calls：上游报 messages[i]: missing field `id`
+    print("[17] chat assistant.tool_calls 缺 id / 缺 type / function:null")
+    tc_cases = {
+        "缺 id": {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        "缺 type": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+        "id 是数字": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": 7, "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        "function 是 null": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": None}]},
+        "type 不是 function": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "web_search", "function": {"name": "f", "arguments": "{}"}}]},
+        "平铺 name/arguments": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "name": "f", "arguments": "{}"}]},
+    }
+    for name, m in tc_cases.items():
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}, m]}
+        ctrl, ctxt = post(MOCK_PORT, "/v1/chat/completions", body)
+        st, txt = post(GW_PORT, "/v1/chat/completions", body)
+        sent = (last("/v1/chat/completions").get("messages") or [{}, {}])[1]
+        tcs = sent.get("tool_calls") or []
+        okid = all(isinstance(t.get("id"), str) and t["id"] and t.get("type") == "function"
+                   and isinstance(t.get("function"), dict) for t in tcs)
+        ok = ctrl == 400 and st == 200 and okid
+        print(f"    {name:<18} 直连={ctrl} 走网关={st} 实发 {len(tcs)} 个调用"
+              f" {'OK' if ok else 'FAIL ' + (txt or ctxt)[:70]}")
+        if not ok:
+            fails.append(f"tool_calls {name}: 直连={ctrl} 网关={st} 实发={tcs}")
+
+    print("[18] 缺 id 时优先复用后面 tool 消息的 tool_call_id，保持调用/结果配对")
+    body = {"model": MODEL, "messages": [
+        {"role": "user", "content": "几点"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "function": {"name": "get_time", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_realtime", "content": "12:00"}]}
+    ctrl, _ = post(MOCK_PORT, "/v1/chat/completions", body)
+    st, txt = post(GW_PORT, "/v1/chat/completions", body)
+    sent = (last("/v1/chat/completions").get("messages") or [{}, {}, {}])[1]
+    tid = ((sent.get("tool_calls") or [{}])[0]).get("id")
+    ok = ctrl == 400 and st == 200 and tid == "call_realtime"
+    print(f"    直连={ctrl} 走网关={st} 补的 id={tid!r} {'OK' if ok else 'FAIL ' + txt[:70]}")
+    if not ok:
+        fails.append(f"tool_call id 没跟 tool 消息配对: {tid!r}")
+
+    # ---------------- tools：上游只认 function，别的不认
+    print("[19] chat tools：非 function 类型丢弃，function 缺 parameters 补空 schema")
+    tool_cases = {
+        "tool_search": [{"type": "tool_search"}],
+        "function + tool_search": [{"type": "function",
+                                    "function": {"name": "g",
+                                                 "parameters": {"type": "object",
+                                                                "properties": {}}}},
+                                   {"type": "tool_search"}],
+        "function 缺 parameters": [{"type": "function", "function": {"name": "g"}}],
+        "平铺 function": [{"type": "function", "name": "g",
+                           "parameters": {"type": "object", "properties": {}}}],
+        "type 大写 FUNCTION": [{"type": "FUNCTION",
+                                "function": {"name": "g",
+                                             "parameters": {"type": "object",
+                                                            "properties": {}}}}],
+    }
+    for name, tools in tool_cases.items():
+        body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools}
+        ctrl, ctxt = post(MOCK_PORT, "/v1/chat/completions", body)
+        st, txt = post(GW_PORT, "/v1/chat/completions", body)
+        sent = last("/v1/chat/completions").get("tools") or []
+        okfn = all(t.get("type") == "function"
+                   and isinstance((t.get("function") or {}).get("parameters"), dict)
+                   for t in sent)
+        ok = ctrl == 400 and st == 200 and okfn
+        print(f"    {name:<22} 直连={ctrl} 走网关={st} 实发 {len(sent)} 个工具"
+              f" {'OK' if ok else 'FAIL ' + (txt or ctxt)[:70]}")
+        if not ok:
+            fails.append(f"chat tools {name}: 直连={ctrl} 网关={st} 实发={sent}")
+
+    print("[20] chat tool_choice 平铺写法→嵌套，指向被丢的工具→auto")
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "g",
+                                                        "parameters": {"type": "object",
+                                                                       "properties": {}}}}],
+            "tool_choice": {"type": "function", "name": "g"}}
+    ctrl, _ = post(MOCK_PORT, "/v1/chat/completions", body)
+    st, txt = post(GW_PORT, "/v1/chat/completions", body)
+    sent = last("/v1/chat/completions").get("tool_choice")
+    ok = ctrl == 400 and st == 200 and sent == {"type": "function", "function": {"name": "g"}}
+    print(f"    平铺 choice: 直连={ctrl} 走网关={st} 实发={sent} {'OK' if ok else 'FAIL ' + txt[:60]}")
+    if not ok:
+        fails.append(f"chat tool_choice 没转成嵌套: {sent}")
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "tool_search"}],
+            "tool_choice": {"type": "function", "function": {"name": "g"}}}
+    st, txt = post(GW_PORT, "/v1/chat/completions", body)
+    sent = last("/v1/chat/completions")
+    ok = st == 200 and "tool_choice" not in sent
+    print(f"    choice 指向被丢的工具: 走网关={st} tool_choice={'已删' if 'tool_choice' not in sent else '还在'}"
+          f" {'OK' if ok else 'FAIL ' + txt[:60]}")
+    if not ok:
+        fails.append(f"chat tool_choice 没清掉: {sent.get('tool_choice')}")
+
+    print("[21] /v1/responses tools：只留 function/namespace，嵌套摊平，tool_choice 对象→auto")
+    rtool_cases = {
+        "tool_search": {"tools": [{"type": "tool_search"}]},
+        "web_search_preview": {"tools": [{"type": "web_search_preview"}]},
+        "嵌套 function": {"tools": [{"type": "function",
+                                     "function": {"name": "g",
+                                                  "parameters": {"type": "object",
+                                                                 "properties": {}}}}]},
+        "function 缺 parameters": {"tools": [{"type": "function", "name": "g"}]},
+        "namespace 套嵌套 function": {"tools": [
+            {"type": "namespace", "name": "ns",
+             "tools": [{"type": "function",
+                        "function": {"name": "g",
+                                     "parameters": {"type": "object", "properties": {}}}}]}]},
+        "tool_choice 对象": {"tools": [{"type": "function", "name": "g",
+                                        "parameters": {"type": "object", "properties": {}}}],
+                             "tool_choice": {"type": "function", "name": "g"}},
+    }
+    for name, extra in rtool_cases.items():
+        body = {"model": MODEL, "input": [{"role": "user", "content": "hi"}]}
+        body.update(extra)
+        ctrl, ctxt = post(MOCK_PORT, "/v1/responses", body)
+        st, txt = post(GW_PORT, "/v1/responses", body)
+        sent = last("/v1/responses")
+        tools = sent.get("tools") or []
+        okfn = all(t.get("type") in ("function", "namespace")
+                   and isinstance(t.get("name"), str)
+                   and (t["type"] == "namespace"
+                        or isinstance(t.get("parameters"), dict)) for t in tools)
+        okchoice = not isinstance(sent.get("tool_choice"), dict)
+        ok = ctrl == 400 and st == 200 and okfn and okchoice
+        print(f"    {name:<24} 直连={ctrl} 走网关={st} 实发 {len(tools)} 个工具"
+              f" {'OK' if ok else 'FAIL ' + (txt or ctxt)[:70]}")
+        if not ok:
+            fails.append(f"resp tools {name}: 直连={ctrl} 网关={st} 实发={tools}")
+
     # ---------------- 兜底重试独立生效
     print("[13] 只开 SAFE_RETRY（形状归一化关掉）：兜底重试自己也能救")
     body = {"model": MODEL, "input": [
@@ -381,6 +521,13 @@ def main():
         ("resp input_image 块", "/v1/responses", {"model": MODEL, "input": [
             {"role": "user", "content": [{"type": "input_image", "image_url": "https://e/x.png"}]}]}),
         ("resp reasoning.effort=max", "/v1/responses", resp({"reasoning": {"effort": "max"}})),
+        ("chat tool_calls 缺 id", "/v1/chat/completions", {"model": MODEL, "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"type": "function", "function": {"name": "f", "arguments": "{}"}}]}]}),
+        ("resp tools tool_search", "/v1/responses", {"model": MODEL,
+                                                     "input": [{"role": "user", "content": "hi"}],
+                                                     "tools": [{"type": "tool_search"}]}),
     ]:
         st, _ = post(GW_PORT_NOFIX, path, body)
         print(f"    {name:<30} → {st}（应 400）")

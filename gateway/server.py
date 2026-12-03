@@ -741,6 +741,96 @@ def _chat_part(p):
 _CHAT_ROLES = ("system", "user", "assistant", "tool", "function", "developer")
 
 
+def _empty_schema():
+    return {"type": "object", "properties": {}}
+
+
+def _tool_ids_after(msgs, i):
+    """紧跟在这条 assistant 后面的 tool 消息带的 tool_call_id，用来给缺 id 的调用补位。"""
+    out = []
+    for m in msgs[i + 1:]:
+        if not isinstance(m, dict) or str(m.get("role") or "") != "tool":
+            break
+        tid = m.get("tool_call_id")
+        if isinstance(tid, str) and tid:
+            out.append(tid)
+    return out
+
+
+def _fix_tool_calls(m, i, msgs, notes):
+    """assistant.tool_calls 的每个条目都必须有字符串 id 和 type=function。
+
+    上游 serde 报的是「messages[i]: missing field `id`」—— 指的就是这里，
+    跟 message 本身有没有 id 无关。缺 id / 缺 type / function:null 都必 400。
+    """
+    tcs = m.get("tool_calls")
+    if tcs is None:
+        return
+    if not isinstance(tcs, list):
+        m.pop("tool_calls", None)
+        notes.append(f"messages[{i}].tool_calls 非数组→删除")
+        return
+    if not tcs:
+        return
+    spare = _tool_ids_after(msgs, i)
+    kept, dropped, filled = [], 0, 0
+    for j, tc in enumerate(tcs):
+        if not isinstance(tc, dict):
+            dropped += 1
+            continue
+        typ = str(tc.get("type") or "function").strip().lower()
+        if typ != "function":
+            dropped += 1               # 上游：Only function tool calls are supported.
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            name = tc.get("name")      # 平铺写法 {id,name,arguments}
+            if isinstance(name, str) and name.strip():
+                fn = {"name": name.strip(),
+                      "arguments": tc.get("arguments") if tc.get("arguments") is not None
+                      else "{}"}
+            else:
+                dropped += 1           # function:null 上游直接 400
+                continue
+        fn = dict(fn)
+        if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            dropped += 1
+            continue
+        if not isinstance(fn.get("arguments"), str):
+            fn["arguments"] = (json.dumps(fn["arguments"], ensure_ascii=False)
+                               if isinstance(fn.get("arguments"), (dict, list)) else "{}")
+        out = dict(tc)
+        out["type"] = "function"
+        out["function"] = fn
+        tid = out.get("id")
+        if isinstance(tid, (int, float)) and not isinstance(tid, bool):
+            tid = str(tid)
+            notes.append(f"messages[{i}].tool_calls[{j}].id 数字→字符串")
+        if not isinstance(tid, str) or not tid:
+            if spare:
+                tid = spare[0]
+                spare = spare[1:]
+            else:
+                tid = "call_%d_%d" % (i, j)
+            filled += 1
+        out["id"] = tid
+        kept.append(out)
+    if kept:
+        if kept != tcs or filled:
+            m["tool_calls"] = kept
+            if filled:
+                notes.append(f"messages[{i}].tool_calls 补 {filled} 个 id（上游缺 id 必 400）")
+            if dropped:
+                notes.append(f"messages[{i}].tool_calls 丢弃 {dropped} 个非法条目")
+            if kept != tcs and not (filled or dropped):
+                notes.append(f"messages[{i}].tool_calls 归一化（type/function 补齐）")
+    else:
+        m.pop("tool_calls", None)
+        notes.append(f"messages[{i}].tool_calls 全非法→删除")
+        if m.get("content") is None:
+            m["content"] = [{"type": "text", "text": ""}]
+
+
 def fix_chat_messages(parsed):
     """/v1/chat/completions 的 messages 捏成上游认的形状。"""
     if not isinstance(parsed, dict):
@@ -764,6 +854,8 @@ def fix_chat_messages(parsed):
             role = "user"
         if m.get("role") != role:
             m["role"] = role
+
+        _fix_tool_calls(m, i, msgs, notes)
 
         c = m.get("content")
         if c is None:
@@ -797,6 +889,84 @@ def fix_chat_messages(parsed):
     return notes
 
 
+# chat 的 tools 只有一种形状：{type:function, function:{name, parameters}}。
+# 别的 type（tool_search / custom / web_search_preview / mcp ...）上游不是 serde 400
+# 就是 "Only function tools are supported."，而且 parameters 必填（null 也算缺）。
+_CHAT_TOOL_TYPES = ("function",)
+
+
+def _fix_fn_tool(t):
+    """把一条 tool 捏成 chat 认的嵌套 function 形状；捏不出来返回 None。"""
+    if not isinstance(t, dict):
+        return None
+    typ = str(t.get("type") or "function").strip().lower()
+    if typ != "function":
+        return None
+    fn = t.get("function")
+    if not isinstance(fn, dict):
+        # 有的客户端把 Responses 的平铺写法发到 chat 上
+        if not (isinstance(t.get("name"), str) and t["name"].strip()):
+            return None
+        fn = {k: t[k] for k in ("name", "description", "parameters", "strict") if k in t}
+    fn = dict(fn)
+    if not isinstance(fn.get("parameters"), dict):
+        fn["parameters"] = _empty_schema()
+    if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+        return None
+    return {"type": "function", "function": fn}
+
+
+def fix_chat_tools(parsed):
+    """chat 的 tools / tool_choice 归一化。"""
+    if not isinstance(parsed, dict):
+        return []
+    notes = []
+    tools = parsed.get("tools")
+    kept = []
+    if isinstance(tools, list):
+        dropped = 0
+        for t in tools:
+            out = _fix_fn_tool(t)
+            if out is None:
+                dropped += 1
+                continue
+            kept.append(out)
+        if dropped or kept != tools:
+            if kept:
+                parsed["tools"] = kept
+                notes.append(f"tools 只留 {len(kept)} 个 function 工具"
+                             f"（丢弃 {dropped} 个非 function，上游不认）")
+            else:
+                parsed.pop("tools", None)
+                notes.append(f"tools 里 {dropped} 个工具都不是 function→删除 tools")
+    elif tools is not None:
+        parsed.pop("tools", None)
+        notes.append("tools 不是数组→删除")
+
+    names = {t["function"]["name"] for t in kept}
+    tc = parsed.get("tool_choice")
+    if tc is None:
+        return notes
+    if isinstance(tc, str):
+        return notes
+    if isinstance(tc, dict):
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else None
+        name = (fn or tc).get("name")
+        if isinstance(name, str) and name in names:
+            want = {"type": "function", "function": {"name": name}}
+            if tc != want:
+                parsed["tool_choice"] = want
+                notes.append("tool_choice 平铺/多余字段→嵌套 function 写法")
+            return notes
+    if names:
+        parsed["tool_choice"] = "auto"
+        notes.append("tool_choice 形状/指向不合法→auto")
+    else:
+        parsed.pop("tool_choice", None)
+        notes.append("tool_choice 没有对应工具→删除")
+    return notes
+
+
 def _resp_part(p, role):
     """responses 的 content 块：只留文本；图片/文件/音频一律丢掉（这类块必 400）。"""
     pt = "output_text" if role == "assistant" else "input_text"
@@ -819,6 +989,98 @@ def _resp_msg(role, text):
 def _flat_text(o):
     """function_call_output.output 给数组/对象会被 serde 拒，先摊平。"""
     return _as_text(o)
+
+
+# responses 的 tools 是平铺的 {type:function, name, parameters}，而且不是什么都收：
+# 同一条上游链路上，一个后端只认 function / namespace，另一个认 function /
+# web_search_preview / code_interpreter / mcp / namespace —— 交集中只有
+# function 和 namespace。tool_search 两边都不认（用户报的就是它）。
+_RESP_TOOL_TYPES = ("function", "namespace")
+
+
+def _flat_fn_tool(t):
+    """捏成 responses 认的平铺 function 工具；捏不出来返回 None。"""
+    if not isinstance(t, dict):
+        return None
+    typ = str(t.get("type") or "function").strip().lower()
+    if typ != "function":
+        return None
+    src = t.get("function") if isinstance(t.get("function"), dict) else t
+    name = src.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None                # 上游：Function tool must have a function definition
+    out = {"type": "function", "name": name.strip()}
+    if isinstance(src.get("description"), str):
+        out["description"] = src["description"]
+    params = src.get("parameters")
+    out["parameters"] = params if isinstance(params, dict) else _empty_schema()
+    if isinstance(src.get("strict"), bool):
+        out["strict"] = src["strict"]
+    return out
+
+
+def _flat_namespace(t):
+    """namespace 里套的也必须是平铺 function 工具。"""
+    name = t.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    inner = t.get("tools")
+    if not isinstance(inner, list):
+        return None
+    subs = [x for x in (_flat_fn_tool(i) for i in inner) if x]
+    if not subs:
+        return None
+    out = {"type": "namespace", "name": name.strip(), "tools": subs}
+    if isinstance(t.get("description"), str):
+        out["description"] = t["description"]
+    return out
+
+
+def fix_responses_tools(parsed):
+    """responses 的 tools / tool_choice 归一化。"""
+    if not isinstance(parsed, dict):
+        return []
+    notes = []
+    tools = parsed.get("tools")
+    kept = []
+    if isinstance(tools, list):
+        dropped, flat = 0, 0
+        for t in tools:
+            out = _flat_fn_tool(t)
+            if out is None and isinstance(t, dict) and \
+                    str(t.get("type") or "").strip().lower() in _RESP_TOOL_TYPES:
+                out = _flat_namespace(t)
+            if out is None:
+                dropped += 1
+                continue
+            if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                flat += 1
+            kept.append(out)
+        if dropped or flat or kept != tools:
+            if kept:
+                parsed["tools"] = kept
+                msg = f"tools 只留 {len(kept)} 个（丢弃 {dropped} 个上游不认的类型）"
+                if flat:
+                    msg += f"，{flat} 个嵌套 function 摊平"
+                notes.append(msg)
+            else:
+                parsed.pop("tools", None)
+                notes.append(f"tools 里 {dropped} 个工具上游都不认→删除 tools")
+    elif tools is not None:
+        parsed.pop("tools", None)
+        notes.append("tools 不是数组→删除")
+
+    tc = parsed.get("tool_choice")
+    if tc is None or isinstance(tc, str):
+        return notes
+    # 这个后端上 tool_choice 只认字符串，对象写法（嵌套/平铺）一律 serde 400
+    if kept:
+        parsed["tool_choice"] = "auto"
+        notes.append("tool_choice 对象写法上游不认→auto")
+    else:
+        parsed.pop("tool_choice", None)
+        notes.append("tool_choice 没有对应工具→删除")
+    return notes
 
 
 def fix_responses_input(parsed):
@@ -882,7 +1144,8 @@ def fix_responses_input(parsed):
                 continue
             notes.append(f"未知条目 {t}→message")
         it = dict(it)
-        it.pop("type", None)
+        if t != "message":
+            it.pop("type", None)      # type:message 是合法的，别动；未知 type 才摘掉
         role = str(it.get("role") or "").strip().lower()
         if role not in ("user", "assistant", "system", "developer"):
             notes.append(f"role {it.get('role')!r}→user")
@@ -956,6 +1219,11 @@ def flatten_request(parsed, path):
                 elif it.get("content") is not None:
                     chunks.append(_content_text(it.get("content")))
         safe["input"] = [_resp_msg("user", "\n".join(c for c in chunks if c))]
+        # 归一化过的工具是「已知能过 serde」的，兜底时别顺手扔掉（扔了模型就不会调工具了）
+        if parsed.get("tools") and _resp_tools_ok(parsed):
+            safe["tools"] = parsed["tools"]
+            if isinstance(parsed.get("tool_choice"), str):
+                safe["tool_choice"] = parsed["tool_choice"]
         if not safe.get("stream"):
             safe.pop("stream_options", None)
         return json.dumps(safe, ensure_ascii=False).encode("utf-8")
@@ -971,6 +1239,10 @@ def flatten_request(parsed, path):
     if not msgs:
         return None                    # messages 本身没东西，不是形状问题
     safe["messages"] = msgs
+    if parsed.get("tools") and _chat_tools_ok(parsed):
+        safe["tools"] = parsed["tools"]
+        if isinstance(parsed.get("tool_choice"), str):
+            safe["tool_choice"] = parsed["tool_choice"]
     if not safe.get("stream"):
         safe.pop("stream_options", None)
     return json.dumps(safe, ensure_ascii=False).encode("utf-8")
@@ -1080,6 +1352,24 @@ def _chat_valid(parsed):
             return False
         if role == "function" and not m.get("name"):
             return False
+        tcs = m.get("tool_calls")
+        if tcs is not None:
+            if not isinstance(tcs, list):
+                return False
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    return False
+                if not isinstance(tc.get("id"), str) or not tc["id"]:
+                    return False
+                if str(tc.get("type") or "").lower() != "function":
+                    return False
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    return False
+                if not isinstance(fn.get("name"), str):
+                    return False
+                if not isinstance(fn.get("arguments"), str):
+                    return False
         c = m.get("content")
         if c is None:
             if role == "assistant" and m.get("tool_calls"):
@@ -1107,6 +1397,62 @@ def _chat_valid(parsed):
     return True
 
 
+def _chat_tools_ok(parsed):
+    """chat 的 tools / tool_choice 会不会撞上 "Only function tools" / parameters 必填。"""
+    tools = parsed.get("tools")
+    if tools is None:
+        return True
+    if not isinstance(tools, list):
+        return False
+    for t in tools:
+        if not isinstance(t, dict):
+            return False
+        if str(t.get("type") or "").lower() not in _CHAT_TOOL_TYPES:
+            return False
+        fn = t.get("function")
+        if not isinstance(fn, dict):
+            return False
+        if not isinstance(fn.get("parameters"), dict):
+            return False         # null / 缺省都算 missing field `parameters`
+    tc = parsed.get("tool_choice")
+    if tc is None or isinstance(tc, str):
+        return True
+    if isinstance(tc, dict):
+        fn = tc.get("function")
+        return isinstance(fn, dict) and isinstance(fn.get("name"), str)
+    return False
+
+
+def _resp_tools_ok(parsed):
+    """responses 的 tools 只收 function / namespace，且 tool_choice 只收字符串。"""
+    tools = parsed.get("tools")
+    if tools is None:
+        return True
+    if not isinstance(tools, list):
+        return False
+
+    def one(t):
+        if not isinstance(t, dict):
+            return False
+        typ = str(t.get("type") or "").lower()
+        if typ not in _RESP_TOOL_TYPES:
+            return False
+        if typ == "function":
+            return (isinstance(t.get("name"), str) and bool(t["name"].strip())
+                    and isinstance(t.get("parameters"), dict))
+        if typ == "namespace":
+            inner = t.get("tools")
+            return (isinstance(t.get("name"), str) and bool(t["name"].strip())
+                    and isinstance(inner, list) and bool(inner)
+                    and all(one(x) for x in inner))
+        return False
+
+    if not all(one(t) for t in tools):
+        return False
+    tc = parsed.get("tool_choice")
+    return tc is None or isinstance(tc, str)
+
+
 def body_problem(parsed, path):
     """归一化之后还有什么硬伤；没有就返回空串。"""
     if not isinstance(parsed, dict):
@@ -1114,11 +1460,15 @@ def body_problem(parsed, path):
     if _is_resp_path(path):
         if SHAPE_FIX and not _resp_input_ok(parsed):
             return "responses input"
+        if SHAPE_FIX and not _resp_tools_ok(parsed):
+            return "responses tools"
         if EFFORT_FIX and not _resp_reasoning_ok(parsed):
             return "responses reasoning.effort"
         return ""
     if SHAPE_FIX and not _chat_valid(parsed):
         return "chat messages"
+    if SHAPE_FIX and not _chat_tools_ok(parsed):
+        return "chat tools"
     return ""
 
 
@@ -1151,10 +1501,18 @@ def prepare_request_body(body, path):
     if SHAPE_FIX:
         if _is_resp_path(path):
             notes += fix_responses_input(parsed)
+            notes += fix_responses_tools(parsed)
         else:
             notes += fix_chat_messages(parsed)
+            notes += fix_chat_tools(parsed)
     if notes:
         body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    else:
+        # 有些归一化是「就地改」，不一定留说明（比如只补了个 tool_calls.id）。
+        # 一律以序列化结果为准，避免改了却没发出去。
+        new = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+        if new != body:
+            body = new
     safe = flatten_request(parsed, path) if SAFE_RETRY else None
     # 预校验：归一化之后还有硬伤，就别发出去等那串 400 了，直接压成纯文本最小形状。
     # 这是「下游再也看不到 deserialize 报错」的最后一层保险。
