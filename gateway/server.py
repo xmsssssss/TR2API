@@ -58,6 +58,11 @@ CORS_ORIGIN = os.environ.get("CORS_ORIGIN", "*").strip()
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "512"))
 # TCP accept 队列长度。默认 5 太小，背压时会直接「连接被拒」。
 LISTEN_BACKLOG = int(os.environ.get("LISTEN_BACKLOG", "256"))
+# 上游连接复用。实测（2026-12）上游 SSE 发完 [DONE] 后不关连接，
+# Connection: keep-alive 有效 —— 复用能省掉每次 TCP + TLS（走代理还要 CONNECT）握手。
+UPSTREAM_KEEPALIVE = int(os.environ.get("UPSTREAM_KEEPALIVE", "1"))
+CONN_POOL_MAX = int(os.environ.get("CONN_POOL_MAX", "128"))   # 每个上游最多闲置几条
+CONN_IDLE_TTL = float(os.environ.get("CONN_IDLE_TTL", "60"))  # 闲置多久就丢掉
 def _dir_writable(d):
     """目录能不能新建文件（只判写，不判读）。"""
     try:
@@ -2033,6 +2038,132 @@ def make_conn(scheme, host, port, timeout=600):
     return cls(host, port, timeout=timeout)
 
 
+class _ConnLease:
+    """一次上游连接的租约：正常用完把连接还回池子，出错就关掉。
+
+    为什么需要：每个请求都新建 TCP + TLS（走代理还要 CONNECT 隧道），
+    首字延迟白付 200~800ms，高并发下还会堆 TIME_WAIT。
+    实测（2026-12）上游在 SSE 发完 [DONE] 之后**不会**关连接，
+    `Connection: keep-alive` 有效，同一条连接可以直接发下一个请求。
+    """
+
+    __slots__ = ("pool", "key", "conn", "reused", "done")
+
+    def __init__(self, pool, key, conn, reused):
+        self.pool = pool
+        self.key = key
+        self.conn = conn
+        self.reused = reused
+        self.done = False
+
+    def keep(self, resp=None):
+        """响应体已经完整读完 → 连接可以复用。
+
+        上游明确说了 Connection: close（resp.will_close）就不还回去，
+        否则下一次请求会写进一条已经半关的 socket。
+        """
+        if self.done:
+            return
+        self.done = True
+        if resp is not None and getattr(resp, "will_close", False):
+            self._close()
+            return
+        if getattr(self.conn, "sock", None) is None:
+            self._close()
+            return
+        self.pool.put(self.key, self.conn)
+
+    def drop(self):
+        if self.done:
+            return
+        self.done = True
+        self._close()
+
+    def _close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+class ConnPool:
+    """按 (scheme, host, port, proxy) 复用上游连接。
+
+    只放回「响应体读完了」的连接；拿到的连接如果已经被对端悄悄关掉，
+    调用方在 conn.request() 上会拿到异常，那里会换一条新连接重试一次。
+    """
+
+    def __init__(self, max_idle=None, ttl=None):
+        self.lock = threading.Lock()
+        self.idle = {}
+        self.max_idle = CONN_POOL_MAX if max_idle is None else max_idle
+        self.ttl = CONN_IDLE_TTL if ttl is None else ttl
+        self.hits = 0
+        self.misses = 0
+        self.stale = 0
+
+    @staticmethod
+    def _key(scheme, host, port):
+        return (scheme, host, port, PROXY)
+
+    def lease(self, scheme, host, port, timeout):
+        key = self._key(scheme, host, port)
+        if not UPSTREAM_KEEPALIVE:
+            return _ConnLease(self, key, make_conn(scheme, host, port, timeout=timeout), False)
+        now = time.time()
+        with self.lock:
+            lst = self.idle.get(key)
+            while lst:
+                conn, ts = lst.pop()
+                if now - ts <= self.ttl and getattr(conn, "sock", None) is not None:
+                    self.hits += 1
+                    try:
+                        conn.timeout = timeout
+                        conn.sock.settimeout(timeout)
+                    except Exception:
+                        pass
+                    return _ConnLease(self, key, conn, True)
+                self.stale += 1
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self.misses += 1
+        return _ConnLease(self, key, make_conn(scheme, host, port, timeout=timeout), False)
+
+    def put(self, key, conn):
+        if not UPSTREAM_KEEPALIVE:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self.lock:
+            lst = self.idle.setdefault(key, [])
+            while len(lst) >= self.max_idle:
+                old = lst.pop(0)[0]
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            lst.append((conn, time.time()))
+
+    def stats(self):
+        with self.lock:
+            return {
+                "keepalive": bool(UPSTREAM_KEEPALIVE),
+                "idle": sum(len(v) for v in self.idle.values()),
+                "max_idle": self.max_idle,
+                "ttl": self.ttl,
+                "hits": self.hits,
+                "misses": self.misses,
+                "stale": self.stale,
+            }
+
+
+CONNS = ConnPool()
+
+
 def probe_key(st, path="/v1/models", timeout=15):
     """打一次上游 /v1/models，返回 (ok, reason, is_transport_error)。
 
@@ -2392,6 +2523,15 @@ class Pool:
 
     # --- 调度
     def acquire(self, timeout=120.0):
+        """拿一把有空位的 key。
+
+        高并发下这里以前是「release 时 notify_all + 每个等待者 50ms 轮询」：
+        一有 key 释放，几十个线程同时醒来、各自把 432 把 key 排序一遍，
+        然后除一个之外全部白跑（惊群）。现在：
+          · release 用 notify(1) —— 一个空位只可能被一个等待者拿走；
+          · 等待带上限（最多 0.5s），万一通知丢了也能自己醒过来，不会睡死；
+          · 排序只在本轮尝试前做一次，不做无谓的重复排序。
+        """
         deadline = time.time() + timeout
         with self.cond:
             while True:
@@ -2420,9 +2560,11 @@ class Pool:
                             s.requests += 1
                             s.last_used = time.time()
                         return s
-                if time.time() >= deadline:
+                left = deadline - time.time()
+                if left <= 0:
                     raise NoKeyAvailable("所有 key 并发已满", retry_after=5)
-                self.cond.wait(0.05)
+                # 等 release 的通知；带上限当保险，避免通知丢失时永久睡死
+                self.cond.wait(min(0.5, left))
 
     def release(self, s):
         try:
@@ -2432,7 +2574,9 @@ class Pool:
         with self.cond:
             with s.lock:
                 s.inflight = max(0, s.inflight - 1)
-            self.cond.notify_all()
+            # 一个空位只够一个等待者用，notify(1) 就够 —— notify_all 会让
+            # 几十个线程同时醒来抢同一把 key，其余全部空转
+            self.cond.notify(1)
 
     def cooldown(self, s, reason, seconds=None):
         seconds = self.cooldown_secs if seconds is None else seconds
@@ -2708,6 +2852,8 @@ class Handler(BaseHTTPRequestHandler):
                 "policy_file_note": ps.get("note"),
                 "uid": os.getuid() if hasattr(os, "getuid") else None,
                 "gid": os.getgid() if hasattr(os, "getgid") else None,
+                # 上游连接复用：hits 应该随请求量持续增长，一直是 0 说明没复用上
+                "conn_pool": CONNS.stats(),
             })
         if path.startswith("/admin/"):
             if not self._admin_ok():
@@ -2961,6 +3107,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 return self._err(429, f"pool exhausted: {e}", "rate_limit_error",
                                  {"Retry-After": str(getattr(e, "retry_after", 60))})
             conn = None
+            lease = None
             send_body, via_stream = body, False
             if kind and not agg_failed:
                 if stream_body is None:
@@ -2979,7 +3126,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 headers = {"Authorization": f"Bearer {st.key}",
                            "Accept": "text/event-stream" if via_stream
                            else (self.headers.get("Accept") or "application/json"),
-                           "Accept-Encoding": "identity"}
+                           "Accept-Encoding": "identity",
+                           "Connection": "keep-alive" if UPSTREAM_KEEPALIVE else "close"}
                 ctype = self.headers.get("Content-Type")
                 if ctype:
                     headers["Content-Type"] = ctype
@@ -2988,7 +3136,21 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 for extra in ("OpenAI-Beta", "X-Stainless-Lang", "X-Stainless-Package-Version"):
                     if self.headers.get(extra):
                         headers[extra] = self.headers.get(extra)
-                conn.request(method, target, body=send_body or None, headers=headers)
+                lease = CONNS.lease(parsed.scheme, host, port,
+                                    max(1.0, min(hdr_to, left)))
+                conn = lease.conn
+                try:
+                    conn.request(method, target, body=send_body or None, headers=headers)
+                except (http.client.HTTPException, OSError):
+                    # 池子里的连接被对端悄悄关掉了（闲置太久 / 上游重启）。
+                    # 换一条新连接重试一次；新连接还失败就交给下面的 except。
+                    if not lease.reused:
+                        raise
+                    lease.drop()
+                    lease = CONNS.lease(parsed.scheme, host, port,
+                                        max(1.0, min(hdr_to, left)))
+                    conn = lease.conn
+                    conn.request(method, target, body=send_body or None, headers=headers)
                 resp = conn.getresponse()
                 phase = "body"
                 try:
@@ -3048,13 +3210,15 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         POOL.bump("failed")
                         self._log_req(path, model, t0, resp.status, False, err=reason,
                                       stream=stream_req, key=st.key)
+                        lease.keep(resp)      # 体读完了，连接可以还回池子
+                        conn = None
                         self._pipe_raw(resp, raw)
                         return
                     POOL.cooldown(st, reason,
                                   cool_seconds(code, reason) if secs is None else secs)
                     last_err = reason
                     last_upstream = (resp.status, resp.getheaders(), raw)
-                    conn.close()
+                    lease.keep(resp)
                     conn = None
                     if dead_tries >= DEAD_TRY_LIMIT or rate_tries >= RATE_TRY_LIMIT:
                         # 连着好几把都失效 → 多半整份数据都废了；
@@ -3068,7 +3232,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     if stream_req:
-                        usage = self._pipe_stream(resp)
+                        usage, complete = self._pipe_stream(resp)
+                        if complete:
+                            lease.keep(resp)
+                            conn = None
+                        else:
+                            lease.drop()
                         POOL.bump("ok")
                         self._log_req(path, model, t0, resp.status, True, usage=usage,
                                       stream=True, key=st.key)
@@ -3087,11 +3256,13 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         POOL.bump("failed")
                         last_err = f"流式聚合失败: {aerr}"
                         log(f"[!] {path} {last_err}，改用非流式重发")
+                        lease.drop()
                         if agg_tries >= 2:
                             break
-                        conn.close()
                         conn = None
                         continue
+                    lease.keep(resp)          # 聚合把整段 SSE 读完了，连接可复用
+                    conn = None
                     raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                     if _policy["free_only"] and path.rstrip("/") == "/v1/models":
                         raw, usage = filter_models(raw), a_usage
@@ -3122,7 +3293,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         log(f"[retry] {path} 上游 {resp.status} 形状错误（{note}），"
                             f"改用扁平化请求重试一次")
                         dump_bad(path, "上游 serde 400（压平前）", parsed_body, note)
-                        conn.close()
+                        lease.keep(resp)
                         conn = None
                         continue
                     # 压平了还是 400：真不是形状问题，落一份体，别让人对着 column 猜
@@ -3132,6 +3303,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     raw = filter_models(raw)
                 else:
                     raw, usage = fix_json_body(raw)
+                lease.keep(resp)          # 非流式体已读完
+                conn = None
                 self._pipe_raw(resp, raw)
                 POOL.bump("ok")
                 self._log_req(path, model, t0, resp.status, resp.status < 400, usage=usage,
@@ -3174,10 +3347,14 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 continue
             finally:
                 if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                    # 没走到 keep() 的连接一律丢掉：可能半读、可能已被上游关闭
+                    if lease is not None:
+                        lease.drop()
+                    else:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                 POOL.release(st)
 
         POOL.bump("failed")
@@ -3275,7 +3452,11 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             pass
 
     def _pipe_stream(self, resp):
-        """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。返回 usage dict。"""
+        """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
+
+        返回 (usage, complete)。complete=False 表示上游中途断气（下游拿到的是截断内容），
+        那种连接不能还回池子。
+        """
         self.send_response(resp.status)
         for k, v in resp.getheaders():
             if k.lower() in HOP_HEADERS:
@@ -3285,6 +3466,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self._cors()
         self.end_headers()
         usage, buf = None, b""
+        complete = False
         try:
             while True:
                 chunk = resp.read(1024)
@@ -3309,13 +3491,14 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self.wfile.write(b"%x\r\n" % len(buf) + buf + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            complete = True
         except (TimeoutError, OSError) as e:
             # 上游流到一半断气：下游拿到的是被截断的流，这里至少留一行线索，
             # 别让它看起来像「模型就生成了这么多」。
             log(f"[!] 流式转发中断（{type(e).__name__}: {e}），下游收到的是截断内容")
         except Exception:
             pass
-        return usage
+        return usage, complete
 
 
 class BoundedThreadingServer(ThreadingHTTPServer):
@@ -3406,6 +3589,9 @@ def main():
           f"（按体积再加，{UPSTREAM_HEADER_BPS} B/s） / 读空闲 {UPSTREAM_TIMEOUT}s")
     log(f"并发上限：工作线程最多 {MAX_WORKERS or '不限'} 个 · listen backlog "
         f"{LISTEN_BACKLOG}（满了在 TCP 队列里排队，不再无限起线程）")
+    log(f"上游连接复用：{'开启' if UPSTREAM_KEEPALIVE else '关闭'}"
+        f"（每个上游最多闲置 {CONN_POOL_MAX} 条，闲置 {CONN_IDLE_TTL:g}s 丢弃）"
+        f" —— 省掉每次 TCP + TLS 握手")
     log(f"跨域：/v1/* {'允许来源 ' + CORS_ORIGIN if CORS_ORIGIN else '已关闭'}"
         f"（管理面 /admin/*、/pool 一律不开）")
     start_health_loop(POOL)

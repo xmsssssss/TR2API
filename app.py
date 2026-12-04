@@ -172,6 +172,9 @@ def main():
     print(f"[*] 并发上限 工作线程最多 {gw.MAX_WORKERS or '不限'} 个 · listen backlog "
           f"{gw.LISTEN_BACKLOG} · /v1/* 跨域 "
           f"{'允许 ' + gw.CORS_ORIGIN if gw.CORS_ORIGIN else '已关闭'}", flush=True)
+    print(f"[*] 上游连接复用 {'开启' if gw.UPSTREAM_KEEPALIVE else '关闭'}"
+          f"（每个上游最多闲置 {gw.CONN_POOL_MAX} 条 / 闲置 {gw.CONN_IDLE_TTL:g}s 丢弃）"
+          f" —— 省掉每次 TCP + TLS 握手", flush=True)
     # 策略文件写不进去时，页面点「保存」会 500（以前是 200 + 旧值，看着像成功）
     _ps = gw.policy_storage()
     if not _ps["writable"]:

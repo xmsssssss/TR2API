@@ -116,6 +116,9 @@ data/
 | `NET_TRY_LIMIT` | `3` | 网络层失败几次后放弃（换 key 没用，都走同一个出口） |
 | `MAX_WORKERS` | `512` | **同时在线的工作线程上限**。SSE 长连接会一直占着线程，不封顶的话几百并发就是几百个 OS 线程；满了在 TCP 队列排队（背压），不是直接拒连。`0` = 不限 |
 | `LISTEN_BACKLOG` | `256` | TCP accept 队列长度。默认 5 太小，背压时会变成「连接被拒」 |
+| `UPSTREAM_KEEPALIVE` | `1` | **上游连接复用**。实测上游 SSE 发完 `[DONE]` 后不关连接，复用能省掉每次 TCP + TLS（走代理还要 CONNECT 隧道）握手，实测 `/v1/models` 从 2.04s 降到 1.11s。`0` = 每请求新建连接 |
+| `CONN_POOL_MAX` | `128` | 每个上游地址最多闲置几条连接 |
+| `CONN_IDLE_TTL` | `60` | 闲置超过多少秒的连接丢弃 |
 | `CORS_ORIGIN` | `*` | `/v1/*` 的跨域来源。浏览器里的 NextChat / OpenWebUI 直连要靠它；**管理面 `/admin/*`、`/pool` 永远不开跨域**。设空字符串 = 完全关闭 |
 | `HEALTH_INTERVAL` | `600` | 体检一轮的间隔 |
 | `PROBE_BATCH` | `0` | 每轮最多探多少把 key，`0` = 全探 |
@@ -831,7 +834,7 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 
 对应的测试是 `gateway/test_timeout.py`（mock 用模型名带 `stall` 模拟「收了请求一个字节都不吐」）。
 
-## 对外协议与并发：这一轮补的四件事
+## 对外协议与并发：这一轮补的六件事
 
 `gateway/test_scale.py` 逐条验证，跑一遍就全绿。
 
@@ -871,6 +874,52 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 `app.py` 的 `UnifiedServer` 也继承这一份 —— 注册机 UI 和 `/v1` 共用同一个 accept 循环。`MAX_WORKERS=0` 回到老行为。
 
 `test_scale.py` 里用 `MAX_WORKERS=2` 打 6 个慢请求：全部 200，总耗时 6.2s（= 6÷2 × 2s），证明是真排队而不是无限起线程。
+
+### 5. 上游连接复用（以前每个请求都重新握手）
+
+原来每个请求都 `make_conn()` 新建一条 TCP + TLS（走代理还要 CONNECT 隧道），请求结束就 `close()`。首字延迟白付 200~800ms，高并发下还会堆 `TIME_WAIT`。
+
+先测了一件事，因为它决定值不值得做：**SSE 发完 `[DONE]` 之后，上游关不关连接？**
+
+```
+[A. stream#1] status=200 conn_hdr='keep-alive'
+[A. stream#1] 读到 EOF，2682 字节
+[A] socket 无数据 = 还开着
+[A] SSE 之后：可复用
+[A. reuse#2] status=200 bytes=796      ← 同一条 TCP/TLS 连接上第二次请求成功
+```
+
+`resp.read()` 读到 EOF 只是 **chunked body 结束**，socket 还开着。所以主力路径（流式）也能复用，连接池值得做。
+
+现在 `ConnPool` 按 `(scheme, host, port, proxy)` 维护闲置连接，`_ConnLease` 负责「用完还回池子 / 出错关掉」：
+
+- **只有响应体完整读完才还回去**（`_pipe_stream` 返回 `complete`、聚合把整段 SSE 读完、非流式 `resp.read()` 完）；
+- 上游明确说了 `Connection: close`（`resp.will_close`）就关掉，不进池 —— 否则下一次请求会写进一条半关的 socket；
+- 池子里的连接可能被对端悄悄关掉（闲置超时 / 上游重启）。这种情况 `conn.request()` 会抛异常，那里**换一条新连接重试一次**，不计入网络故障；
+- 闲置超 `CONN_IDLE_TTL`（60s）或超过 `CONN_POOL_MAX`（128 条）就丢。
+
+实测（真上游 + 真代理，8090）：
+
+```
+[models x6] 耗时 2.04s 1.11s 0.73s 1.44s 1.19s 0.94s     ← 首个 2.04s（新建），之后中位数 1.11s
+[models] conn_pool hits=5 misses=1 stale=0
+[chat x4] 200/1.75s 200/1.41s 200/6.77s 200/3.40s        hits+4 misses+0
+[stream]  status=200 1.78s frames=14                      hits+1 misses+0
+```
+
+`/v1/models` 这种「一个来回就结束」的请求最能体现收益：**2.04s → 1.11s**，省掉的正是握手。`/health` 里的 `conn_pool` 字段可以随时看命中情况，`hits` 一直是 0 说明没复用上。
+
+`test_scale.py` 的 `[7]` 用假连接直接验证安全阀：`will_close=True` → 关掉不进池；`will_close=False` → 进池且下一次能原样租到；`drop()` → 关掉不进池。
+
+### 6. `Pool.acquire` 的惊群（以前一个空位唤醒所有等待者）
+
+`release()` 用 `notify_all()`，几十个等待线程同时醒来、各自把 432 把 key 排序一遍，然后除一个之外全部白跑。等待还是固定 50ms 轮询，没人通知也在空转。
+
+现在：
+
+- `release()` 改 `notify(1)` —— 一个空位只可能被一个等待者拿走；
+- 等待改成 `cond.wait(min(0.5, left))`，带上限当保险，万一通知丢了也能自己醒过来，不会睡死；
+- 冷却 / 重载池子仍然用 `notify_all()`（那时候可能一次放出很多把 key）。
 
 ## key 有效期、白名单与自动续期
 

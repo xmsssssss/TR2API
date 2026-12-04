@@ -241,6 +241,82 @@ def main():
           total >= 4.0, round(total, 2))
     print(f"    并发 6 个 slow 请求总耗时 {total:.1f}s，状态 {sorted(set(r[0] for r in results))}")
 
+    # ---- [6] 上游连接复用
+    _, _, raw0, _ = call(GW_PORT, "/health")
+    c0 = (json.loads(raw0 or b"{}") or {}).get("conn_pool") or {}
+    for _ in range(5):
+        call(GW_PORT, "/v1/chat/completions",
+             {"model": "mock-model", "messages": [{"role": "user", "content": "x"}]})
+    _, _, raw1, _ = call(GW_PORT, "/health")
+    c1 = (json.loads(raw1 or b"{}") or {}).get("conn_pool") or {}
+    hits = c1.get("hits", 0) - c0.get("hits", 0)
+    misses = c1.get("misses", 0) - c0.get("misses", 0)
+    check("[6] 连续 5 个请求复用到了已有连接", hits >= 4, (hits, misses))
+    check("[6b] 复用之后几乎不再新建连接", misses <= 1, misses)
+    print(f"    连接池 hits+{hits} misses+{misses} idle={c1.get('idle')} "
+          f"ttl={c1.get('ttl')} keepalive={c1.get('keepalive')}")
+
+    # ---- [7] 连接池的安全阀：上游说 Connection: close 时绝不能还回池子
+    probe = r'''
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("gwprobe", r"%s")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+class RespClose:
+    will_close = True
+
+class RespKeep:
+    will_close = False
+
+class FakeConn:
+    def __init__(self):
+        self.sock = object()
+        self.closed = False
+    def close(self):
+        self.closed = True
+
+out = {}
+# a) 上游说 Connection: close → 关掉，不进池
+p = m.ConnPool(max_idle=4, ttl=60)
+c = FakeConn()
+m._ConnLease(p, ("k",), c, False).keep(RespClose())
+out["close_conn_closed"] = c.closed
+out["close_pool_idle"] = p.stats()["idle"]
+# b) 上游 keep-alive → 进池，能被下一次租到
+p2 = m.ConnPool(max_idle=4, ttl=60)
+c2 = FakeConn()
+k2 = p2._key("https", "x", 1)
+m._ConnLease(p2, k2, c2, False).keep(RespKeep())
+out["keep_pool_idle"] = p2.stats()["idle"]
+lease2 = p2.lease("https", "x", 1, 5)
+out["reused"] = lease2.reused
+out["same_conn"] = lease2.conn is c2
+# c) 出错路径 → drop() 必须关掉
+p3 = m.ConnPool(max_idle=4, ttl=60)
+c3 = FakeConn()
+m._ConnLease(p3, ("k",), c3, False).drop()
+out["drop_closed"] = c3.closed
+out["drop_pool_idle"] = p3.stats()["idle"]
+print(json.dumps(out))
+''' % os.path.join(HERE, "server.py")
+    pr = subprocess.run([PY, "-c", probe], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
+                        env={**os.environ, **gw_env()})
+    try:
+        r7 = json.loads((pr.stdout or "").strip().splitlines()[-1])
+    except Exception:
+        r7 = {}
+        print("    probe stdout:", (pr.stdout or "")[:300])
+        print("    probe stderr:", (pr.stderr or "")[:300])
+    check("[7] 上游 Connection: close → 连接关掉且不进池",
+          r7.get("close_conn_closed") is True and r7.get("close_pool_idle") == 0, r7)
+    check("[7b] 上游 keep-alive → 进池且下一次能原样租到",
+          r7.get("keep_pool_idle") == 1 and r7.get("reused") is True
+          and r7.get("same_conn") is True, r7)
+    check("[7c] 出错路径 drop() 关连接、不进池",
+          r7.get("drop_closed") is True and r7.get("drop_pool_idle") == 0, r7)
+
     print()
     print("==== verdict:", "PASS ====" if ok else "FAIL ====")
     return 0 if ok else 1
