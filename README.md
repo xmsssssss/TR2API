@@ -98,7 +98,7 @@ data/
 | `PORT` | `8090` | 单端口，UI 和 `/v1` 共用 |
 | `HOST` | `0.0.0.0`（镜像内） | 容器里必须 0.0.0.0，否则宿主映射不进 |
 | `DATA_DIR` | `/data` | 数据目录，挂卷到这里 |
-| `PROXY` | 空 | 上游代理。留空直连；接了 mihomo 写 `http://mihomo:7890` |
+| `PROXY` | 空 | 上游代理。留空直连。支持 `http://` `https://` `socks5://` `socks5h://` `socks4://` `socks4a://`，认证写进 URL（`socks5://user:pass@host:1080`）。详见下面「上游代理」一节 |
 | `KEY_LIMIT` | `10` | 每个 key 的并发上限 |
 | `COOLDOWN` | `86400` | 额度耗尽 / 被上游判定失效之外的长冷却秒数 |
 | `RATE_COOLDOWN` | `90` | **429 的冷却秒数**。上游限流是出口 IP 打得猛，不是 key 废了，所以只用短冷却 |
@@ -244,6 +244,49 @@ CLASH_SECRET=set-your-secret
 
 配置用真实内核校验过（`verge-mihomo -t -f`，v1.19.34）：
 `configuration file ... test is successful`。
+
+### 上游代理支持哪些协议
+
+`PROXY` 除了 HTTP 代理，也能直接填 SOCKS。三种入口都能改，改完立刻生效：
+
+1. 环境变量 `PROXY`（优先级最高，设了就不读文件）；
+2. 网页「OpenAI 接口 → 上游代理」直接填 + 一键测试；
+3. `POST /admin/proxy {"proxy": "...", "test": true}`。
+
+| 写法 | 说明 |
+|---|---|
+| `http://127.0.0.1:7897` | HTTP 代理，走 `CONNECT` 隧道（老行为） |
+| `https://host:8443` | 到代理这一跳也走 TLS |
+| `socks5://127.0.0.1:1080` | SOCKS5，**域名在本地解析**后发 IP |
+| `socks5h://127.0.0.1:1080` | SOCKS5，**域名交给代理解析**（代理在境外 / 本地 DNS 被污染时用这个） |
+| `socks4://host:1080` | SOCKS4（只认 IPv4） |
+| `socks4a://host:1080` | SOCKS4a，支持域名 |
+
+认证写进 URL：`socks5://user:pass@10.0.0.1:1080`（密码里的 `@` `:` 用 `%40` `%3A` 转义）。
+老写法 `127.0.0.1:7897` 不带协议时仍按 HTTP 代理处理。
+
+**为什么自己实现 SOCKS**：`http.client` 只有 `set_tunnel`（HTTP CONNECT），socks 得先把 socket 握到目标地址再交给它当普通连接用。引 PySocks 要多一个依赖，而且它的全局 monkey-patch 跟连接池的 keep-alive 不好配合，协议本身又只有几十行 —— 所以内置 `_socks5_negotiate` / `_socks4_negotiate`，零依赖。
+
+几个实现上的坑，都测过了：
+
+- **本地解析优先 IPv4**。双栈主机上 `localhost` 会先给出 `::1`，而大量上游只监听 IPv4；SOCKS5 只发一个地址，没有 happy-eyeballs 可以退回，结果是「域名解析得出来却连不上」。`_resolve_first` 因此先挑 `AF_INET`。
+- **解析不出来就退回把域名发给代理**，不直接失败（`socks5` 本地 DNS 挂了还能救）。
+- **换代理必须清空复用池**。池里的连接是从旧出口建起来的，不清就是「代理改了实际没走新代理」，更糟的是每把 key 的 `allow_ips` 可能对不上。`set_proxy()` 会 `CONNS.clear()` 并回报 `dropped_conns`。
+- **SNI 用上游域名**，不是代理地址（`_SocksHTTPSConn` 自己 `wrap_socket(server_hostname=self.host)`）。
+- **密码不外泄**：`/health`、`/ai.md`、`/admin/proxy` 里一律 `socks5://user:***@host:port`。
+
+验证：
+
+```bash
+curl -s "http://127.0.0.1:8090/admin/proxy" -H "Authorization: Bearer $TOK"
+curl -s "http://127.0.0.1:8090/admin/proxy?test=1" -H "Authorization: Bearer $TOK"   # 真握手一次上游
+curl -s -X POST "http://127.0.0.1:8090/admin/proxy" -H "Authorization: Bearer $TOK" \
+     -d '{"proxy":"socks5h://127.0.0.1:7897","test":true}'
+```
+
+`test` 是真的握手到**上游**（TCP + 代理协商 + TLS），不是只 ping 一下代理端口，所以 `ok:true` 就代表这条路能用。配置非法（`ftp://`、端口越界、主机名是垃圾）返回 400 且**什么都不改**，免得一个手滑把整池打成不通。
+
+回归测试 `gateway/test_proxy.py`（20 项，自带极简 SOCKS5 / SOCKS4a / HTTP CONNECT 服务端模拟真实代理）。
 
 ### 接进来之后还能不能手动换 IP
 

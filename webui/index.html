@@ -385,6 +385,26 @@
 
     <section class="card" style="margin-top:16px">
       <div class="flexhead">
+        <h2>上游代理</h2>
+        <div class="actions" style="margin:0">
+          <input id="proxyInput" type="text" style="width:330px"
+                 placeholder="socks5h://127.0.0.1:1080（留空 = 直连）" />
+          <button id="saveProxy" class="mini">保存</button>
+          <button id="testProxy" class="ghost mini">连通性测试</button>
+        </div>
+      </div>
+      <div class="hint" id="proxyHint">—</div>
+      <div class="hint">
+        支持 <code>http://</code> <code>https://</code>（CONNECT 隧道）
+        和 <code>socks5://</code> <code>socks5h://</code> <code>socks4://</code> <code>socks4a://</code>；
+        认证写进 URL，例如 <code>socks5://user:pass@10.0.0.1:1080</code>。
+        <code>socks5</code> 在本地解析域名，<code>socks5h</code> 把域名交给代理解析
+        （代理在境外、本地 DNS 又被污染时用这个）。改完立刻生效，并会清空已复用的上游连接。
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
         <h2>模型策略</h2>
         <div class="actions" style="margin:0">
           <input id="freePat" type="text" placeholder="关键词，逗号分隔" style="width:170px" />
@@ -1250,6 +1270,60 @@ async function loadApi() {
   loadReqs();
 }
 
+/* ------------------------------------------------------------ 上游代理 */
+function renderProxy(p) {
+  const box = $("#proxyInput");
+  const hint = $("#proxyHint");
+  if (!box || !hint) return;
+  // 输入框里给「可编辑」的形态：带认证的写上占位符，否则留空会把密码抹掉
+  box.value = p.desc && p.desc !== "直连" ? (p.auth ? "" : p.desc) : "";
+  if (p.auth) box.placeholder = p.desc;      // 有密码时 desc 里已经是 ***，不回填
+  const bits = [];
+  if (p.kind === "invalid") bits.push(`<span style="color:var(--err)">配置无效：${escapeHtml(p.error || "")}</span>`);
+  else if (!p.enabled) bits.push("当前：<b>直连</b>（不经过任何代理）");
+  else {
+    bits.push(`当前：<code>${escapeHtml(p.desc)}</code>`);
+    if (p.remote_dns) bits.push("域名交给代理解析");
+    if (p.auth) bits.push("带认证");
+  }
+  bits.push(p.from_env ? "来自环境变量 PROXY（改这里会覆盖它）" : `存于 ${escapeHtml(p.file)}`);
+  hint.innerHTML = bits.join(" · ");
+}
+
+function renderProxyTest(t) {
+  const el = $("#proxyHint");
+  if (!el || !t) return;
+  if (t.ok) {
+    el.innerHTML = `到上游握手 <b style="color:var(--ok)">成功</b> · ${t.connect_ms}ms · 经 ${escapeHtml(t.proxy)}`;
+  } else {
+    el.innerHTML = `<span style="color:var(--err)">到上游握手失败</span> · 经 ${escapeHtml(t.proxy || "?")} · ` +
+      `<code>${escapeHtml((t.error || "").slice(0, 120))}</code>`;
+  }
+}
+
+async function saveProxy(withTest) {
+  const raw = ($("#proxyInput").value || "").trim();
+  $("#proxyHint").textContent = "保存中…";
+  try {
+    const r = await fetch("/api/gateway/proxy", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proxy: raw, test: !!withTest }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      $("#proxyHint").innerHTML = `<span style="color:var(--err)">${escapeHtml(d.error || ("HTTP " + r.status))}</span>`;
+      return;
+    }
+    renderProxy(d.proxy || {});
+    if (d.warning) toast(d.warning);
+    else toast("代理已切换");
+    if (d.test) renderProxyTest(d.test);
+    loadApi();          // 出口换了，模型数和号池信息跟着刷新
+  } catch (e) {
+    $("#proxyHint").innerHTML = `<span style="color:var(--err)">保存失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
 function renderApi(d) {
   const models = d.models || {};
   const base = d.base_url || "—";
@@ -1264,6 +1338,7 @@ function renderApi(d) {
       : "探测失败：" + escapeHtml(models.error || "-")}`;
   renderTokens(tok);
   renderPolicy(d.policy || {});
+  renderProxy(d.proxy || {});
 
   $("#kpiApi").innerHTML =
     kpi("号池可用", `${d.available ?? "—"}/${d.keys ?? "—"}`, d.cooling ? `冷却 ${d.cooling}` : "全部健康",
@@ -1696,6 +1771,8 @@ $("#refreshApi").addEventListener("click", loadApi);
 $("#refreshReq").addEventListener("click", loadReqs);
 $("#genToken").addEventListener("click", genToken);
 $("#savePolicy").addEventListener("click", applyPolicy);
+$("#saveProxy").addEventListener("click", () => saveProxy(true));
+$("#testProxy").addEventListener("click", () => saveProxy(false));
 $("#cacheRatio").addEventListener("input", (e) => setRatioInputs(e.target.value));
 $("#cacheRatioNum").addEventListener("input", (e) => setRatioInputs(e.target.value, true));
 $("#cacheRatioNum").addEventListener("change", (e) => setRatioInputs(e.target.value));

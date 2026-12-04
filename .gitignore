@@ -42,6 +42,7 @@
 !/gateway/test_timeout.py
 !/gateway/test_scale.py
 !/gateway/test_diag.py
+!/gateway/test_proxy.py
 
 # --- 注册机 UI ---
 !/webui/

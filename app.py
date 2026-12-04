@@ -153,8 +153,8 @@ def main():
     print(f"    OpenAI 接口    http://{host}:{port}/v1   (base_url)", flush=True)
     print(f"    号池监控页     http://{host}:{port}/pool", flush=True)
     print(f"[*] 号池 {len(pool.states)} 个 key · 每 key {gw.KEY_LIMIT} 并发 · "
-          f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {gw.UPSTREAM}"
-          f"{' · 代理 ' + gw.PROXY if gw.PROXY else ''}", flush=True)
+          f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {gw.UPSTREAM} · "
+          f"代理 {gw.proxy_desc()}", flush=True)
     # 启动时把当前策略打出来：想核对「缓存比例是不是又被谁改回 1」就看这行
     pol = gw.policy()
     cr = pol["cache_ratio"]
@@ -183,6 +183,15 @@ def main():
     print(f"[*] 上游连接复用 {'开启' if gw.UPSTREAM_KEEPALIVE else '关闭'}"
           f"（每个上游最多闲置 {gw.CONN_POOL_MAX} 条 / 闲置 {gw.CONN_IDLE_TTL:g}s 丢弃）"
           f" —— 省掉每次 TCP + TLS 握手", flush=True)
+    _pc = gw.proxy_cfg()
+    if _pc.get("kind") == "invalid":
+        print(f"[!] 上游代理配置无效：{_pc.get('error')}", flush=True)
+        print("    所有 /v1 请求都会失败。改成 http(s):// 或 socks5(h):// 或留空直连，"
+              "也可以 POST /admin/proxy 现改。", flush=True)
+    else:
+        print(f"[*] 上游代理 {gw.proxy_desc()}"
+              f"（支持 http / https / socks5 / socks5h / socks4 / socks4a，留空=直连；"
+              f"网页「OpenAI 接口」页可直接改）", flush=True)
     # AI 诊断面：下游（脚本/agent/另一个模型）自己查统计和报错的入口，常开
     print(f"[*] AI 诊断面 常开  /admin/diag "
           f"（总览 / stats / errors / request / bad-bodies / selftest / help，"

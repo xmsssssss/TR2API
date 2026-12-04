@@ -19,6 +19,7 @@ TokenRouter 号池网关 —— 对外 OpenAI 兼容协议
   KEY_LIMIT=10  COOLDOWN=86400  GATEWAY_TOKEN=  KEYS_FILE=../keys.json
   COOLDOWN_CODES=429,insufficient_user_quota
 """
+import base64
 import collections
 import http.client
 import json
@@ -26,6 +27,8 @@ import os
 import queue
 import re
 import secrets
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -47,7 +50,17 @@ UPSTREAM = os.environ.get("UPSTREAM", "https://api.tokenrouter.com").rstrip("/")
 KEY_LIMIT = int(os.environ.get("KEY_LIMIT", "10"))
 COOLDOWN = int(os.environ.get("COOLDOWN", str(24 * 3600)))
 GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").strip()
-PROXY = os.environ.get("PROXY", "").strip()  # 例如 http://127.0.0.1:7897；留空=直连
+# 上游代理。留空=直连。支持：
+#   http://host:port        HTTP 代理，走 CONNECT 隧道（老行为）
+#   https://host:port       同上，但到代理这一跳是 TLS
+#   socks5://host:port      SOCKS5，域名在本地解析后发 IP
+#   socks5h://host:port     SOCKS5，域名交给代理解析（socks 在境外时用这个）
+#   socks4://host:port      SOCKS4
+#   socks4a://host:port     SOCKS4a（支持域名）
+# 需要认证就写进 URL：socks5://user:pass@127.0.0.1:1080
+PROXY = os.environ.get("PROXY", "").strip()
+# 网页/接口里改的代理存这里，重启后继续生效（PROXY 环境变量优先级更高）
+PROXY_FILE = os.environ.get("PROXY_FILE") or os.path.join(GW_DATA, "proxy.json")
 KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(GW_DATA, "pool_state.json")
 TOKENS_FILE = os.environ.get("TOKENS_FILE") or os.path.join(GW_DATA, "gateway_tokens.json")
@@ -2040,14 +2053,378 @@ def model_denied(name):
     }}
 
 
-def make_conn(scheme, host, port, timeout=600):
-    """建上游连接；配了 PROXY 就走 CONNECT 隧道。"""
-    if PROXY:
-        u = urllib.parse.urlsplit(PROXY if "://" in PROXY else "http://" + PROXY)
-        phost, pport = u.hostname, u.port or 8080
+# ------------------------------------------------------------------ 上游代理
+# 为什么自己写 SOCKS：http.client 只支持 HTTP CONNECT 隧道，socks 得先把 socket
+# 握到目标地址，再交给 http.client 当普通连接用。引 PySocks 要多一个依赖（而且它
+# 的 monkey-patch 跟连接池里的 keep-alive 不好配合），协议本身又只有几十行。
+_PROXY_LOCK = threading.Lock()
+_PROXY_CFG = None            # 解析后的缓存，None = 还没初始化
+
+_HTTP_PROXY_SCHEMES = ("http", "https")
+_SOCKS_KIND = {"socks5": "socks5", "socks5h": "socks5h", "socks": "socks5h",
+               "socks4": "socks4", "socks4a": "socks4a"}
+_PROXY_DEFAULT_PORT = {"http": 8080, "https": 8080,
+                       "socks5": 1080, "socks5h": 1080, "socks4": 1080, "socks4a": 1080}
+_SOCKS5_REPLY = {1: "一般性失败", 2: "规则不允许", 3: "网络不可达", 4: "主机不可达",
+                 5: "连接被拒", 6: "TTL 过期", 7: "不支持的命令", 8: "不支持的地址类型"}
+_SOCKS4_REPLY = {0x5B: "请求被拒或未授权", 0x5C: "identd 不可用", 0x5D: "用户 ID 不匹配"}
+
+
+def parse_proxy(raw):
+    """把 PROXY 字符串解析成配置。不合法时 kind='invalid' + error，不会抛异常。"""
+    out = {"raw": (raw or "").strip(), "kind": "direct", "host": "", "port": 0,
+           "user": "", "pwd": "", "auth": False, "remote_dns": False,
+           "tls": False, "error": "", "scheme": ""}
+    s = out["raw"]
+    if not s:
+        return out
+    if "://" not in s:
+        s = "http://" + s          # 老写法 127.0.0.1:7897 当成 HTTP 代理
+    try:
+        u = urllib.parse.urlsplit(s)
+        scheme = (u.scheme or "").lower()
+        host = u.hostname or ""
+        port = u.port
+    except ValueError as e:
+        out.update(kind="invalid", error=f"代理地址解析失败：{e}")
+        return out
+    if scheme in _HTTP_PROXY_SCHEMES:
+        kind = "http"
+    elif scheme in _SOCKS_KIND:
+        kind = _SOCKS_KIND[scheme]
+    else:
+        out.update(kind="invalid", scheme=scheme,
+                   error=f"不支持的代理协议 {scheme!r}：支持 http / https / "
+                         f"socks5 / socks5h / socks4 / socks4a")
+        return out
+    if not host:
+        out.update(kind="invalid", scheme=scheme, error="代理地址里没有主机名")
+        return out
+    # 主机名挡一下明显是垃圾的写法（%%%、带空格、带斜杠）。不挡的话要到
+    # 真正发请求时才会因为 DNS 失败报错，那时候看到的是「网络故障」，误导人。
+    if not re.match(r"^[A-Za-z0-9._\-:\[\]]+$", host):
+        out.update(kind="invalid", scheme=scheme,
+                   error=f"代理主机名不合法：{host!r}")
+        return out
+    if port is None:
+        port = _PROXY_DEFAULT_PORT.get(scheme, 0)
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        out.update(kind="invalid", scheme=scheme, error=f"代理端口不是数字：{port!r}")
+        return out
+    if not (0 < port < 65536):
+        out.update(kind="invalid", scheme=scheme, error=f"代理端口越界：{port}")
+        return out
+    user = urllib.parse.unquote(u.username or "")
+    pwd = urllib.parse.unquote(u.password or "")
+    out.update(kind=kind, scheme=scheme, host=host, port=port,
+               user=user, pwd=pwd, auth=bool(user or pwd),
+               # socks5h / socks4a：域名原样发给代理，由远端解析
+               remote_dns=kind in ("socks5h", "socks4a"),
+               tls=(scheme == "https"))
+    return out
+
+
+def _load_proxy_file():
+    try:
+        with open(PROXY_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return ""
+    return str((d or {}).get("proxy") or "").strip()
+
+
+def _save_proxy_file(raw):
+    """落盘，返回 (ok, 错误说明)。写不进去只影响「重启后还在」，不挡当前生效。"""
+    try:
+        tmp = f"{PROXY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"proxy": raw, "updated_at": _now_str()}, f,
+                      ensure_ascii=False, indent=2)
+        os.replace(tmp, PROXY_FILE)
+        return True, ""
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def proxy_cfg():
+    """当前生效的代理配置。首次调用时懒加载：环境变量 > proxy.json > 直连。"""
+    global PROXY, _PROXY_CFG
+    with _PROXY_LOCK:
+        if _PROXY_CFG is None:
+            raw = PROXY
+            if not raw:
+                raw = _load_proxy_file()
+                if raw:
+                    PROXY = raw
+            _PROXY_CFG = parse_proxy(PROXY)
+        return _PROXY_CFG
+
+
+def proxy_desc(cfg=None, mask=True):
+    """给人看的一行描述。默认把密码打码 —— /health、/ai.md 都是公开的。"""
+    cfg = proxy_cfg() if cfg is None else cfg
+    kind = cfg.get("kind")
+    if kind == "direct":
+        return "直连"
+    if kind == "invalid":
+        return f"配置无效（{cfg.get('error') or cfg.get('raw') or '?'}）"
+    auth = ""
+    if cfg.get("auth"):
+        auth = (f"{cfg['user']}:***@" if mask else f"{cfg['user']}:{cfg['pwd']}@")
+    hp = f"{cfg['host']}:{cfg['port']}"
+    return f"{cfg['scheme']}://{auth}{hp}"
+
+
+def proxy_public():
+    """给网页 / 接口看的代理状态：不含密码。"""
+    cfg = proxy_cfg()
+    out = {k: cfg.get(k) for k in ("kind", "scheme", "host", "port", "auth",
+                                   "remote_dns", "error")}
+    out.update({"desc": proxy_desc(cfg), "enabled": cfg["kind"] not in ("direct",),
+                "file": PROXY_FILE, "file_exists": os.path.exists(PROXY_FILE),
+                "from_env": bool(os.environ.get("PROXY", "").strip())})
+    return out
+
+
+def set_proxy(raw, persist=True):
+    """换代理：改全局 + 清空连接池（旧连接还是走的旧出口，必须丢掉）。
+
+    返回 (ok, info)。配置不合法时什么都不改。
+    """
+    global PROXY, _PROXY_CFG
+    raw = (raw or "").strip()
+    cfg = parse_proxy(raw)
+    if cfg["kind"] == "invalid":
+        return False, {"ok": False, "error": cfg["error"], "proxy": proxy_public()}
+    with _PROXY_LOCK:
+        PROXY = raw
+        _PROXY_CFG = cfg
+    dropped = 0
+    try:
+        dropped = CONNS.clear()
+    except Exception:
+        pass
+    ok, err = (True, "")
+    if persist:
+        ok, err = _save_proxy_file(raw)
+    # 响应形状跟 GET /admin/proxy 一致：proxy 嵌在 "proxy" 下面。
+    # （以前这里是摊平的，网页保存完 renderProxy(d.proxy) 拿到 undefined，
+    #   提示会直接翻转成「直连」——看着像保存成功其实显示错了。）
+    info = {"ok": True, "persisted": ok, "persist_error": err,
+            "dropped_conns": dropped, "proxy": proxy_public()}
+    if not ok:
+        info["warning"] = f"已生效，但写不进 {PROXY_FILE}（{err}），重启后会回到原配置"
+    return True, info
+
+
+def _socks_recv(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("SOCKS 代理提前关闭了连接")
+        buf += chunk
+    return buf
+
+
+def _ip_pack(host):
+    """域名或字面量 IP → (atyp, packed)。不是 IP 就返回 None。"""
+    try:
+        return 1, socket.inet_pton(socket.AF_INET, host)
+    except OSError:
+        pass
+    try:
+        return 4, socket.inet_pton(socket.AF_INET6, host)
+    except OSError:
+        return None
+
+
+def _resolve_first(host, port):
+    """本地解析域名，**优先 IPv4**，失败返回 None（调用方把域名交给代理解析）。
+
+    为什么不按 getaddrinfo 的顺序取第一个：Windows / 双栈主机上 localhost
+    会先给出 ::1，而大量上游只监听 IPv4，结果就是「域名明明解析得出来，
+    却连不上」——SOCKS5 只发一个地址，没有 happy-eyeballs 可以退回。
+    SOCKS4 更是只认 IPv4。
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return None
+    v6 = None
+    for fam, _, _, _, sa in infos:
+        if fam == socket.AF_INET:
+            return sa[0]
+        if fam == socket.AF_INET6 and v6 is None:
+            v6 = sa[0]
+    return v6
+
+
+def _socks5_negotiate(sock, cfg, host, port):
+    want = [0x02, 0x00] if cfg.get("auth") else [0x00]
+    sock.sendall(bytes([5, len(want)]) + bytes(want))
+    ver, method = _socks_recv(sock, 2)
+    if ver != 5:
+        raise OSError(f"SOCKS5 代理回了版本 {ver}（不是 SOCKS5）")
+    if method == 0xFF:
+        raise OSError("SOCKS5 代理拒绝所有认证方式"
+                      + ("，它要求用户名密码，但代理地址里没写" if not cfg.get("auth") else ""))
+    if method == 0x02:
+        if not cfg.get("auth"):
+            raise OSError("SOCKS5 代理要求用户名密码，但代理地址里没写")
+        u, p = cfg["user"].encode(), cfg["pwd"].encode()
+        if len(u) > 255 or len(p) > 255:
+            raise OSError("SOCKS5 用户名/密码不能超过 255 字节")
+        sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
+        _, status = _socks_recv(sock, 2)
+        if status != 0:
+            raise OSError("SOCKS5 认证失败（用户名或密码不对）")
+    elif method != 0x00:
+        raise OSError(f"SOCKS5 代理选了不支持的认证方式 {method}")
+
+    packed = _ip_pack(host)          # 字面量 IP 就直接发 IP
+    if cfg.get("remote_dns"):
+        if packed:
+            atyp, addr = packed
+        else:
+            b = host.encode("idna")[:255]
+            atyp, addr = 3, bytes([len(b)]) + b
+    else:
+        if packed is None:
+            ip = _resolve_first(host, port)          # socks5：域名本地解析
+            packed = _ip_pack(ip) if ip else None
+        if packed:
+            atyp, addr = packed
+        else:
+            # 本地解析不出来（DNS 挂了 / 只在远端可解析）→ 退回让代理解析，
+            # 不然这里会变成「代理明明能用却连不上」。
+            b = host.encode("idna")[:255]
+            atyp, addr = 3, bytes([len(b)]) + b
+    sock.sendall(bytes([5, 1, 0, atyp]) + addr + int(port).to_bytes(2, "big"))
+    ver, rep, _rsv, aty = _socks_recv(sock, 4)
+    if ver != 5:
+        raise OSError(f"SOCKS5 代理应答版本异常：{ver}")
+    if rep != 0:
+        raise OSError(f"SOCKS5 连不上 {host}:{port}："
+                      f"{_SOCKS5_REPLY.get(rep, '错误码 %d' % rep)}")
+    # 吃掉 BND.ADDR + BND.PORT
+    if aty == 1:
+        _socks_recv(sock, 4)
+    elif aty == 4:
+        _socks_recv(sock, 16)
+    elif aty == 3:
+        _socks_recv(sock, _socks_recv(sock, 1)[0])
+    _socks_recv(sock, 2)
+
+
+def _socks4_negotiate(sock, cfg, host, port):
+    user = (cfg.get("user") or "").encode()[:255]
+    packed = _ip_pack(host)
+    if cfg.get("remote_dns") and (not packed or packed[0] != 1):
+        ip, tail = b"\x00\x00\x00\x01", user + b"\x00" + host.encode("idna") + b"\x00"
+    else:
+        if not packed:
+            ipa = _resolve_first(host, port)
+            packed = _ip_pack(ipa) if ipa else None
+        if not packed or packed[0] != 1:
+            ip, tail = b"\x00\x00\x00\x01", user + b"\x00" + host.encode("idna") + b"\x00"
+        else:
+            ip, tail = packed[1], user + b"\x00"
+    sock.sendall(bytes([4, 1]) + int(port).to_bytes(2, "big") + ip + tail)
+    rep = _socks_recv(sock, 8)
+    if rep[0] not in (0, 4):
+        raise OSError(f"SOCKS4 代理应答版本异常：{rep[0]}")
+    if rep[1] != 0x5A:
+        raise OSError(f"SOCKS4 连不上 {host}:{port}："
+                      f"{_SOCKS4_REPLY.get(rep[1], hex(rep[1]))}")
+
+
+def _socks_open(cfg, host, port, timeout):
+    """连到代理，握手到 (host, port)，把这条 socket 交出去当普通连接用。"""
+    try:
+        sock = socket.create_connection((cfg["host"], cfg["port"]), timeout=timeout)
+    except OSError as e:
+        raise OSError(f"连不上代理 {cfg['host']}:{cfg['port']}（{e}）") from e
+    try:
+        if timeout:
+            sock.settimeout(timeout)
+        if cfg["kind"] in ("socks5", "socks5h"):
+            _socks5_negotiate(sock, cfg, host, port)
+        else:
+            _socks4_negotiate(sock, cfg, host, port)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+class _SocksHTTPConn(http.client.HTTPConnection):
+    """经 SOCKS 连目标。host/port 仍是**目标**地址 —— 请求行和 Host 头才对，
+    只是 connect() 换成了「先连代理、再握手到目标」。"""
+
+    def __init__(self, host, port, timeout=600, cfg=None):
+        super().__init__(host, port, timeout=timeout)
+        self._socks = cfg
+
+    def connect(self):
+        sock = _socks_open(self._socks, self.host, self.port, self.timeout)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.sock = sock
+
+
+class _SocksHTTPSConn(http.client.HTTPSConnection):
+    """同上，再多一层 TLS。SNI 必须是上游域名，不能是代理的地址。"""
+
+    def __init__(self, host, port, timeout=600, cfg=None):
+        super().__init__(host, port, timeout=timeout)
+        self._socks = cfg
+
+    def connect(self):
+        raw = _socks_open(self._socks, self.host, self.port, self.timeout)
+        ctx = getattr(self, "_context", None) or ssl.create_default_context()
+        try:
+            self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            raise
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+def make_conn(scheme, host, port, timeout=600, cfg=None):
+    """建上游连接。
+
+    留空=直连；http(s) 代理走 CONNECT 隧道；socks5 / socks5h / socks4 / socks4a
+    先握手到目标再把 socket 交给 http.client。
+    """
+    cfg = proxy_cfg() if cfg is None else cfg
+    kind = cfg.get("kind")
+    if kind in ("socks5", "socks5h", "socks4", "socks4a"):
+        cls = _SocksHTTPSConn if scheme == "https" else _SocksHTTPConn
+        return cls(host, port, timeout=timeout, cfg=cfg)
+    if kind == "invalid":
+        raise OSError(f"代理配置无效：{cfg.get('error') or cfg.get('raw') or '?'}")
+    if kind == "http":
         cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        c = cls(phost, pport, timeout=timeout)
-        c.set_tunnel(host, port)
+        c = cls(cfg["host"], cfg["port"], timeout=timeout)
+        hdrs = {}
+        if cfg.get("auth"):
+            tok = base64.b64encode(f"{cfg['user']}:{cfg['pwd']}".encode()).decode()
+            hdrs["Proxy-Authorization"] = "Basic " + tok
+        c.set_tunnel(host, port, headers=hdrs)
         return c
     cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     return cls(host, port, timeout=timeout)
@@ -2162,6 +2539,24 @@ class ConnPool:
                 except Exception:
                     pass
             lst.append((conn, time.time()))
+
+    def clear(self):
+        """丢掉所有闲置连接，返回关掉的条数。
+
+        换代理之后必须清：池子里的连接是从**旧出口**建起来的，继续用等于
+        代理改了而实际没走新代理（更糟的是每把 key 的 allow_ips 可能对不上）。
+        """
+        with self.lock:
+            n = 0
+            for lst in self.idle.values():
+                for conn, _ in lst:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    n += 1
+            self.idle.clear()
+            return n
 
     def stats(self):
         with self.lock:
@@ -2864,6 +3259,11 @@ _KIND_RULES = (
     ("upstream_auth",   ("unauthorized", "forbidden", "invalid token", "invalid api key",
                          "api key is not", "ip_not_allowed", "not allowed from")),
     ("rate_limit",      ("rate limit", "too many requests", "rate_limit")),
+    # 代理这一跳自己的问题：连不上代理、认证失败、配置写错。放在 network 前面 ——
+    # 这些不是「到上游的网络故障」，去查 PROXY 比去查上游对得多。
+    ("proxy",           ("socks5", "socks4", "socks", "连不上代理", "代理配置无效",
+                         "代理认证", "proxy authentication", "proxy error",
+                         "tunnel connection failed")),
     ("network",         ("ssleof", "ssl", "connection reset", "connection refused",
                          "connection aborted", "eof", "getaddrinfo", "name or service",
                          "tunnel", "proxy", "remote end closed", "broken pipe",
@@ -2884,6 +3284,8 @@ _KIND_HINT = {
     "timeout":         "上游生成卡住或太慢：看 p99，必要时提高 UPSTREAM_DEADLINE",
     "network":         "本机到上游的网络/代理故障：SSL EOF、连接重置、隧道断",
     "rate_limit":      "上游限流：短冷却后换 key 重试即可",
+    "proxy":           "上游代理这一跳有问题：地址 / 端口 / 账号，或代理本身挂了"
+                       "（GET /admin/proxy?test=1 一条命令验证）",
     "shape":           "请求体形状上游不认：开 DEBUG_BODY=1 再看 /admin/diag/bad-bodies",
     "server":          "网关自身异常：看容器日志里的 traceback",
     "unknown":         "未归类，看 rows 里的 err 原文",
@@ -3208,8 +3610,8 @@ def diag_bad_bodies(limit=20, full=False):
     }
 
 
-def _diag_upstream_probe(timeout=10):
-    """真握手一次：TCP +（走代理还要 CONNECT 隧道）+ TLS，验证「到上游这条路通不通」。
+def _diag_upstream_probe(timeout=10, cfg=None):
+    """真握手一次：TCP +（代理握手 / CONNECT 隧道）+ TLS，验证「到上游这条路通不通」。
 
     注意必须显式 connect()。make_conn() 只是把连接对象构造出来，真正的 socket
     是在第一次 request()/connect() 时才建 —— 只调 make_conn 然后 close 的话，
@@ -3218,18 +3620,22 @@ def _diag_upstream_probe(timeout=10):
     parsed = urllib.parse.urlsplit(UPSTREAM)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    pdesc = proxy_desc(cfg)
     t0 = time.time()
     conn = None
     try:
-        conn = make_conn(parsed.scheme, host, port, timeout=timeout)
+        conn = make_conn(parsed.scheme, host, port, timeout=timeout, cfg=cfg)
         conn.connect()
         ms = int((time.time() - t0) * 1000)
         return {"ok": True, "host": host, "port": port, "scheme": parsed.scheme,
-                "connect_ms": ms, "proxy": PROXY or "(直连)"}
+                "connect_ms": ms, "proxy": pdesc}
     except Exception as e:
         return {"ok": False, "host": host, "port": port, "scheme": parsed.scheme,
-                "error": f"{type(e).__name__}: {e}", "proxy": PROXY or "(直连)",
-                "hint": "到上游的 TCP/TLS 握手失败：查 PROXY / DNS / 出口网络"}
+                "error": f"{type(e).__name__}: {e}", "proxy": pdesc,
+                "hint": (f"经 {pdesc} 到上游握手失败：先确认代理本身活着"
+                         f"（/admin/proxy?test=1），再查 DNS / 出口网络"
+                         if pdesc != "直连" else
+                         "到上游的 TCP/TLS 握手失败：查 PROXY / DNS / 出口网络")}
     finally:
         if conn is not None:
             try:
@@ -3291,6 +3697,14 @@ def diag_selftest(probe=False, model=""):
 
     _up = _diag_upstream_probe()
     add("upstream", _up.get("ok"), _up, _up.get("hint", ""))
+
+    _pc = proxy_cfg()
+    _bad = _pc.get("kind") == "invalid"
+    add("proxy", not _bad,
+        {"kind": _pc.get("kind"), "desc": proxy_desc(), "file": PROXY_FILE,
+         "from_env": bool(os.environ.get("PROXY", "").strip()),
+         "error": _pc.get("error") or ""},
+        f"代理配置无效：{_pc.get('error')}；改成 http(s):// 或 socks5(h):// 或留空直连")
 
     add("tokens", bool(TOKENS),
         {"count": len(TOKENS), "admin_token_set": bool(ADMIN_TOKEN)},
@@ -3403,7 +3817,7 @@ def diag_overview():
                         "failed": REQLOG.agg["failed"],
                         "log_dropped": REQLOG._dropped},
         "config": {
-            "upstream": UPSTREAM, "proxy": PROXY or "(直连)",
+            "upstream": UPSTREAM, "proxy": proxy_desc(),
             "keys_file": KEYS_FILE, "req_file": REQ_FILE,
             "effort_fix": EFFORT_FIX, "shape_fix": SHAPE_FIX, "safe_retry": SAFE_RETRY,
             "debug_body": DEBUG_BODY, "bad_body_file": BAD_BODY_FILE,
@@ -3463,6 +3877,13 @@ DIAG_HELP = {
          "params": {"probe": "1 = 真打一次上游（占一次 key 配额，不改 key 状态）",
                     "model": "probe 用的模型"}},
         {"method": "GET", "path": "/admin/diag/help", "what": "这份清单", "params": {}},
+        {"method": "GET", "path": "/admin/proxy",
+         "what": "当前上游代理（协议 / 地址 / 是否带认证，密码打码）；?test=1 会真握手一次上游",
+         "params": {}},
+        {"method": "POST", "path": "/admin/proxy",
+         "what": "换上游代理。body {\"proxy\": \"socks5h://user:pass@host:1080\", \"test\": true}；"
+                 "留空字符串 = 直连。支持 http/https/socks5/socks5h/socks4/socks4a",
+         "params": {"proxy": "代理地址", "test": "存完顺手测一次"}},
         {"method": "GET", "path": "/ai.md",
          "what": "连接说明（Markdown，带密钥和全部接口）—— 服务端实时拼，改了 key/策略自动跟着变",
          "params": {}},
@@ -3565,6 +3986,9 @@ def connect_md(base=""):
     A("2. **诊断接口**（`/admin/diag/*`）—— **给 AI 用的**。拿到错误之后不用猜、不用问人，")
     A("   直接问网关「现在什么状况、这类错误多少、哪把 key 在拖后腿」。")
     A("")
+    A(f"上游代理：`{proxy_desc()}`")
+    A("（支持 `http://` `https://` `socks5://` `socks5h://` `socks4://` `socks4a://`；"
+      "认证写进 URL：`socks5://user:pass@host:1080`）")
     if free_only:
         A(f"⚠️ 模型白名单开着：只放行名字里带 `{pattern}` 的模型，"
           f"其它一律 403 `model_not_allowed`。")
@@ -4044,7 +4468,9 @@ class Handler(BaseHTTPRequestHandler):
                 "keys_in_file": _count_keys_in_file(KEYS_FILE),
                 "pool_vs_file": _pool_file_overlap(),
                 "data_dir": DATA_DIR,
-                "proxy": PROXY or "(直连)",
+                # 代理只报协议和脱敏后的地址，密码不外露（/health 是公开的）
+                "proxy": proxy_desc(),
+                "proxy_file": PROXY_FILE,
                 # 请求体归一化的三个开关，下游撞到"上游 400 形状错误"时先看这里
                 "effort_fix": EFFORT_FIX,
                 "shape_fix": SHAPE_FIX,
@@ -4073,6 +4499,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._admin_denied(path)
         if path.startswith("/admin/diag"):
             return self._diag(path)
+        if path == "/admin/proxy":
+            return self._admin_proxy_get()
         if path == "/admin/pool":
             return self._json(200, POOL.stats())
         if path == "/admin/tokens":
@@ -4104,6 +4532,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._admin_denied(path)
         if path.startswith("/admin/diag"):
             return self._diag(path, body)
+        if path == "/admin/proxy":
+            return self._admin_proxy_post(body)
         if path == "/admin/cooldown":
             return self._admin_cooldown(body)
         if path == "/admin/reload":
@@ -4186,6 +4616,35 @@ class Handler(BaseHTTPRequestHandler):
         if sub in ("connect.md", "connect", "ai.md"):
             return self._md(200, connect_md(_public_base(self.headers.get("Host"))))
         return self._err(404, f"unknown diag path {path}，试 /admin/diag/help")
+
+    def _admin_proxy_get(self):
+        """当前代理配置 + 可选连通性测试（?test=1）。不含密码。"""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        out = {"ok": True, "proxy": proxy_public()}
+        if str((qs.get("test") or ["0"])[0]).lower() in ("1", "true", "yes", "on"):
+            out["test"] = _diag_upstream_probe(timeout=8)
+        return self._json(200, out)
+
+    def _admin_proxy_post(self, body):
+        """换代理。body: {"proxy": "socks5h://user:pass@host:1080", "test": true}
+
+        proxy 留空 = 回到直连。配置不合法时什么都不改（400 + 原因），
+        免得一个手滑把整个网关的上游打成不通。
+        """
+        try:
+            j = json.loads(body.decode("utf-8", "replace")) if body else {}
+        except Exception as e:
+            return self._err(400, f"body 不是 JSON：{e}")
+        if not isinstance(j, dict):
+            return self._err(400, "body 必须是 JSON 对象")
+        if "proxy" not in j:
+            return self._err(400, '缺少 proxy 字段；留空字符串表示直连')
+        ok, info = set_proxy(str(j.get("proxy") or ""))
+        if not ok:
+            return self._json(400, info)
+        if j.get("test"):
+            info["test"] = _diag_upstream_probe(timeout=8)
+        return self._json(200, info)
 
     def _admin_cooldown(self, body):
         try:
@@ -4870,6 +5329,15 @@ def main():
         f" —— 省掉每次 TCP + TLS 握手")
     log(f"跨域：/v1/* {'允许来源 ' + CORS_ORIGIN if CORS_ORIGIN else '已关闭'}"
         f"（管理面 /admin/*、/pool 一律不开）")
+    _pc = proxy_cfg()
+    if _pc.get("kind") == "invalid":
+        log(f"[!] 上游代理配置无效：{_pc.get('error')}")
+        log("    所有 /v1 请求都会失败。改成 http(s):// 或 socks5(h):// 或留空直连，"
+            "也可以 POST /admin/proxy 现改。")
+    else:
+        log(f"上游代理：{proxy_desc()}"
+            f"（支持 http / https / socks5 / socks5h / socks4 / socks4a，留空=直连）"
+            f"{' · 认证已配' if _pc.get('auth') else ''}")
     log(f"AI 诊断面：常开  /admin/diag "
         f"（总览 / stats / errors / request / bad-bodies / selftest / help，"
         f"只读，统计回看最近 {DIAG_SCAN_LINES} 行请求日志）")

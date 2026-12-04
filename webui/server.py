@@ -868,6 +868,7 @@ def openai_info(handler):
     out.update({
         "pool_loaded": True,
         "upstream": gw.UPSTREAM,
+        "proxy": gw.proxy_public(),
         "tokens": gw.tokens_public(),
         "policy": gw.policy(),
         "usage": gw.REQLOG.summary(recent=1)["totals"],
@@ -1296,6 +1297,24 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             return self._json({"ok": True, **gw.tokens_public()})
+        if path == "/api/gateway/proxy":
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            if "proxy" not in body:
+                return self._json({"ok": False,
+                                   "error": "缺少 proxy 字段；空字符串表示直连"}, 400)
+            try:
+                ok, info = gw.set_proxy(str(body.get("proxy") or ""))
+            except Exception as e:
+                return self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+            if not ok:
+                return self._json(info, 400)
+            if body.get("test"):
+                info["test"] = gw._diag_upstream_probe(timeout=8)
+            # 出口换了，模型探测结果也可能变
+            MODELS_CACHE.update({"at": 0.0})
+            return self._json(info)
         if path == "/api/gateway/policy":
             gw = _gw()
             if not gw:
