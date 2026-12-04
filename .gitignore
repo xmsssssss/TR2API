@@ -41,6 +41,7 @@
 !/gateway/test_body_fix.py
 !/gateway/test_timeout.py
 !/gateway/test_scale.py
+!/gateway/test_diag.py
 
 # --- 注册机 UI ---
 !/webui/

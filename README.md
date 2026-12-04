@@ -341,7 +341,7 @@ python3 app.py 8090
 
 改密码也可以直接在页面上点「改密码」；忘记密码就删掉 `webui/auth.json` 重启，恢复成不校验。
 
-## UI 四个 tab
+## UI 五个 tab
 
 | tab | 内容 |
 |---|---|
@@ -349,6 +349,9 @@ python3 app.py 8090
 | **账号统计** | 注册总数、成功、失败、成功率、今日/24h、平均耗时、失败环节分布、失败原因 Top、账号资产、账号明细（可关闭/启用）、最近尝试 |
 | **已生成密钥** | 全部 key，支持搜索、单条复制、一键复制全部、关闭/启用、分页 |
 | **OpenAI 接口** | base_url、号池可用/在飞/限流、模型数、curl 与 openai SDK 示例、每 key 明细 |
+| **AI 接入** | 直接把 `GET /ai.md` 排版出来：地址、当前密钥、全部接口、报错分类、排错流程、系统提示词。带「复制全文 / 复制系统提示词 / 看原文 / 新窗口打开」 |
+
+「AI 接入」这一页**不存文档**，每次进 tab 现拉 `/ai.md` 渲染 —— 存一份下来的一定会跟当前 key / 策略对不上。Markdown 是页面里自带的小渲染器转的（围栏代码、表格、标题、列表、引用、行内 code/bold），不引第三方库，离线可用。
 
 数量单批上限 **500**（`webui/server.py` 的 `MAX_BATCH`，超出按 500 排队）。批次进度条显示 `进度 完成/总数 · 成功 · 失败 · 剩余`，超过 60 条只渲染「运行中前后各 30 条」窗口，其余折叠，避免几百条 DOM 拖慢刷新。任务快照走 `GET /api/tasks?ids=a,b,c` 一次取回，不再逐个打 `/api/task`。
 
@@ -699,6 +702,7 @@ PY
 | `cached_tokens` | 缓存命中量，兼容三种写法：`prompt_tokens_details.cached_tokens`（OpenAI）、`prompt_cache_hit_tokens`（DeepSeek）、`cache_read_input_tokens`（Anthropic） |
 | `key` | 这次用的号池 key（掩码） |
 | `err` | 失败原因（`pool exhausted` / `invalid gateway token` / 上游报错） |
+| `rid` | 请求 id，和响应头 `X-Request-Id` 一致 —— 用它调 `/admin/diag/request?rid=` 查单条 |
 
 **缓存命中率** = `cached_tokens / prompt_tokens`，按总量和按模型各算一份。
 
@@ -706,7 +710,7 @@ PY
 
 被对外 key 挡掉的 401 也会记录，方便查客户端配错。
 
-接口：`GET /api/gateway/requests?n=300`、`/admin/requests`。UI 上分 KPI（请求/成功失败/输入/输出/缓存率）、按模型、按状态码、最近请求（可翻页）。
+接口：`GET /api/gateway/requests?n=300`、`/admin/requests`；统计 / 报错调试走 `/admin/diag/*`（见下节）。UI 上分 KPI（请求/成功失败/输入/输出/缓存率）、按模型、按状态码、最近请求（可翻页）。
 
 ### 缓存字段归一化（下游显示缓存为 0 的原因）
 
@@ -920,6 +924,104 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 - `release()` 改 `notify(1)` —— 一个空位只可能被一个等待者拿走；
 - 等待改成 `cond.wait(min(0.5, left))`，带上限当保险，万一通知丢了也能自己醒过来，不会睡死；
 - 冷却 / 重载池子仍然用 `notify_all()`（那时候可能一次放出很多把 key）。
+
+## AI 诊断面：`/admin/diag/*`
+
+这一组接口是给**调用方不是人**准备的：脚本、agent、另一个模型。它们拿到一个 5xx 之后没法「看一眼监控页」，只能靠猜 —— 所以这里把「现在什么状况、这类错误多少、哪把 key 在拖后腿」做成了可以直接问的接口。
+
+设计上的三条约束：
+
+- **全挂在 `/admin/*` 下** —— 能读到 key 掩码、出口、策略，不能裸奔（鉴权规则同 `ADMIN_TOKEN` / 对外 key）；
+- **只读**。唯一例外是 `selftest?probe=1`，它真打一次上游（占一次 key 配额，且**不会**顺手冷却那把 key）；
+- **每个响应都带 `next`**，告诉 AI 下一步该调什么，不用猜。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /admin/diag` | 总览：`verdict`（healthy/degraded/error）+ `problems` + 最近 15m/1h 流量 + 号池 + `next` |
+| `GET /admin/diag/stats` | 统计：请求数/成功率/延迟分位(p50 p90 p95 p99 max)/token/缓存率，可按维度分组 + 时间分桶 + 最慢 5 条 |
+| `GET /admin/diag/errors` | 报错：按 `kind` 分类、按消息归并（次数/首末时间/样本 rid）、原始行 |
+| `GET /admin/diag/request?rid=` | 按 `rid` 查单条请求全过程 |
+| `GET /admin/diag/bad-bodies` | 上游 serde 400 时落盘的请求体样本（`DEBUG_BODY=1` 才有） |
+| `GET /admin/diag/selftest` | 自检：号池 / keys.json 一致性 / 策略可写 / 上游连通 / 对外 key / 连接池 / 日志 / 线程 |
+| `GET /admin/diag/help` | 机器可读的接口清单（AI 靠它发现有什么可用） |
+
+参数（GET 查询串和 POST JSON body 两套都收）：`window`（`5m`/`15m`/`1h`/`6h`/`24h`/`7d`/`all`）、`group`（`model`/`status`/`path`/`key`/`hour`/`none`）、`buckets`、`top`、`kind`、`status`、`model`、`rid`、`limit`、`scope`。
+
+```bash
+TOK=sk-tr-xxxx
+curl -s "http://127.0.0.1:8090/admin/diag" -H "Authorization: Bearer $TOK"
+curl -s "http://127.0.0.1:8090/admin/diag/errors?window=1h" -H "Authorization: Bearer $TOK"
+curl -s "http://127.0.0.1:8090/admin/diag/stats?window=1h&group=key" -H "Authorization: Bearer $TOK"
+curl -s "http://127.0.0.1:8090/admin/diag/selftest?probe=1" -H "Authorization: Bearer $TOK"
+```
+
+### `rid`：把下游看到的错误和日志对上
+
+每个 `/v1` 请求都有短 id：
+
+- 响应头 `X-Request-Id`；
+- 错误体里 `error.request_id` + `error.lookup`（直接给出查询路径）；
+- 请求日志里多一个 `rid` 字段。
+
+下游自己带了 `X-Request-Id` 就沿用它的（端到端串起来）；格式不合法才自己生成。
+
+```
+$ curl -s -D- http://127.0.0.1:8090/v1/chat/completions -H "Authorization: Bearer $TOK" ...
+X-Request-Id: r6f3a1b2c9d4e
+
+$ curl -s "http://127.0.0.1:8090/admin/diag/request?rid=r6f3a1b2c9d4e" -H "Authorization: Bearer $TOK"
+{"ok":true,"source":"memory","request":{...,"kind":"upstream_auth"},"hint":"上游不认这批 key：401=失效，403=出口 IP 不在白名单"}
+```
+
+### 报错分类（`kind`）
+
+| kind | 含义 | 该动哪里 |
+|---|---|---|
+| `downstream_auth` | 下游 token 不对 | 用「对外 key」，不是上游 key |
+| `client_gone` | 下游自己断开（499） | 网关侧无需动作 |
+| `policy` | 被 `free_only` 模型白名单挡掉 | `/admin/policy` |
+| `pool` | 号池无可用 key | `selftest` 的 `pool` / `keys_file` |
+| `quota` | 上游额度用尽 | 换 key 或等额度 |
+| `upstream_auth` | 上游 401/403 | 401=key 失效，403=出口 IP 不在白名单 |
+| `timeout` | 上游生成卡住 / 太慢 | 看 p99，必要时调 `UPSTREAM_DEADLINE` |
+| `network` | 到上游的 TCP/TLS 故障 | `PROXY` / DNS / 出口 |
+| `rate_limit` | 上游 429 | 短冷却换 key 重试 |
+| `shape` | 请求体形状上游不认 | `DEBUG_BODY=1` 再看 `bad-bodies` |
+| `server` | 网关自身异常 | 容器日志里的 traceback |
+
+### 统计口径
+
+- **默认 `scope=v1`，只统计 `/v1/*`**。管理面的失败（`/admin/*` 的 401、`/admin/diag` 自己被拒）也落在同一份 `requests.jsonl` 里，混进成功率会让人以为对外接口挂了 —— 那些是鉴权失败，不是流量失败。`scope=all` 才全看。
+- 大窗口靠**回读日志尾部**（`DIAG_SCAN_LINES`，默认 20000 行），不把 `requests.jsonl` 整个吃进内存；解析结果按 `size+mtime` 缓存 `DIAG_CACHE_TTL` 秒，AI 连点几次不会把磁盘扫穿。响应里的 `log.cut=true` 表示「更早的数据没算进去」。
+
+```json
+{"totals":{"requests":9,"ok":2,"failed":7,"success_rate":22.2,
+           "p50":0.5,"p90":12.0,"p95":62.0,"p99":62.0,"max":62.0},
+ "tokens":{"prompt_tokens":300,"completion_tokens":130,"cached_tokens":10,"cache_rate":3.3},
+ "by_kind":{"upstream_auth":2,"timeout":1,"pool":1,...},
+ "timeline":[{"at":"14:00","requests":5,"ok":1,"failed":4,"p50":0.2},...],
+ "hints":["成功率 22.2%：先看 /admin/diag/errors?window=1h 里的 by_kind"],
+ "next":[{"call":"GET /admin/diag/errors?window=1h","why":"按分类看失败到底出在哪一层"}]}
+```
+
+**常开，没有开关。** 关掉它的唯一结果是「出问题时没人查得到」，而那正是最需要它的时候。回归测试 `gateway/test_diag.py`（25 项）。
+
+### 连接说明：`GET /ai.md`
+
+给 agent 的入口**由服务端直接吐**，不落文件、不用生成：
+
+```bash
+curl -s http://78.142.217.220:8090/ai.md          # 地址 + 密钥 + 全部接口 + 排错流程
+```
+
+网页里也有：**「AI 接入」tab**（在「OpenAI 接口」右边）直接把这份文档排版出来，带一键复制。
+
+- 内容**实时拼**：改了 key、改了策略、换了地址，文档自动跟着变，不存在「文档过期」；
+- 地址**按请求的 `Host` 头自适应**：从 `127.0.0.1:8090` 拉就写本机地址，从公网拉就写公网地址。要钉死就设 `PUBLIC_BASE`；
+- 里面有**明文密钥**（`gateway/gateway_tokens.json` 里的第一个），所以它是个公开路径 —— 和 `/health` 一样不需要鉴权，agent 拉一次就能直接开始干活；
+- 同一份内容也在 `/admin/diag/connect.md`（这个走鉴权）；别名 `/connect.md`。
+
+整份文档的结构：一、最小可用（地址/密钥/base_url/两行验证）→ 二、这网关能干什么 → 三、OpenAI 兼容接口 → 四、7 个诊断接口（带参数表和响应样例）→ 五、报错分类表 → 六、排错流程 → 七、响应约定 → 八、**可以直接粘给 agent 的系统提示词**。
 
 ## key 有效期、白名单与自动续期
 

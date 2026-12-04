@@ -296,6 +296,15 @@ def _check_shape(path, body):
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    # 真实上游（tokenrouter / OpenAI）都会带自己的 request id。网关必须把它丢掉、
+    # 换成自己的 X-Request-Id，否则下游会拿到重复头，取第一个就把网关的 rid 弄丢了 ——
+    # 而「拿 rid 回来查」正是 /admin/diag 的入口。这里故意带一个，用来验这条规则。
+    UPSTREAM_RID = "upstream-rid-must-be-stripped"
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self.send_header("X-Request-Id", self.UPSTREAM_RID)
+
     def log_message(self, *a):
         pass
 

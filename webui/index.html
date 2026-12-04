@@ -125,6 +125,29 @@
   .pager button.mini{padding:2px 9px}
   tr.off td{opacity:.5}
   tr.off td:last-child{opacity:1}
+
+  /* AI 接入：/ai.md 渲染出来的文档 */
+  .mddoc{font-size:13px;line-height:1.75;color:#c9d6e8;word-break:break-word}
+  .mddoc h1{font-size:20px;margin:0 0 12px;color:var(--txt)}
+  .mddoc h2{font-size:15.5px;margin:26px 0 10px;padding-top:14px;border-top:1px solid var(--line);color:var(--txt)}
+  .mddoc h2:first-child{border-top:0;padding-top:0;margin-top:0}
+  .mddoc h3{font-size:13.5px;margin:20px 0 8px;color:var(--txt)}
+  .mddoc h4{font-size:13px;margin:16px 0 6px;color:var(--txt)}
+  .mddoc p{margin:8px 0}
+  .mddoc ul,.mddoc ol{margin:8px 0;padding-left:22px}
+  .mddoc li{margin:3px 0}
+  .mddoc hr{border:0;border-top:1px dashed var(--line);margin:20px 0}
+  .mddoc blockquote{margin:10px 0;padding:8px 12px;border-left:3px solid #2a3a52;
+                    background:#0d1420;border-radius:0 8px 8px 0;color:var(--dim);font-size:12.5px}
+  .mddoc code{font:12px ui-monospace,Consolas,monospace;color:#7ee787;
+              background:#0b1220;border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+  .mddoc pre code{background:none;border:0;padding:0;color:#9fb3cc}
+  .mddoc pre{margin:10px 0}
+  .mddoc .mdtable{overflow:auto;margin:10px 0}
+  .mddoc table{font-size:12.5px}
+  .mddoc th,.mddoc td{padding:7px 8px;vertical-align:top}
+  .mddoc a{color:#6cb6ff;text-decoration:none}
+  .mddoc a:hover{text-decoration:underline}
 </style>
 </head>
 <body>
@@ -156,6 +179,7 @@
     <button data-tab="stats">账号统计<span class="cnt" id="tabStatCnt"></span></button>
     <button data-tab="keys">已生成密钥<span class="cnt" id="tabKeyCnt"></span></button>
     <button data-tab="api">OpenAI 接口</button>
+    <button data-tab="ai">AI 接入</button>
   </nav>
 
   <!-- ============================================================ 注册 -->
@@ -446,6 +470,39 @@
       <div id="poolWrap" class="muted">加载中…</div>
     </section>
   </div>
+
+  <!-- ============================ AI 接入 ============================ -->
+  <div class="tabpage" id="page-ai" hidden>
+    <section class="card">
+      <div class="flexhead">
+        <h2>AI 接入说明</h2>
+        <div class="actions" style="margin:0">
+          <button id="aiCopyAll" class="mini">复制全文</button>
+          <button id="aiCopyPrompt" class="ghost mini">复制系统提示词</button>
+          <button id="aiToggleRaw" class="ghost mini">看原文</button>
+          <button id="refreshAi" class="ghost mini">刷新</button>
+        </div>
+      </div>
+      <div class="keybox">
+        <div class="keyline">
+          <span class="badge ok">连接地址</span>
+          <code class="key" id="aiUrl">—</code>
+          <button class="ghost mini" onclick="copyText(document.getElementById('aiUrl').textContent)">复制</button>
+          <a class="ghost mini" id="aiOpen" href="/ai.md" target="_blank" rel="noopener"
+             style="text-decoration:none;padding:4px 10px;border-radius:8px;border:1px solid var(--line)">新窗口打开</a>
+        </div>
+        <div class="hint" id="aiHint">—</div>
+      </div>
+      <div class="hint" style="margin-top:10px">
+        这份文档由网关实时生成（<code>GET /ai.md</code>），地址和密钥都是当前真实值 ——
+        换了 key、改了模型策略会自动跟着变。整份丢给 agent，它就知道怎么调模型、出错了怎么自己查。
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div id="aiDoc" class="mddoc"><span class="muted">读取中…</span></div>
+    </section>
+  </div>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -596,7 +653,8 @@ function kpi(k, v, s, cls) {
 }
 
 /* ------------------------------------------------------------ tabs */
-const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi };
+const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi,
+                      ai: loadAiDoc };
 function showTab(name) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tabpage").forEach((p) => (p.hidden = p.id !== "page-" + name));
@@ -611,6 +669,178 @@ function activeTab() {
   const b = document.querySelector("#tabs button.on");
   return b ? b.dataset.tab : "reg";
 }
+
+/* ------------------------------------------------------------ AI 接入（/ai.md） */
+/* 这份文档由网关实时生成，这里只是把它排版出来。不做「生成一份 md 存起来」——
+   存下来的那份一定会跟当前 key / 策略对不上。 */
+let AI_MD = "";
+let AI_RAW = false;
+
+function mdInline(s) {
+  let t = escapeHtml(String(s == null ? "" : s));
+  t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return t;
+}
+
+/* 够用的 Markdown → HTML：围栏代码 / 表格 / 标题 / 列表 / 引用 / 分隔线 / 段落。
+   不引第三方库：离线可用，也不给这个页面加一份 CDN 依赖。 */
+function mdToHtml(src) {
+  const lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let i = 0, list = null;
+
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const cells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  const isTableSep = (row) => /^\s*\|?[\s:-]*\|[\s:|-]*$/.test(row || "") && (row || "").includes("-");
+
+  while (i < lines.length) {
+    const ln = lines[i];
+
+    // 围栏代码
+    if (/^```/.test(ln.trim())) {
+      closeList();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) { buf.push(lines[i]); i++; }
+      i++;
+      out.push(`<pre><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // 表格：当前行是表头，下一行是 |---|---|
+    if (ln.includes("|") && isTableSep(lines[i + 1])) {
+      closeList();
+      const head = cells(ln);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+        rows.push(cells(lines[i]));
+        i++;
+      }
+      out.push('<div class="mdtable"><table><thead><tr>' +
+        head.map((c) => `<th>${mdInline(c)}</th>`).join("") + "</tr></thead><tbody>" +
+        rows.map((r) => "<tr>" + head.map((_, ci) => `<td>${mdInline(r[ci] || "")}</td>`).join("") + "</tr>").join("") +
+        "</tbody></table></div>");
+      continue;
+    }
+
+    // 标题
+    const h = ln.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lv = Math.min(6, h[1].length);
+      out.push(`<h${lv}>${mdInline(h[2])}</h${lv}>`);
+      i++;
+      continue;
+    }
+
+    // 分隔线
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(ln)) { closeList(); out.push("<hr>"); i++; continue; }
+
+    // 引用
+    if (/^\s*>\s?/.test(ln)) {
+      closeList();
+      const buf = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        buf.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      out.push(`<blockquote>${buf.map(mdInline).join("<br>")}</blockquote>`);
+      continue;
+    }
+
+    // 列表
+    const ul = ln.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = ln.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const type = ul ? "ul" : "ol";
+      if (list !== type) { closeList(); out.push(`<${type}>`); list = type; }
+      // 续行：缩进、不是新的列表项、也不是别的块级元素 —— 并进同一条 li。
+      // 不处理的话「1. xxx\n   yyy」会变成 <li>1</li> + <p>yyy</p>，序号全散。
+      let text = (ul || ol)[1];
+      i++;
+      while (i < lines.length) {
+        const nx = lines[i];
+        if (nx.trim() === "") break;
+        if (/^\s*[-*+]\s+/.test(nx) || /^\s*\d+[.)]\s+/.test(nx)) break;
+        if (!/^\s+\S/.test(nx)) break;
+        if (/^```/.test(nx.trim()) || /^#{1,6}\s/.test(nx) || /^\s*>\s?/.test(nx)) break;
+        text += " " + nx.trim();
+        i++;
+      }
+      out.push(`<li>${mdInline(text)}</li>`);
+      continue;
+    }
+
+    // 空行
+    if (ln.trim() === "") { closeList(); i++; continue; }
+
+    // 段落：把连续的普通行并成一段
+    closeList();
+    const buf = [];
+    while (i < lines.length && lines[i].trim() !== "" &&
+           !/^```/.test(lines[i].trim()) && !/^#{1,6}\s/.test(lines[i]) &&
+           !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+[.)]\s/.test(lines[i]) &&
+           !/^\s*>\s?/.test(lines[i]) && !/^\s*(-{3,}|\*{3,})\s*$/.test(lines[i])) {
+      buf.push(lines[i]);
+      i++;
+    }
+    if (buf.length) out.push(`<p>${mdInline(buf.join(" "))}</p>`);
+  }
+  closeList();
+  return out.join("\n");
+}
+
+function renderAiDoc() {
+  const box = $("#aiDoc");
+  if (!box) return;
+  if (!AI_MD) { box.innerHTML = '<span class="muted">还没读到内容</span>'; return; }
+  box.innerHTML = AI_RAW
+    ? `<pre><code>${escapeHtml(AI_MD)}</code></pre>`
+    : mdToHtml(AI_MD);
+  $("#aiToggleRaw").textContent = AI_RAW ? "看排版" : "看原文";
+}
+
+async function loadAiDoc() {
+  const url = location.origin + "/ai.md";
+  $("#aiUrl").textContent = url;
+  $("#aiOpen").href = "/ai.md";
+  try {
+    const r = await fetch("/ai.md", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    AI_MD = await r.text();
+    AI_RAW = false;
+    renderAiDoc();
+    const keyLine = (AI_MD.split("\n").find((l) => l.startsWith("| 密钥")) || "").match(/`([^`]*)`/);
+    $("#aiHint").innerHTML =
+      `共 <b>${AI_MD.length}</b> 字符 · <code>${escapeHtml(r.headers.get("Content-Type") || "")}</code>` +
+      (keyLine ? ` · 当前密钥 <code>${escapeHtml(keyLine[1])}</code>` : "") +
+      ` · 由服务端实时生成`;
+  } catch (e) {
+    $("#aiDoc").innerHTML = `<span class="muted">读取 /ai.md 失败：${escapeHtml(e.message)}</span>`;
+    $("#aiHint").textContent = "读取失败 —— 确认网关进程在跑（GET /ai.md）";
+  }
+}
+
+/* 从文档里抠出「八、系统提示词」那段围栏代码，单独给一个复制按钮 */
+function aiPromptBlock() {
+  const m = AI_MD.match(/##\s*八、系统提示词[\s\S]*?```text\n([\s\S]*?)```/);
+  if (m) return m[1];
+  const any = AI_MD.match(/```text\n([\s\S]*?)```/);
+  return any ? any[1] : AI_MD;
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("button");
+  if (!b) return;
+  if (b.id === "refreshAi") return loadAiDoc();
+  if (b.id === "aiCopyAll") return copyText(AI_MD);
+  if (b.id === "aiCopyPrompt") return copyText(aiPromptBlock());
+  if (b.id === "aiToggleRaw") { AI_RAW = !AI_RAW; return renderAiDoc(); }
+});
+
 
 /* ------------------------------------------------------------ 注册流程 */
 function renderSteps(steps) {

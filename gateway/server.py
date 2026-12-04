@@ -24,6 +24,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -63,6 +64,16 @@ LISTEN_BACKLOG = int(os.environ.get("LISTEN_BACKLOG", "256"))
 UPSTREAM_KEEPALIVE = int(os.environ.get("UPSTREAM_KEEPALIVE", "1"))
 CONN_POOL_MAX = int(os.environ.get("CONN_POOL_MAX", "128"))   # 每个上游最多闲置几条
 CONN_IDLE_TTL = float(os.environ.get("CONN_IDLE_TTL", "60"))  # 闲置多久就丢掉
+# AI 诊断面（/admin/diag/*）：给脚本 / agent / 另一个模型自己查统计和报错用的。
+# 常开，没有开关 —— 关掉它的唯一结果是「出问题时没人查得到」，而那正是最需要它的时候。
+# 全部走 /admin 鉴权、只读；唯一会真打上游的是 /admin/diag/selftest?probe=1。
+# 面向 AI 的连接说明：GET /ai.md —— 服务端实时拼，不落文件
+DIAG_SCAN_LINES = int(os.environ.get("DIAG_SCAN_LINES", "20000"))  # 统计最多回看日志几行
+DIAG_CACHE_TTL = float(os.environ.get("DIAG_CACHE_TTL", "3"))      # 解析结果复用几秒
+# /ai.md 里写的对外地址。留空 = 按请求的 Host 头自己拼（本地和公网各自动对）。
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").strip().rstrip("/")
+
+
 def _dir_writable(d):
     """目录能不能新建文件（只判写，不判读）。"""
     try:
@@ -130,6 +141,10 @@ IP_COOLDOWN_MARKERS = ("ip_not_allowed", "ip not allowed", "forbidden")
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
+# 转发上游响应时还要额外丢掉的头。x-request-id：那是上游自己的 id，我们每个请求
+# 都会发自己的 X-Request-Id（跟请求日志里的 rid 是同一个），两个一起发下游会拿到重复头，
+# 取第一个的话我们的 rid 就丢了 —— 而那正是「拿 id 回来查」这个功能的根。
+STRIP_HEADERS = HOP_HEADERS | {"x-request-id"}
 
 
 def log(*a):
@@ -2678,6 +2693,1151 @@ load_policy()
 _REQ_HISTORY = REQLOG.load_history()
 
 
+# -------------------------------------------------------------- AI 诊断面
+# 这一块是给「调用方不是人」准备的：脚本、agent、另一个模型。它们拿到一个错误
+# 之后要能自己问清三件事，而不是去 grep 日志或者反编译响应体：
+#
+#   1) 现在什么状况              GET /admin/diag
+#   2) 这类错误多少、从何时开始   GET /admin/diag/errors?window=1h
+#   3) 哪把 key / 哪个模型拖后腿  GET /admin/diag/stats?group=key
+#
+# 设计约束：
+#   · 全部挂在 /admin/* 下 —— 能读到 key 掩码、出口、策略，不能裸奔；
+#   · 只读。唯一例外是 selftest?probe=1，它真打一次上游（占一次 key 配额）；
+#   · 每个响应都带 verdict / problems / next，AI 不用猜下一步该问什么；
+#   · 大窗口靠「回读日志尾部 + 按 size/mtime 缓存」，不把 requests.jsonl 吃进内存。
+_RID_RE = re.compile(r"^[A-Za-z0-9._:-]{4,64}$")
+_WIN_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([smhd]?)$")
+_WIN_UNIT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_DIAG_TAIL_MAX_BYTES = 128 * 1024 * 1024
+_DIAG_CACHE = {"sig": None, "at": 0.0, "rows": [], "scanned": 0,
+               "cut": False, "bad_lines": 0, "cached": False}
+_DIAG_CACHE_LOCK = threading.Lock()
+
+
+def _fmt(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except Exception:
+        return ""
+
+
+def _as_int(v, default, lo, hi):
+    try:
+        n = int(float(v))
+    except Exception:
+        return default
+    return max(lo, min(hi, n))
+
+
+def _tail_text_lines(path, max_lines, max_bytes=_DIAG_TAIL_MAX_BYTES):
+    """从文件尾部往回读，最多 max_lines 行，返回 (lines, cut)。
+
+    不用 readlines()：requests.jsonl 是只追加的，跑几周就是几十万行，
+    AI 每问一次统计就把整个文件读进内存，几次之后进程会被自己的诊断接口拖垮。
+    """
+    max_lines = max(1, int(max_lines))
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            pos, data = size, b""
+            while pos > 0 and (size - pos) < max_bytes:
+                step = min(1 << 20, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + data
+                if data.count(b"\n") > max_lines + 1:
+                    break
+    except Exception:
+        return [], False
+    cut = pos > 0
+    lines = data.split(b"\n")
+    if cut:
+        lines = lines[1:]          # 第一行是从中间切开的，丢掉
+    lines = [ln for ln in lines if ln.strip()]
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+        cut = True
+    return lines, cut
+
+
+def diag_records(force=False):
+    """解析请求日志尾部并缓存（按 size + mtime）。"""
+    empty = {"rows": [], "scanned": 0, "cut": False, "bad_lines": 0,
+             "at": time.time(), "cached": False, "sig": None}
+    try:
+        st = os.stat(REQ_FILE)
+        sig = (st.st_size, st.st_mtime_ns)
+    except Exception:
+        return dict(empty, error=f"读不到 {REQ_FILE}")
+    if not force:
+        with _DIAG_CACHE_LOCK:
+            c = _DIAG_CACHE
+            if c["sig"] == sig and (time.time() - c["at"]) < DIAG_CACHE_TTL:
+                return dict(c, cached=True)
+    lines, cut = _tail_text_lines(REQ_FILE, DIAG_SCAN_LINES)
+    rows, bad = [], 0
+    for ln in lines:
+        try:
+            r = json.loads(ln.decode("utf-8", "replace"))
+        except Exception:
+            bad += 1
+            continue
+        if isinstance(r, dict):
+            rows.append(r)
+        else:
+            bad += 1
+    out = {"rows": rows, "scanned": len(lines), "cut": cut, "bad_lines": bad,
+           "at": time.time(), "cached": False, "sig": sig}
+    with _DIAG_CACHE_LOCK:
+        _DIAG_CACHE.clear()
+        _DIAG_CACHE.update(out)
+    return dict(out)
+
+
+def _parse_window(w, default="1h"):
+    """'15m' / '2h' / '1d' / 'all' / 纯秒数 → (秒 or None, 原文)。"""
+    s = str(w or default).strip().lower()
+    if s in ("all", "0", "-1", "inf"):
+        return None, "all"
+    m = _WIN_RE.match(s)
+    if not m:
+        return 3600.0, default
+    return float(m.group(1)) * _WIN_UNIT.get(m.group(2), 1), s
+
+
+def _diag_window_rows(rows, secs, until=None):
+    """按窗口过滤。secs=None（window=all）时 since 取最早那条，而不是 1970。
+
+    取 1970 的话时间线分桶会把所有数据压进最后一个桶（跨度 56 年 / 12 桶），
+    图上看着像「全都在最后 5 分钟」，是错的。
+    """
+    until = time.time() if until is None else float(until)
+    out = []
+    for r in rows:
+        try:
+            ts = float(r.get("ts") or 0)
+        except Exception:
+            continue
+        if ts <= 0 or ts > until + 2:
+            continue
+        out.append((ts, r))
+    if secs is None:
+        since = min((ts for ts, _ in out), default=until - 3600)
+        return [r for _, r in out], since, until
+    since = until - float(secs)
+    return [r for ts, r in out if ts >= since], since, until
+
+
+def _pct(vals, q):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    i = int(round((len(s) - 1) * q))
+    return round(s[max(0, min(len(s) - 1, i))], 3)
+
+
+def _diag_scope(rows, scope):
+    """默认只统计 /v1/* 的真实调用。
+
+    管理面的失败（/admin/* 的 401、/admin/diag 自己被拒）也落在同一份
+    requests.jsonl 里，混进「成功率」会让人以为对外接口挂了 —— 那些是鉴权失败，
+    不是流量失败。scope=all 才全看。
+    """
+    if str(scope or "v1").strip().lower() in ("all", "*", "any", "0"):
+        return rows, "all"
+    return [r for r in rows if str(r.get("path") or "").startswith("/v1")], "v1"
+
+
+# 报错分类：让 AI 一眼看出「该查密钥、还是该查网络、还是该改请求体」。
+# 顺序有意义 —— 越具体的规则越靠前。
+_KIND_RULES = (
+    ("downstream_auth", ("invalid gateway token", "admin auth required",
+                         "admin token required")),
+    ("client_gone",     ("client disconnected",)),
+    ("policy",          ("model_not_allowed", "free only")),
+    ("pool",            ("pool exhausted", "号池为空", "均在冷却")),
+    ("quota",           ("insufficient_user_quota", "insufficient quota", "quota",
+                         "balance", "余额")),
+    ("timeout",         ("timed out", "timeout", "超时", "deadline", "time out")),
+    ("upstream_auth",   ("unauthorized", "forbidden", "invalid token", "invalid api key",
+                         "api key is not", "ip_not_allowed", "not allowed from")),
+    ("rate_limit",      ("rate limit", "too many requests", "rate_limit")),
+    ("network",         ("ssleof", "ssl", "connection reset", "connection refused",
+                         "connection aborted", "eof", "getaddrinfo", "name or service",
+                         "tunnel", "proxy", "remote end closed", "broken pipe",
+                         "network is unreachable")),
+    ("shape",           ("serde", "deserialize", "missing field", "unknown field",
+                         "invalid_request_error", "invalid request")),
+)
+_KIND_BY_STATUS = {400: "shape", 422: "shape", 401: "downstream_auth", 403: "policy",
+                   429: "rate_limit", 499: "client_gone", 502: "network",
+                   503: "upstream_auth", 504: "timeout"}
+_KIND_HINT = {
+    "downstream_auth": "下游网关 token 不对：Authorization 要用「对外 key」，不是上游 key",
+    "client_gone":     "下游自己断开了（Ctrl-C / 客户端超时），网关侧无需动作",
+    "policy":          "被模型策略挡掉：free_only 只放行 pattern 命中的模型，看 /admin/policy",
+    "pool":            "号池没有可用 key：看 /admin/diag/selftest 的 pool / keys_file 两项",
+    "quota":           "上游账号额度用尽：换 key，或等额度恢复",
+    "upstream_auth":   "上游不认这批 key：401=失效，403=出口 IP 不在白名单",
+    "timeout":         "上游生成卡住或太慢：看 p99，必要时提高 UPSTREAM_DEADLINE",
+    "network":         "本机到上游的网络/代理故障：SSL EOF、连接重置、隧道断",
+    "rate_limit":      "上游限流：短冷却后换 key 重试即可",
+    "shape":           "请求体形状上游不认：开 DEBUG_BODY=1 再看 /admin/diag/bad-bodies",
+    "server":          "网关自身异常：看容器日志里的 traceback",
+    "unknown":         "未归类，看 rows 里的 err 原文",
+}
+
+
+def _diag_kind(rec):
+    err = str(rec.get("err") or "").lower()
+    if err:
+        for kind, keys in _KIND_RULES:
+            if any(k in err for k in keys):
+                return kind
+    try:
+        st = int(rec.get("status") or 0)
+    except Exception:
+        st = 0
+    if st >= 500:
+        return _KIND_BY_STATUS.get(st, "server")
+    if rec.get("ok"):
+        return "ok"
+    return _KIND_BY_STATUS.get(st, "unknown")
+
+
+# 归并同类报错时把变化的部分抹掉：上游的错误消息里带 request id、key 掩码、耗时，
+# 原样分组会变成「每条都是一个新错误」。
+_NORM_SUBS = (
+    (re.compile(r"\(?\s*request id[:=]\s*\S*\)?", re.I), "(request id=*)"),
+    # 只认 mask_token 的产物（8 字符 + … + 4 字符）。以前写的是「5~任意位 + [.…] + 3~5 位」，
+    # 会把 "Forbidden. Please" 这种正常句子也吃掉变成 "<key> check"。
+    (re.compile(r"[0-9A-Za-z]{8}\u2026[0-9A-Za-z]{4}"), "<key>"),
+    (re.compile(r"[A-Za-z0-9]{16,}"), "<tok>"),
+    (re.compile(r"\d+"), "N"),
+    (re.compile(r"\s+"), " "),
+)
+
+
+def _diag_norm_msg(s):
+    out = str(s or "").strip()
+    for pat, rep in _NORM_SUBS:
+        out = pat.sub(rep, out)
+    return out[:160]
+
+
+def _diag_row(r):
+    d = {k: r.get(k) for k in ("rid", "at", "ts", "path", "model", "status", "ok",
+                               "stream", "seconds", "prompt_tokens", "completion_tokens",
+                               "total_tokens", "cached_tokens", "has_usage", "key", "err")}
+    d["kind"] = _diag_kind(r)
+    return d
+
+
+def _diag_count(rows, fn, top=30):
+    c = collections.Counter()
+    for r in rows:
+        c[fn(r)] += 1
+    return dict(c.most_common(top))
+
+
+def _diag_bucket(rows, since, until, buckets):
+    buckets = _as_int(buckets, 12, 1, 60)
+    span = max(1e-6, until - since)
+    width = span / buckets
+    out = [{"t": int(since + i * width),
+            "at": time.strftime("%m-%d %H:%M", time.localtime(since + i * width)),
+            "requests": 0, "ok": 0, "failed": 0, "_secs": []} for i in range(buckets)]
+    for r in rows:
+        try:
+            ts = float(r.get("ts") or 0)
+        except Exception:
+            continue
+        i = max(0, min(buckets - 1, int((ts - since) / width)))
+        b = out[i]
+        b["requests"] += 1
+        b["ok" if r.get("ok") else "failed"] += 1
+        b["_secs"].append(float(r.get("seconds") or 0))
+    for b in out:
+        b["p50"] = _pct(b.pop("_secs"), 0.5)
+    return out
+
+
+def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path="",
+               scope="v1"):
+    """按时间窗口统计：请求量、成功率、延迟分位、token、缓存率、分组、时间线。"""
+    secs, wlabel = _parse_window(window, "1h")
+    src = diag_records()
+    rows, since, until = _diag_window_rows(src["rows"], secs)
+    rows, scope_used = _diag_scope(rows, scope)
+    if model:
+        rows = [r for r in rows if (r.get("model") or "") == model]
+    if path:
+        rows = [r for r in rows if str(r.get("path") or "").startswith(path)]
+    n = len(rows)
+    ok = sum(1 for r in rows if r.get("ok"))
+    sl = [float(r.get("seconds") or 0) for r in rows]
+    toks = {f: sum(int(r.get(f) or 0) for r in rows) for f in USAGE_FIELDS}
+    totals = {
+        "requests": n, "ok": ok, "failed": n - ok,
+        "success_rate": round(ok * 100.0 / n, 1) if n else 0.0,
+        "stream": sum(1 for r in rows if r.get("stream")),
+        "no_usage": sum(1 for r in rows if not r.get("has_usage")),
+        "seconds": round(sum(sl), 2),
+        "avg_seconds": round(sum(sl) / n, 3) if n else 0.0,
+        "p50": _pct(sl, 0.5), "p90": _pct(sl, 0.9), "p95": _pct(sl, 0.95),
+        "p99": _pct(sl, 0.99), "max": round(max(sl), 3) if sl else 0.0,
+    }
+    tokens = dict(toks)
+    tokens["cache_rate"] = (round(tokens["cached_tokens"] * 100.0 / tokens["prompt_tokens"], 1)
+                            if tokens["prompt_tokens"] else 0.0)
+
+    gk = str(group or "model").lower()
+    groups = []
+    if gk != "none":
+        if gk == "hour":
+            keyfn = lambda r: time.strftime("%Y-%m-%d %H:00",
+                                            time.localtime(float(r.get("ts") or 0)))
+        elif gk == "status":
+            keyfn = lambda r: str(r.get("status") or "-")
+        elif gk == "path":
+            keyfn = lambda r: r.get("path") or "-"
+        elif gk == "key":
+            keyfn = lambda r: r.get("key") or "-"
+        else:
+            gk = "model"
+            keyfn = lambda r: r.get("model") or "-"
+        acc = {}
+        for r in rows:
+            k = keyfn(r)
+            a = acc.setdefault(k, {"group": k, "requests": 0, "ok": 0, "failed": 0,
+                                   "_secs": [], "prompt_tokens": 0, "completion_tokens": 0,
+                                   "total_tokens": 0, "cached_tokens": 0, "last_ts": 0.0})
+            a["requests"] += 1
+            a["ok" if r.get("ok") else "failed"] += 1
+            a["_secs"].append(float(r.get("seconds") or 0))
+            for f in USAGE_FIELDS:
+                a[f] += int(r.get(f) or 0)
+            a["last_ts"] = max(a["last_ts"], float(r.get("ts") or 0))
+        for a in acc.values():
+            a["success_rate"] = (round(a["ok"] * 100.0 / a["requests"], 1)
+                                 if a["requests"] else 0.0)
+            a["p50"] = _pct(a.pop("_secs"), 0.5)
+            a["last_at"] = _fmt(a.pop("last_ts")) if a.get("last_ts") else ""
+        groups = sorted(acc.values(), key=lambda x: -x["requests"])[:_as_int(top, 20, 1, 100)]
+
+    slow = sorted(rows, key=lambda r: -float(r.get("seconds") or 0))[:_as_int(top, 20, 1, 100)][:5]
+    slowest = [{"rid": r.get("rid"), "at": r.get("at"), "path": r.get("path"),
+                "model": r.get("model"), "status": r.get("status"),
+                "seconds": r.get("seconds"), "stream": r.get("stream"),
+                "ok": r.get("ok")} for r in slow]
+
+    hints = []
+    if not n:
+        hints.append(f"{wlabel} 内没有匹配的请求：放宽窗口（?window=24h 或 all），"
+                     f"或确认请求确实打到了这个网关")
+    if n and totals["success_rate"] < 90:
+        hints.append(f"成功率 {totals['success_rate']}%：先看 "
+                     f"/admin/diag/errors?window={wlabel} 里的 by_kind")
+    if totals["p99"] >= 60:
+        hints.append(f"p99={totals['p99']}s 偏慢：流式正常 1~3s；非流式是"
+                     f"「上游流式 + 本地拼回」，慢通常来自上游生成长或代理抖动")
+    if n and tokens["prompt_tokens"] >= 1000 and tokens["cache_rate"] < 1.0:
+        hints.append("缓存命中率接近 0：统计里的 cached_tokens 是上游真实命中"
+                     "（故意不跟下发给客户端的数混），短 prompt / 首次请求本来就命中不了；"
+                     "要确认下发口径看 /admin/policy 的 cache_mode"
+                     "（rate=按比例伪造命中，scale=按上游真实命中缩放）")
+    if src.get("cut"):
+        hints.append(f"只回看了最近 {src['scanned']} 行日志"
+                     f"（DIAG_SCAN_LINES={DIAG_SCAN_LINES}），更早的统计不完整")
+    if src.get("bad_lines"):
+        hints.append(f"日志里有 {src['bad_lines']} 行不是合法 JSON（进程被强杀时可能写了半行）")
+
+    return {
+        "ok": True, "window": wlabel, "since": int(since), "until": int(until),
+        "since_at": _fmt(since), "until_at": _fmt(until),
+        "filters": {"model": model or None, "path": path or None, "scope": scope_used},
+        "totals": totals, "tokens": tokens,
+        "by_status": _diag_count(rows, lambda r: str(r.get("status") or "-")),
+        "by_path": _diag_count(rows, lambda r: r.get("path") or "-"),
+        "by_kind": _diag_count(rows, _diag_kind),
+        "group": gk, "by_group": groups,
+        "timeline": _diag_bucket(rows, since, until, buckets),
+        "slowest": slowest,
+        "log": {"file": REQ_FILE, "scanned": src.get("scanned"), "cut": src.get("cut"),
+                "cached": src.get("cached"), "cache_ttl": DIAG_CACHE_TTL,
+                "scan_lines": DIAG_SCAN_LINES},
+        "hints": hints,
+        "next": [
+            {"call": f"GET /admin/diag/errors?window={wlabel}",
+             "why": "按分类看失败到底出在哪一层"},
+            {"call": "GET /admin/diag/stats?window=%s&group=key" % wlabel,
+             "why": "看是不是少数几把 key 在拖后腿"},
+        ],
+    }
+
+
+def diag_errors(window="24h", kind="", status="", model="", rid="", limit=50, scope="v1"):
+    """报错调试：分类 + 按消息归并（含首次/末次时间、样本 rid）+ 原始行。"""
+    secs, wlabel = _parse_window(window, "24h")
+    src = diag_records()
+    rows, since, until = _diag_window_rows(src["rows"], secs)
+    rows, scope_used = _diag_scope(rows, scope)
+    bad = [r for r in rows if not r.get("ok")]
+    by_kind_all = collections.Counter(_diag_kind(r) for r in bad)
+    sel = bad
+    if kind:
+        want = {k.strip() for k in str(kind).split(",") if k.strip()}
+        sel = [r for r in sel if _diag_kind(r) in want]
+    if status:
+        sel = [r for r in sel if str(r.get("status")) == str(status)]
+    if model:
+        sel = [r for r in sel if (r.get("model") or "") == model]
+    if rid:
+        sel = [r for r in sel if r.get("rid") == rid]
+
+    msg = {}
+    for r in sel:
+        key = _diag_norm_msg(r.get("err"))
+        m = msg.get(key)
+        if m is None:
+            m = msg[key] = {"message": key, "count": 0, "first_ts": 0.0, "last_ts": 0.0,
+                            "first_at": "", "last_at": "", "statuses": {}, "kinds": {},
+                            "sample_rid": "", "sample_key": ""}
+        ts = float(r.get("ts") or 0)
+        m["count"] += 1
+        if not m["first_ts"] or ts < m["first_ts"]:
+            m["first_ts"] = ts
+            m["first_at"] = _fmt(ts)
+        if ts >= m["last_ts"]:
+            m["last_ts"] = ts
+            m["last_at"] = _fmt(ts)
+            m["sample_rid"] = r.get("rid") or ""
+            m["sample_key"] = r.get("key") or ""
+        st = str(r.get("status"))
+        m["statuses"][st] = m["statuses"].get(st, 0) + 1
+        kk = _diag_kind(r)
+        m["kinds"][kk] = m["kinds"].get(kk, 0) + 1
+    by_message = sorted(msg.values(), key=lambda x: -x["count"])[:30]
+
+    n = _as_int(limit, 50, 1, 500)
+    out_rows = [_diag_row(r) for r in sel[-n:]][::-1]
+    hints = []
+    for kk, cnt in by_kind_all.most_common(4):
+        if kk != "ok":
+            hints.append(f"{kk} × {cnt}：{_KIND_HINT.get(kk, '')}")
+    if not bad:
+        hints.append(f"{wlabel} 内没有失败请求")
+    if src.get("cut") and len(sel) >= n:
+        hints.append(f"只回看了最近 {src['scanned']} 行日志，更早的失败查不到")
+
+    return {
+        "ok": True, "window": wlabel, "since": int(since), "until": int(until),
+        "since_at": _fmt(since), "until_at": _fmt(until),
+        "requests": len(rows), "failed": len(bad), "matched": len(sel),
+        "failure_rate": round(len(bad) * 100.0 / len(rows), 1) if rows else 0.0,
+        "filters": {"kind": kind or None, "status": status or None,
+                    "model": model or None, "rid": rid or None, "scope": scope_used},
+        "by_kind": dict(by_kind_all.most_common()),
+        "kind_hint": {k: _KIND_HINT.get(k, "") for k in by_kind_all},
+        "by_message": by_message,
+        "rows": out_rows,
+        "log": {"file": REQ_FILE, "scanned": src.get("scanned"), "cut": src.get("cut")},
+        "hints": hints,
+        "next": [
+            {"call": "GET /admin/diag/request?rid=<sample_rid>",
+             "why": "看某一条失败请求的完整记录"},
+            {"call": "GET /admin/diag/stats?window=%s&group=model" % wlabel,
+             "why": "确认是全局失败还是某个模型/路径的失败"},
+            {"call": "GET /admin/diag/selftest",
+             "why": "号池 / 上游连通 / 落盘一次性自检"},
+        ],
+    }
+
+
+def diag_request(rid=""):
+    """按 rid 查单条请求。先查内存最近 500 条（刚失败的那条一定在），再回看日志。"""
+    rid = str(rid or "").strip()
+    if not rid:
+        return {"ok": False, "error": "缺少 rid：/admin/diag/request?rid=<X-Request-Id>",
+                "next": [{"call": "GET /admin/diag/errors?window=1h",
+                          "why": "不知道 rid 就先看最近的失败，rows 里每条都带 rid"}]}
+    with REQLOG.lock:
+        mem = list(REQLOG.rows)
+    for r in reversed(mem):
+        if r.get("rid") == rid:
+            return {"ok": True, "rid": rid, "source": "memory",
+                    "request": _diag_row(r),
+                    "hint": _KIND_HINT.get(_diag_kind(r), "")}
+    src = diag_records()
+    hits = [r for r in src["rows"] if r.get("rid") == rid]
+    if not hits:
+        return {"ok": False, "rid": rid, "error": f"没有 rid={rid} 的记录",
+                "scanned": src.get("scanned"), "cut": src.get("cut"),
+                "hint": f"只回看最近 {DIAG_SCAN_LINES} 行日志；更早的请求查不到了"
+                        f"（要查就调大 DIAG_SCAN_LINES）"}
+    r = hits[-1]
+    return {"ok": True, "rid": rid, "source": "log", "request": _diag_row(r),
+            "hint": _KIND_HINT.get(_diag_kind(r), "")}
+
+
+def diag_bad_bodies(limit=20, full=False):
+    """上游 serde 400 时落盘的请求体样本（DEBUG_BODY=1 才有）。"""
+    lines, cut = _tail_text_lines(BAD_BODY_FILE, _as_int(limit, 20, 1, 200))
+    out = []
+    for ln in lines:
+        try:
+            j = json.loads(ln.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if not isinstance(j, dict):
+            continue
+        body = str(j.get("body") or "")
+        j["body_len"] = len(body)
+        if not full:
+            j["body"] = body[:1200] + ("…" if len(body) > 1200 else "")
+        out.append(j)
+    return {
+        "ok": True, "file": BAD_BODY_FILE, "debug_body": DEBUG_BODY,
+        "count": len(out), "cut": cut, "rows": out[::-1],
+        "hint": "" if DEBUG_BODY else
+                "DEBUG_BODY=0，没在落坏请求体；要抓就设 DEBUG_BODY=1 再复现一次",
+        "next": [{"call": "GET /admin/diag/errors?kind=shape",
+                  "why": "先看形状类报错集中在哪个 path"}],
+    }
+
+
+def _diag_upstream_probe(timeout=10):
+    """真握手一次：TCP +（走代理还要 CONNECT 隧道）+ TLS，验证「到上游这条路通不通」。
+
+    注意必须显式 connect()。make_conn() 只是把连接对象构造出来，真正的 socket
+    是在第一次 request()/connect() 时才建 —— 只调 make_conn 然后 close 的话，
+    这个检查永远是绿的（死端口也绿），那是最糟的一种体检。
+    """
+    parsed = urllib.parse.urlsplit(UPSTREAM)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    t0 = time.time()
+    conn = None
+    try:
+        conn = make_conn(parsed.scheme, host, port, timeout=timeout)
+        conn.connect()
+        ms = int((time.time() - t0) * 1000)
+        return {"ok": True, "host": host, "port": port, "scheme": parsed.scheme,
+                "connect_ms": ms, "proxy": PROXY or "(直连)"}
+    except Exception as e:
+        return {"ok": False, "host": host, "port": port, "scheme": parsed.scheme,
+                "error": f"{type(e).__name__}: {e}", "proxy": PROXY or "(直连)",
+                "hint": "到上游的 TCP/TLS 握手失败：查 PROXY / DNS / 出口网络"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _diag_key_probe(model=""):
+    """真打一次上游（借号池里一把 key）。只报结果，不改任何 key 状态。"""
+    st = None
+    try:
+        st = POOL.acquire(timeout=5)
+    except NoKeyAvailable as e:
+        return ("upstream_probe", False, {"error": str(e)},
+                "号池拿不到 key，探不了上游")
+    t0 = time.time()
+    try:
+        ok, reason, net = probe_key(st, timeout=20)
+        ms = int((time.time() - t0) * 1000)
+        detail = {"key": st.masked, "ms": ms, "model": model or None}
+        if ok:
+            return ("upstream_probe", True, detail, "")
+        detail["error"] = reason
+        return ("upstream_probe", False, detail,
+                "网络/代理层故障，跟 key 无关" if net
+                else "这把 key 被上游拒了（selftest 不会自动冷却它，看 /admin/diag/errors）")
+    finally:
+        POOL.release(st)
+
+
+def diag_selftest(probe=False, model=""):
+    """自检清单：每项都是 ok/detail/hint，AI 直接照着 hint 修。"""
+    checks = []
+
+    def add(name, ok, detail, hint=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail,
+                       "hint": "" if ok else hint})
+
+    st = POOL.stats()
+    add("pool", st["keys"] > 0 and st["available"] > 0,
+        {"keys": st["keys"], "available": st["available"], "cooling": st["cooling"],
+         "inflight": st["inflight"], "limit_per_key": st["limit_per_key"],
+         "total_requests": st["total_requests"], "failed": st["failed"]},
+        "号池为空或全部冷却：POST /admin/reload 重新读 keys.json，"
+        "再看 /health 里的 pool_vs_file")
+
+    ov = _pool_file_overlap()
+    add("keys_file", bool(ov.get("matched")) and not ov.get("stale"),
+        {"file": KEYS_FILE, **ov, "in_file": _count_keys_in_file(KEYS_FILE)},
+        "内存里的 key 和 keys.json 对不上（导入过新 key 但没 reload）：POST /admin/reload")
+
+    ps = policy_storage()
+    add("policy_writable", ps["writable"],
+        {"file": ps["file"], "dir": ps.get("dir"), "reason": ps["reason"],
+         "uid": os.getuid() if hasattr(os, "getuid") else None},
+        "策略落不了盘：目录不存在 / 只读挂载 / 权限不对（Docker 里常见 "
+        "sudo chown -R 10001:10001 ./data）")
+
+    _up = _diag_upstream_probe()
+    add("upstream", _up.get("ok"), _up, _up.get("hint", ""))
+
+    add("tokens", bool(TOKENS),
+        {"count": len(TOKENS), "admin_token_set": bool(ADMIN_TOKEN)},
+        "没有对外 key：POST /admin/tokens 生成一个，否则 /v1/* 全 401")
+
+    add("conn_pool", True, CONNS.stats())
+
+    add("reqlog", REQLOG._dropped == 0,
+        {"rows_in_mem": len(REQLOG.rows), "dropped": REQLOG._dropped,
+         "queue": REQLOG._q.qsize(), "file": REQ_FILE},
+        "落盘队列满了，日志有丢行（只影响审计，不影响聚合统计）")
+
+    add("workers", True, {"threads": threading.active_count(), "max_workers": MAX_WORKERS,
+                          "listen_backlog": LISTEN_BACKLOG})
+
+    if probe:
+        add(*_diag_key_probe(model))
+
+    bad = [c for c in checks if not c["ok"]]
+    return {
+        "ok": not bad,
+        "verdict": "healthy" if not bad else "error",
+        "passed": len(checks) - len(bad), "failed": len(bad),
+        "checks": checks,
+        "hints": [f"{c['name']}: {c['hint']}" for c in bad if c.get("hint")],
+        "next": [{"call": "GET /admin/diag/selftest?probe=1",
+                  "why": "让网关真打一次上游，确认 key 和出口都活着（占一次 key 配额）"}
+                 if not probe else
+                 {"call": "GET /admin/diag",
+                  "why": "回到总览看整体流量和 verdict"}],
+    }
+
+
+def diag_overview():
+    """一次调用拿全貌：verdict + problems + 15m/1h 流量 + 号池 + 下一步。"""
+    st = POOL.stats()
+    pool = {k: v for k, v in st.items() if k != "pool"}
+    ranked = sorted(st["pool"], key=lambda x: (-x["errors"], -x["cooldown_count"]))[:10]
+    offenders = [k for k in ranked if k["errors"] or k["cooling"]]
+    src = diag_records()
+    now = time.time()
+    r15, _, _ = _diag_window_rows(src["rows"], 900, now)
+    r1h, _, _ = _diag_window_rows(src["rows"], 3600, now)
+    r15, _ = _diag_scope(r15, "v1")
+    r1h, _ = _diag_scope(r1h, "v1")
+
+    def brief(rows):
+        n = len(rows)
+        ok = sum(1 for r in rows if r.get("ok"))
+        sl = [float(r.get("seconds") or 0) for r in rows]
+        return {"requests": n, "ok": ok, "failed": n - ok,
+                "success_rate": round(ok * 100.0 / n, 1) if n else 0.0,
+                "p50": _pct(sl, 0.5), "p95": _pct(sl, 0.95),
+                "max": round(max(sl), 3) if sl else 0.0}
+
+    problems = []
+
+    def prob(level, code, message, hint, next_call=""):
+        problems.append({"level": level, "code": code, "message": message,
+                         "hint": hint, "call": next_call})
+
+    if pool["keys"] == 0:
+        prob("error", "pool_empty", "号池里一个 key 都没有",
+             f"检查 {KEYS_FILE} 是否有 api_key 字段", "POST /admin/reload")
+    elif pool["available"] == 0:
+        prob("error", "pool_all_cooling",
+             f"全部 {pool['keys']} 把 key 都在冷却",
+             "看 /admin/pool 里每把的 last_error；确认不是整批失效或出口 IP 被拒",
+             "GET /admin/pool")
+    ov = _pool_file_overlap()
+    if ov.get("stale"):
+        prob("error", "pool_stale",
+             "内存里的 key 和 keys.json 完全没有交集（拿的是旧一批）",
+             "导入过新 key 但网关没 reload", "POST /admin/reload")
+    ps = policy_storage()
+    if not ps["writable"]:
+        prob("error", "policy_not_writable", f"策略文件写不进去：{ps['reason']}",
+             f"目录 {ps.get('dir')} 权限 / 只读挂载", "GET /admin/diag/selftest")
+    if not TOKENS and not ADMIN_TOKEN:
+        prob("warn", "no_tokens", "没配对外 key，也没配 ADMIN_TOKEN（管理面只放行回环）",
+             "外部调用 /v1/* 会全 401", "POST /admin/tokens")
+    b15 = brief(r15)
+    if b15["requests"] >= 5 and b15["success_rate"] < 70:
+        prob("warn", "recent_failures",
+             f"最近 15 分钟成功率 {b15['success_rate']}%（{b15['failed']}/{b15['requests']} 失败）",
+             "看 by_kind 定位是哪一层", "GET /admin/diag/errors?window=15m")
+    if b15["requests"] and b15["p95"] >= 60:
+        prob("warn", "slow",
+             f"最近 15 分钟 p95 延迟 {b15['p95']}s",
+             "流式正常 1~3s；持续偏慢先看上游/代理", "GET /admin/diag/stats?window=15m")
+    if REQLOG._dropped:
+        prob("warn", "reqlog_dropped", f"请求日志丢了 {REQLOG._dropped} 行",
+             "落盘队列满了，只影响审计", "")
+    if not problems:
+        prob("info", "none", "没有发现异常", "", "")
+
+    worst = max((p["level"] for p in problems),
+                key=lambda l: {"info": 0, "warn": 1, "error": 2}.get(l, 0), default="info")
+    verdict = {"info": "healthy", "warn": "degraded", "error": "error"}[worst]
+
+    return {
+        "ok": verdict != "error", "verdict": verdict,
+        "ts": int(now), "at": _fmt(now),
+        "uptime_seconds": int(now - REQLOG.started),
+        "problems": problems,
+        "pool": pool,
+        "pool_offenders": offenders,
+        "traffic": {"last_15m": b15, "last_1h": brief(r1h)},
+        "since_start": {"requests": REQLOG.agg["requests"], "ok": REQLOG.agg["ok"],
+                        "failed": REQLOG.agg["failed"],
+                        "log_dropped": REQLOG._dropped},
+        "config": {
+            "upstream": UPSTREAM, "proxy": PROXY or "(直连)",
+            "keys_file": KEYS_FILE, "req_file": REQ_FILE,
+            "effort_fix": EFFORT_FIX, "shape_fix": SHAPE_FIX, "safe_retry": SAFE_RETRY,
+            "debug_body": DEBUG_BODY, "bad_body_file": BAD_BODY_FILE,
+            "nonstream_via_stream": NONSTREAM_VIA_STREAM,
+            "upstream_deadline": UPSTREAM_DEADLINE,
+            "upstream_timeout": UPSTREAM_TIMEOUT,
+            "keepalive": UPSTREAM_KEEPALIVE,
+            "max_workers": MAX_WORKERS, "diag_scan_lines": DIAG_SCAN_LINES,
+            "cache_ratio": cache_ratio(), "cache_mode": cache_mode(),
+        },
+        "conn_pool": CONNS.stats(),
+        "next": [p["call"] for p in problems if p.get("call")] or [
+            "GET /admin/diag/stats?window=1h",
+            "GET /admin/diag/errors?window=1h",
+        ],
+    }
+
+
+DIAG_HELP = {
+    "ok": True,
+    "what": "TR2API 号池网关的 AI 诊断面：统计 + 报错调试。只读，全部走 /admin 鉴权。",
+    "auth": {
+        "header": "Authorization: Bearer <ADMIN_TOKEN 或任意一个对外 key>",
+        "alt": "X-Admin-Token: <ADMIN_TOKEN>",
+        "note": "ADMIN_TOKEN 和对外 key 都没配时只放行回环地址",
+    },
+    "endpoints": [
+        {"method": "GET", "path": "/admin/diag",
+         "what": "总览：verdict(healthy|degraded|error) + problems + 15m/1h 流量 + 号池 + next",
+         "params": {}},
+        {"method": "GET", "path": "/admin/diag/stats",
+         "what": "统计：请求数/成功率/延迟分位(p50 p90 p95 p99 max)/token/缓存率，"
+                 "可按维度分组 + 时间分桶 + 最慢 5 条",
+         "params": {"window": "5m|15m|1h|6h|24h|7d|all，默认 1h",
+                    "group": "model|status|path|key|hour|none，默认 model",
+                    "buckets": "时间分桶数 1..60，默认 12",
+                    "top": "分组返回前几名 1..100，默认 20",
+                    "model": "只看某个模型", "path": "只看某个路径前缀",
+                    "scope": "v1（默认，只统计 /v1/* 真实调用）| all（连 /admin 的鉴权失败一起看）"}},
+        {"method": "GET", "path": "/admin/diag/errors",
+         "what": "报错调试：按 kind 分类、按消息归并（次数/首末时间/样本 rid）、原始行",
+         "params": {"window": "默认 24h",
+                    "kind": "downstream_auth|client_gone|policy|pool|quota|timeout|"
+                            "upstream_auth|rate_limit|network|shape|server|unknown（逗号分隔）",
+                    "status": "HTTP 状态码", "model": "模型", "rid": "精确到一条",
+                    "limit": "原始行数 1..500，默认 50",
+                    "scope": "v1（默认，只统计 /v1/*）| all（含 /admin 的鉴权失败）"}},
+        {"method": "GET", "path": "/admin/diag/request",
+         "what": "按 rid 查单条请求全过程（先内存最近 500 条，再回看日志）",
+         "params": {"rid": "响应头 X-Request-Id / 错误体里的 request_id"}},
+        {"method": "GET", "path": "/admin/diag/bad-bodies",
+         "what": "上游 serde 400 时落盘的请求体样本（DEBUG_BODY=1 才有）",
+         "params": {"limit": "1..200，默认 20", "full": "1 = 不截断 body"}},
+        {"method": "GET", "path": "/admin/diag/selftest",
+         "what": "自检：号池 / keys.json 一致性 / 策略可写 / 上游连通 / 对外 key / "
+                 "连接池 / 请求日志 / 工作线程",
+         "params": {"probe": "1 = 真打一次上游（占一次 key 配额，不改 key 状态）",
+                    "model": "probe 用的模型"}},
+        {"method": "GET", "path": "/admin/diag/help", "what": "这份清单", "params": {}},
+        {"method": "GET", "path": "/ai.md",
+         "what": "连接说明（Markdown，带密钥和全部接口）—— 服务端实时拼，改了 key/策略自动跟着变",
+         "params": {}},
+    ],
+    "conventions": {
+        "request_id": "每个 /v1 请求都带 X-Request-Id 响应头，错误体里也有 request_id；"
+                      "拿它调 /admin/diag/request?rid= 查全过程",
+        "next": "每个响应里的 next 是建议的下一次调用，不用猜",
+        "hints": "hints / hint 是一句话结论，problems[].level 是 info|warn|error",
+        "readonly": "除 selftest?probe=1 外都不改任何状态",
+        "connect_md": "GET /ai.md 是给人/agent 看的连接说明（Markdown，带密钥），"
+                      "由服务端实时生成；/admin/diag/connect.md 是同一份，走鉴权",
+    },
+}
+
+
+def _public_base(host_hdr=""):
+    """文档里写的对外地址：优先 PUBLIC_BASE，否则按请求的 Host 头拼。
+
+    这样同一个进程既服务 127.0.0.1:8090 也服务 78.142.217.220:8090，
+    agent 从哪个地址拿到的文档，里面写的就是哪个地址，不用手改。
+    """
+    if PUBLIC_BASE:
+        return PUBLIC_BASE
+    h = str(host_hdr or "").strip()
+    if not h or any(c in h for c in " <>\"'`"):
+        return f"http://{HOST}:{PORT}"
+    return "http://" + h
+
+
+def connect_md(base=""):
+    """连接说明（Markdown）。由服务端直接吐，不落文件。
+
+    为什么放服务端：改了 key / 策略 / 地址之后文档自动跟着变，
+    不用「记得重新生成一份再拷过去」。agent 拉一次就拿到当前真实状态。
+    """
+    base = (base or _public_base()).rstrip("/")
+    keys = [t["token"] for t in TOKENS]
+    key = keys[0] if keys else ""
+    pol = _policy or {}
+    free_only = bool(pol.get("free_only"))
+    pattern = "/".join(pol.get("pattern") or ["free"])
+    ratio = pol.get("cache_ratio", 1.0)
+    mode = pol.get("cache_mode", "pass")
+    # 只要两个数：POOL.stats() 会给 432 把 key 各生成一份快照，/ai.md 是公开路径，
+    # 没必要为了一行摘要每请求都造 432 个 dict。
+    _now = time.time()
+    nkeys = len(POOL.states)
+    navail = sum(1 for s in POOL.states if not s.cooling(_now))
+
+    L = []
+    A = L.append
+    A("# TR2API 网关 —— AI 连接说明")
+    A("")
+    A(f"> 由网关自己生成（`GET {base}/ai.md`）· {_fmt(time.time())} · "
+      f"号池 {nkeys} 把 key / 可用 {navail} 把")
+    A("> 改了 key、策略、地址，这份文档自动跟着变，不用重新生成。")
+    A("> 整份丢给 agent，或者只给它「一、最小可用」+「八、系统提示词」两段。")
+    A("")
+    A("---")
+    A("")
+    A("## 一、最小可用")
+    A("")
+    A("| 项 | 值 |")
+    A("|---|---|")
+    A(f"| 地址 | `{base}` |")
+    A(f"| OpenAI `base_url` | `{base}/v1` |")
+    if key:
+        A(f"| 密钥 | `{key}` |")
+        A("| 鉴权头 | `Authorization: Bearer <密钥>` |")
+        A("| 备用鉴权 | `X-Admin-Token: <ADMIN_TOKEN>`（只对 `/admin/*`；没配就用上面的密钥） |")
+    else:
+        A("| 密钥 | 未配置（此时 `/v1/*` 不校验，任何 token 都能调） |")
+    A("")
+    if len(keys) > 1:
+        A("其它可用的密钥（同一套权限）：")
+        A("")
+        for k in keys[1:]:
+            A(f"- `{k}`")
+        A("")
+    A("两行验证：")
+    A("")
+    A("```bash")
+    A(f'BASE={base}')
+    if key:
+        A(f'KEY={key}')
+    A("")
+    A('curl -s "$BASE/v1/models" -H "Authorization: Bearer $KEY" | head -c 300   # 能调模型吗')
+    A('curl -s "$BASE/admin/diag" -H "Authorization: Bearer $KEY"                # 网关什么状况')
+    A("```")
+    A("")
+    A("---")
+    A("")
+    A("## 二、这个网关能干什么")
+    A("")
+    A("同一个端口上两件事：")
+    A("")
+    A("1. **OpenAI 兼容接口**（`/v1/*`）—— 转发到上游，背后是几百把 key 的号池，")
+    A("   自动换 key、自动冷却、超时自动重试。对调用方来说就是一个普通的 OpenAI 接口。")
+    A("2. **诊断接口**（`/admin/diag/*`）—— **给 AI 用的**。拿到错误之后不用猜、不用问人，")
+    A("   直接问网关「现在什么状况、这类错误多少、哪把 key 在拖后腿」。")
+    A("")
+    if free_only:
+        A(f"⚠️ 模型白名单开着：只放行名字里带 `{pattern}` 的模型，"
+          f"其它一律 403 `model_not_allowed`。")
+        A("")
+    A(f"缓存字段下发口径：`cache_mode={mode}` `cache_ratio={ratio}`。")
+    A("（`rate` = 下游固定看到这个命中率；`scale` = 按上游真实命中缩放；`pass` = 原样透传。）")
+    A("网关自己的统计永远记**上游真实命中**，不跟下发给客户端的数混。")
+    A("")
+    A("---")
+    A("")
+    A("## 三、OpenAI 兼容接口")
+    A("")
+    A("和官方 OpenAI 一样用，把 `base_url` 换掉、key 换成上面那个就行：")
+    A("")
+    A("```python")
+    A("from openai import OpenAI")
+    A("")
+    A(f'client = OpenAI(base_url="{base}/v1", api_key="{key or "sk-any"}")')
+    A("r = client.chat.completions.create(")
+    A('    model="deepseek/deepseek-v4.1-flash-1017-free",')
+    A('    messages=[{"role": "user", "content": "hi"}],')
+    A(")")
+    A("print(r.choices[0].message.content)")
+    A("```")
+    A("")
+    A("| 路径 | 说明 |")
+    A("|---|---|")
+    A("| `GET /v1/models` | 可用模型（已按白名单裁剪） |")
+    A("| `POST /v1/chat/completions` | 对话，支持 `stream: true`（SSE） |")
+    A("| `POST /v1/responses` | OpenAI Responses 协议 |")
+    A("| `POST /v1/embeddings` 等 | 其余 `/v1/*` 全量透传 |")
+    A("")
+    A("非流式请求网关内部会改走上游流式再本地拼回（上游非流式是憋完整个回答才吐字节，")
+    A("不这么做读超时就成了生成长度上限）。所以 `stream: false` 也可能等 30s+ 才返回，属正常。")
+    A("")
+    A("---")
+    A("")
+    A("## 四、诊断接口（7 个，常开、只读）")
+    A("")
+    A("全部走 `/admin` 鉴权（`Authorization: Bearer <密钥>` 即可）。")
+    A("**参数 GET 查询串和 POST JSON body 两套都收。**")
+    A("")
+    A("| 接口 | 干什么 |")
+    A("|---|---|")
+    A("| `GET /admin/diag` | **总览**：`verdict` + `problems[]` + 15m/1h 流量 + 号池 + `next` |")
+    A("| `GET /admin/diag/stats` | **统计**：请求数/成功率/延迟分位/token/缓存率 + 分组 + 时间线 |")
+    A("| `GET /admin/diag/errors` | **报错**：按 `kind` 分类、按消息归并、原始行 |")
+    A("| `GET /admin/diag/request` | 按 `rid` 查单条请求全过程 |")
+    A("| `GET /admin/diag/bad-bodies` | 上游 400 时落盘的请求体样本 |")
+    A("| `GET /admin/diag/selftest` | **自检** 8 项（号池/文件一致性/策略可写/上游连通/key/连接池/日志/线程） |")
+    A("| `GET /admin/diag/help` | 机器可读的接口清单 —— 不确定有什么就调它 |")
+    A("")
+    A("### `/admin/diag` —— 总览")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag" -H "Authorization: Bearer $KEY"')
+    A("```")
+    A("")
+    A("```json")
+    A("{")
+    A('  "verdict": "degraded",                    // healthy | degraded | error')
+    A('  "problems": [                             // 没问题时是一条 info/none')
+    A('    {"level": "warn", "code": "recent_failures",')
+    A('     "message": "最近 15 分钟成功率 62.5%（3/8 失败）",')
+    A('     "hint": "看 by_kind 定位是哪一层",')
+    A('     "call": "GET /admin/diag/errors?window=15m"}')
+    A('  ],')
+    A('  "pool": {"keys": 432, "available": 430, "cooling": 2, "inflight": 1},')
+    A('  "pool_offenders": [{"key": "pn06RD…Iyq8", "errors": 7, "last_error": "..."}],')
+    A('  "traffic": {"last_15m": {...}, "last_1h": {...}},   // requests/ok/failed/成功率/p50/p95/max')
+    A('  "config": {...},                          // 上游、代理、各开关')
+    A('  "conn_pool": {"hits": 1203, "misses": 41},// 上游连接复用')
+    A('  "next": ["GET /admin/diag/errors?window=1h"]  // 建议的下一次调用')
+    A("}")
+    A("```")
+    A("")
+    A("### `/admin/diag/stats` —— 统计")
+    A("")
+    A("| 参数 | 值 |")
+    A("|---|---|")
+    A("| `window` | `5m` `15m` `1h` `6h` `24h` `7d` `all`，默认 `1h` |")
+    A("| `group` | `model` `status` `path` `key` `hour` `none`，默认 `model` |")
+    A("| `buckets` | 时间分桶数 1..60，默认 12 |")
+    A("| `top` | 分组返回前几名 1..100，默认 20 |")
+    A("| `model` / `path` | 只看某个模型 / 某个路径前缀 |")
+    A("| `scope` | `v1`（默认，只统计 `/v1/*` 真实调用）`all`（连 `/admin` 的鉴权失败一起看） |")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag/stats?window=1h&group=model" -H "Authorization: Bearer $KEY"')
+    A('curl -s "$BASE/admin/diag/stats?window=6h&group=key&top=10" -H "Authorization: Bearer $KEY"')
+    A("```")
+    A("")
+    A("```json")
+    A('{"totals": {"requests": 34, "ok": 33, "failed": 1, "success_rate": 97.1,')
+    A('            "p50": 2.24, "p90": 6.75, "p95": 6.80, "p99": 8.42, "max": 8.42},')
+    A(' "tokens": {"prompt_tokens": 731, "completion_tokens": 468,')
+    A('            "cached_tokens": 0, "cache_rate": 0.0},')
+    A(' "by_status": {"200": 33, "401": 1},')
+    A(' "by_kind":   {"ok": 33, "downstream_auth": 1},')
+    A(' "by_group":  [{"group": "deepseek/...", "requests": 21, "ok": 21, "failed": 0, "p50": 3.39}],')
+    A(' "timeline":  [{"at": "14:00", "requests": 5, "ok": 1, "failed": 4, "p50": 0.2}],')
+    A(' "slowest":   [{"rid": "r...", "seconds": 62.0, "model": "..."}],')
+    A(' "hints": ["..."], "next": [...]}')
+    A("```")
+    A("")
+    A("### `/admin/diag/errors` —— 报错调试")
+    A("")
+    A("| 参数 | 值 |")
+    A("|---|---|")
+    A("| `window` | 默认 `24h` |")
+    A("| `kind` | 见下面分类表，逗号分隔可多选 |")
+    A("| `status` / `model` / `rid` | 精确定位 |")
+    A("| `limit` | 原始行数 1..500，默认 50 |")
+    A("| `scope` | 同 stats |")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag/errors?window=1h" -H "Authorization: Bearer $KEY"')
+    A('curl -s "$BASE/admin/diag/errors?window=24h&kind=upstream_auth,timeout" \\')
+    A('     -H "Authorization: Bearer $KEY"')
+    A("```")
+    A("")
+    A("`by_message` 会把同类报错**归并**（上游消息里带 request id，原样分组会变成「每条都是新错误」）：")
+    A("")
+    A("```json")
+    A('{"failed": 2, "matched": 2, "failure_rate": 4.7,')
+    A(' "by_kind": {"upstream_auth": 1, "downstream_auth": 1},')
+    A(' "by_message": [')
+    A('   {"message": "N keys rejected: Unauthorized. (request id=*)", "count": 1,')
+    A('    "first_at": "2026-12-04 11:26:13", "last_at": "2026-12-04 11:26:13",')
+    A('    "statuses": {"503": 1}, "kinds": {"upstream_auth": 1}, "sample_rid": "r..."}')
+    A(' ],')
+    A(' "kind_hint": {"upstream_auth": "上游不认这批 key：401=失效，403=出口 IP 不在白名单"},')
+    A(' "rows": [{"rid": "...", "status": 503, "kind": "upstream_auth", "err": "..."}]}')
+    A("```")
+    A("")
+    A("### `/admin/diag/request` —— 按 rid 查单条")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag/request?rid=r6f3a1b2c9d4e" -H "Authorization: Bearer $KEY"')
+    A("```")
+    A("")
+    A("`rid` 从哪来：")
+    A("")
+    A("- 每个 `/v1` 响应头里都有 `X-Request-Id`；")
+    A("- 本地生成的错误体里是 `error.request_id`，还带 `error.lookup`（直接给出查询路径）；")
+    A("- 上游原样透传的错误体不改，但响应头一样有。")
+    A("")
+    A("### `/admin/diag/bad-bodies` —— 坏请求体样本")
+    A("")
+    A("上游回 serde 400 时落盘的请求体（要 `DEBUG_BODY=1` 才有）。")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag/bad-bodies?limit=5" -H "Authorization: Bearer $KEY"')
+    A("```")
+    A("")
+    A("### `/admin/diag/selftest` —— 自检")
+    A("")
+    A("```bash")
+    A('curl -s "$BASE/admin/diag/selftest" -H "Authorization: Bearer $KEY"')
+    A('curl -s "$BASE/admin/diag/selftest?probe=1" -H "Authorization: Bearer $KEY"   # 真打一次上游')
+    A("```")
+    A("")
+    A("8 项：`pool` `keys_file` `policy_writable` `upstream` `tokens` `conn_pool` "
+      "`reqlog` `workers`。每项都是 `{name, ok, detail, hint}` —— `hint` 直接说怎么修。")
+    A("")
+    A("---")
+    A("")
+    A("## 五、报错分类（`kind`）")
+    A("")
+    A("| kind | 含义 | 该动哪里 |")
+    A("|---|---|---|")
+    A("| `downstream_auth` | 下游 token 不对（401） | 用「对外 key」，不是上游 key |")
+    A("| `client_gone` | 下游自己断开（499） | 网关侧无需动作 |")
+    A("| `policy` | 被模型白名单挡掉（403） | `/admin/policy` |")
+    A("| `pool` | 号池无可用 key（429） | `selftest` 的 `pool` / `keys_file` |")
+    A("| `quota` | 上游额度用尽 | 换 key 或等额度 |")
+    A("| `upstream_auth` | 上游 401/403 | 401=key 失效，403=出口 IP 不在白名单 |")
+    A("| `timeout` | 上游生成卡住 / 太慢（504） | 看 p99，必要时调 `UPSTREAM_DEADLINE` |")
+    A("| `network` | 到上游的 TCP/TLS 故障（502） | `PROXY` / DNS / 出口 |")
+    A("| `rate_limit` | 上游 429 | 短冷却换 key 重试 |")
+    A("| `shape` | 请求体形状上游不认（400/422） | `DEBUG_BODY=1` 再看 `bad-bodies` |")
+    A("| `server` | 网关自身异常（5xx） | 容器日志里的 traceback |")
+    A("| `unknown` | 没归类 | 看 `rows[].err` 原文 |")
+    A("")
+    A("---")
+    A("")
+    A("## 六、排错流程（照着走就行）")
+    A("")
+    A("### 我调 `/v1` 拿到一个错，怎么办")
+    A("")
+    A("```")
+    A("1. 读错误体：status + error.message + error.request_id")
+    A("2. GET /admin/diag/request?rid=<request_id>   → 这一条到底怎么失败的（带 kind + hint）")
+    A("3. GET /admin/diag/errors?window=1h           → 偶发还是一类问题（by_kind / by_message）")
+    A("4. 按 kind 查上面的表：")
+    A("     downstream_auth               → 换密钥")
+    A("     policy                        → 换模型（名字要带白名单里的字样）")
+    A("     pool / upstream_auth / quota  → GET /admin/diag/selftest")
+    A("     timeout / network             → 重试；连着发生就看 stats?window=15m 的 p99")
+    A("     shape                         → GET /admin/diag/bad-bodies")
+    A("5. 还看不出来 → GET /admin/diag 看 verdict / problems / next")
+    A("```")
+    A("")
+    A("### 我想知道「现在到底正不正常」")
+    A("")
+    A("```")
+    A("GET /admin/diag                                → verdict + problems")
+    A("GET /admin/diag/selftest                       → 8 项体检")
+    A("GET /admin/diag/stats?window=15m&group=model   → 谁在拖后腿")
+    A("```")
+    A("")
+    A("### 我想知道「这个模型 / 这条链路快不快」")
+    A("")
+    A("```")
+    A("GET /admin/diag/stats?window=1h&group=model    → 每个模型的 p50 / 成功率")
+    A("GET /admin/diag/stats?window=1h&group=hour     → 按小时看趋势")
+    A("GET /admin/diag/stats?window=1h                → slowest 里是最慢的 5 条（带 rid，可下钻）")
+    A("```")
+    A("")
+    A("### 我怀疑是某一把 key 的问题")
+    A("")
+    A("```")
+    A("GET /admin/diag/stats?window=6h&group=key&top=10 → 失败最多的 key")
+    A("GET /admin/pool                                  → 每把 key 的 errors / cooldown_left / last_error")
+    A("GET /admin/diag/errors?window=6h                 → by_message 看是不是同一句上游报错")
+    A("```")
+    A("")
+    A("---")
+    A("")
+    A("## 七、响应约定")
+    A("")
+    A("- **每个诊断响应都带 `next`** —— 建议的下一次调用，不用猜。")
+    A("- `hints` / `hint` 是一句话结论；`problems[].level` 是 `info` / `warn` / `error`。")
+    A("- 统计默认 `scope=v1`，只算 `/v1/*` 真实调用。管理面自己的 401 不算进成功率")
+    A("  （混进去会让人以为对外接口挂了）。要看全部加 `scope=all`。")
+    A(f"- `log.cut=true` 表示日志只回看了最近 {DIAG_SCAN_LINES} 行，更早的数据没算进去。")
+    A("- 全部只读。唯一例外是 `selftest?probe=1`，它真打一次上游（占一次 key 配额，")
+    A("  且**不会**顺手冷却那把 key）。")
+    A("")
+    A("---")
+    A("")
+    A("## 八、系统提示词（整段粘给 agent）")
+    A("")
+    A("```text")
+    A(f"你可以访问一个 OpenAI 兼容网关：{base}")
+    if key:
+        A(f"密钥：{key}")
+        A("鉴权头：Authorization: Bearer <密钥>")
+    else:
+        A("密钥：未配置（不需要鉴权）")
+    A("")
+    A("调模型：POST /v1/chat/completions（或任意 /v1/*），和 OpenAI 官方一样。")
+    if free_only:
+        A(f"注意：只放行名字里带 {pattern} 的模型，其它会 403 model_not_allowed。")
+    A("")
+    A("出错时不要猜，按这个顺序查：")
+    A("  1) 每个响应头里都有 X-Request-Id；错误体里是 error.request_id")
+    A("  2) GET /admin/diag/request?rid=<id>   查这一条的完整记录（带 kind 和 hint）")
+    A("  3) GET /admin/diag/errors?window=1h   看是不是一类问题（by_kind / by_message）")
+    A("  4) GET /admin/diag                    看整体 verdict / problems / next")
+    A("  5) GET /admin/diag/selftest           号池、上游连通、落盘一次体检")
+    A("  6) GET /admin/diag/help               不确定有哪些接口就调它")
+    A("")
+    A("报错 kind 对照：downstream_auth=密钥错 / policy=模型不在白名单 / pool=号池没可用 key /")
+    A("upstream_auth=上游不认 key / timeout=上游慢 / network=到上游的网络故障 /")
+    A("rate_limit=上游限流 / shape=请求体形状不对 / client_gone=客户端自己断开")
+    A("")
+    A("诊断接口都是只读的，可以随便调；参数用 GET 查询串或 POST JSON body 都行。")
+    A("```")
+    A("")
+    return "\n".join(L) + "\n"
+
+
 # ------------------------------------------------------------------ 网关
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -2722,6 +3882,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     # --- 小工具
+    def _new_rid(self):
+        """每个请求一个短 id，回给下游（X-Request-Id + 错误体里的 request_id）。
+
+        为什么要这个：下游（尤其 AI）拿到一个 4xx/5xx 之后，唯一能问的就是
+        「刚才那次到底怎么了」。给了 rid 就能直接 /admin/diag/request?rid= 查，
+        不用把整个日志翻一遍。下游自己带了 X-Request-Id 就沿用它的，方便端到端串起来。
+        """
+        rid = (self.headers.get("X-Request-Id") or "").strip()
+        if rid and not _RID_RE.match(rid):
+            rid = ""
+        if not rid:
+            rid = "r%07x%s" % (int(time.time() * 1000) & 0xFFFFFFF, os.urandom(2).hex())
+        self._rid = rid[:64]
+        return self._rid
+
+    def _rid_header(self, extra=None):
+        """把 X-Request-Id 加进响应头；extra 里已经带了就不重复加。"""
+        rid = getattr(self, "_rid", "")
+        if not rid:
+            return
+        if extra and any(str(k).lower() == "x-request-id" for k in extra):
+            return
+        self.send_header("X-Request-Id", rid)
+
     def _json(self, code, obj, extra=None):
         raw = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
@@ -2731,6 +3915,22 @@ class Handler(BaseHTTPRequestHandler):
         self._cors()
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        self._rid_header(extra)
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _md(self, code, text):
+        """直接吐 Markdown（/ai.md）。给 agent 拉连接说明用，不走 JSON。"""
+        raw = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self._rid_header()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -2738,7 +3938,13 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _err(self, code, message, etype="invalid_request_error", extra=None):
-        self._json(code, {"error": {"message": message, "type": etype, "code": code}}, extra)
+        """错误体里带 request_id：AI 读完错误就能直接查那一条的完整记录。"""
+        body = {"error": {"message": message, "type": etype, "code": code}}
+        rid = getattr(self, "_rid", "")
+        if rid:
+            body["error"]["request_id"] = rid
+            body["error"]["lookup"] = f"/admin/diag/request?rid={rid}"
+        self._json(code, body, extra)
 
     def _authorized(self):
         auth = self.headers.get("Authorization") or ""
@@ -2779,6 +3985,7 @@ class Handler(BaseHTTPRequestHandler):
         REQLOG.add({"path": path, "model": "", "status": 401, "ok": False,
                     "stream": False, "seconds": 0, "has_usage": False,
                     "err": "admin auth required", "key": "",
+                    "rid": getattr(self, "_rid", ""),
                     "client": self.client_address[0] if self.client_address else ""})
         return self._err(401, "admin token required: 带 Authorization: Bearer <ADMIN_TOKEN 或对外 key>",
                          "authentication_error")
@@ -2789,6 +3996,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 路由
     def do_GET(self):
+        self._new_rid()
         try:
             # 类名限定：UnifiedHandler(web.Handler, gw.Handler) 里
             # self._do_GET 会被 MRO 分派到 webui 那份，网关路由就 404 了
@@ -2797,6 +4005,7 @@ class Handler(BaseHTTPRequestHandler):
             return Handler._fail(self, e)
 
     def do_POST(self):
+        self._new_rid()
         try:
             return Handler._do_POST(self)
         except Exception as e:
@@ -2815,6 +4024,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        # 连接说明：agent 拉一次就拿到地址 + 密钥 + 全部接口。
+        # 由服务端实时拼，改了 key / 策略 / 地址自动跟着变，不落文件。
+        if path in ("/ai.md", "/AI.md", "/connect.md"):
+            return self._md(200, connect_md(_public_base(self.headers.get("Host"))))
         if path in ("/health", "/healthz"):
             st = POOL.stats()
             ps = policy_storage()
@@ -2858,6 +4071,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/admin/"):
             if not self._admin_ok():
                 return self._admin_denied(path)
+        if path.startswith("/admin/diag"):
+            return self._diag(path)
         if path == "/admin/pool":
             return self._json(200, POOL.stats())
         if path == "/admin/tokens":
@@ -2887,6 +4102,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/admin/"):
             if not self._admin_ok():
                 return self._admin_denied(path)
+        if path.startswith("/admin/diag"):
+            return self._diag(path, body)
         if path == "/admin/cooldown":
             return self._admin_cooldown(body)
         if path == "/admin/reload":
@@ -2914,9 +4131,62 @@ class Handler(BaseHTTPRequestHandler):
         REQLOG.add({"path": path, "model": model, "status": 401, "ok": False,
                     "stream": False, "seconds": 0, "has_usage": False,
                     "err": "invalid gateway token", "key": "",
+                    "rid": getattr(self, "_rid", ""),
                     "client": self.client_address[0] if self.client_address else ""})
 
     # --- 管理接口
+    def _diag(self, path, body=b""):
+        """AI 诊断面的路由。
+
+        GET 用查询串，POST 用 JSON body（两套都收，参数名一样）。
+        返回里统一带 next，AI 拿到一个错误之后照着 next 往下问就行。
+        """
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        arg = {}
+        if body:
+            try:
+                j = json.loads(body.decode("utf-8", "replace"))
+                if isinstance(j, dict):
+                    arg = j
+            except Exception:
+                pass
+
+        def q(name, default=""):
+            if name in arg and arg[name] is not None:
+                return arg[name]
+            return (qs.get(name) or [default])[0]
+
+        sub = path[len("/admin/diag"):].strip("/").lower()
+        if sub in ("", "overview", "summary"):
+            return self._json(200, diag_overview())
+        if sub in ("stats", "stat"):
+            return self._json(200, diag_stats(
+                window=q("window", "1h"), group=q("group", "model"),
+                buckets=q("buckets", "12"), top=q("top", "20"),
+                model=str(q("model", "") or ""), path=str(q("path", "") or ""),
+                scope=str(q("scope", "v1") or "v1")))
+        if sub in ("errors", "error"):
+            return self._json(200, diag_errors(
+                window=q("window", "24h"), kind=str(q("kind", "") or ""),
+                status=str(q("status", "") or ""), model=str(q("model", "") or ""),
+                rid=str(q("rid", "") or ""), limit=q("limit", "50"),
+                scope=str(q("scope", "v1") or "v1")))
+        if sub in ("request", "req", "one"):
+            return self._json(200, diag_request(str(q("rid", "") or "")))
+        if sub in ("bad-bodies", "bad_bodies", "bad"):
+            return self._json(200, diag_bad_bodies(
+                limit=q("limit", "20"),
+                full=str(q("full", "0")).lower() in ("1", "true", "yes", "on")))
+        if sub in ("selftest", "self-test", "check"):
+            probe = str(q("probe", "0")).lower() in ("1", "true", "yes", "on")
+            return self._json(200, diag_selftest(probe=probe,
+                                                 model=str(q("model", "") or "")))
+        if sub in ("help", "openapi", "catalog"):
+            return self._json(200, DIAG_HELP)
+        if sub in ("connect.md", "connect", "ai.md"):
+            return self._md(200, connect_md(_public_base(self.headers.get("Host"))))
+        return self._err(404, f"unknown diag path {path}，试 /admin/diag/help")
+
     def _admin_cooldown(self, body):
         try:
             d = json.loads(body.decode() or "{}")
@@ -3046,6 +4316,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 "cached_tokens": int((usage or {}).get("cached_tokens") or 0),
                 "has_usage": bool(usage),
                 "key": mask_token(key), "err": (err or "")[:200],
+                # 下游拿到的 X-Request-Id：靠它把「下游看到的错误」和「这一行日志」对上
+                "rid": getattr(self, "_rid", ""),
             })
         except Exception:
             pass
@@ -3396,11 +4668,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
     def _send_cached(self, status, headers, raw):
         self.send_response(status)
         for k, v in headers:
-            if k.lower() in HOP_HEADERS:
+            if k.lower() in STRIP_HEADERS:
                 continue
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
         self._cors()
+        self._rid_header()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -3423,11 +4696,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
     def _pipe_raw(self, resp, raw):
         self.send_response(resp.status)
         for k, v in resp.getheaders():
-            if k.lower() in HOP_HEADERS:
+            if k.lower() in STRIP_HEADERS:
                 continue
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
         self._cors()
+        self._rid_header()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -3445,6 +4719,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self._cors()
+        self._rid_header()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -3459,11 +4734,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         """
         self.send_response(resp.status)
         for k, v in resp.getheaders():
-            if k.lower() in HOP_HEADERS:
+            if k.lower() in STRIP_HEADERS:
                 continue
             self.send_header(k, v)
         self.send_header("Transfer-Encoding", "chunked")
         self._cors()
+        self._rid_header()
         self.end_headers()
         usage, buf = None, b""
         complete = False
@@ -3594,6 +4870,11 @@ def main():
         f" —— 省掉每次 TCP + TLS 握手")
     log(f"跨域：/v1/* {'允许来源 ' + CORS_ORIGIN if CORS_ORIGIN else '已关闭'}"
         f"（管理面 /admin/*、/pool 一律不开）")
+    log(f"AI 诊断面：常开  /admin/diag "
+        f"（总览 / stats / errors / request / bad-bodies / selftest / help，"
+        f"只读，统计回看最近 {DIAG_SCAN_LINES} 行请求日志）")
+    log(f"连接说明：GET http://{HOST}:{PORT}/ai.md "
+        f"（Markdown，带密钥和全部接口，实时生成 · 换地址设 PUBLIC_BASE）")
     start_health_loop(POOL)
     watch_keys(POOL)
     srv = GatewayServer((HOST, PORT), Handler)

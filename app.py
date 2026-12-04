@@ -17,8 +17,15 @@ TokenRouter 一体化服务 —— 注册机 + 号池网关，同一个端口
   /api/health            注册机后端健康       GET
   ------------------------------------------------------------------
   /v1/*                  OpenAI 协议（号池）  GET/POST
+  /ai.md                 连接说明（Markdown，带密钥，实时生成） GET
   /pool                  号池监控页           GET
   /admin/pool            池状态 JSON          GET
+  /admin/diag            AI 诊断面（总览）     GET   —— 统计 + 报错调试
+  /admin/diag/stats      按窗口统计           GET
+  /admin/diag/errors     报错分类与归并        GET
+  /admin/diag/request    按 rid 查单条请求     GET
+  /admin/diag/selftest   自检（?probe=1 真打上游）GET/POST
+  /admin/diag/help       接口清单（给 AI 看）  GET
   /admin/cooldown        手动解除/设置冷却     POST
   /admin/reload          热加载 keys.json     POST
   /health                号池健康             GET
@@ -49,7 +56,8 @@ def _load(name, rel):
 web = _load("tr_webui", os.path.join("webui", "server.py"))
 gw = _load("tr_gateway", os.path.join("gateway", "server.py"))
 
-GW_PATHS = {"/pool", "/health", "/healthz", "/admin/pool"}
+GW_PATHS = {"/pool", "/health", "/healthz", "/admin/pool",
+            "/ai.md", "/AI.md", "/connect.md"}
 
 
 class UnifiedHandler(web.Handler, gw.Handler):
@@ -175,6 +183,12 @@ def main():
     print(f"[*] 上游连接复用 {'开启' if gw.UPSTREAM_KEEPALIVE else '关闭'}"
           f"（每个上游最多闲置 {gw.CONN_POOL_MAX} 条 / 闲置 {gw.CONN_IDLE_TTL:g}s 丢弃）"
           f" —— 省掉每次 TCP + TLS 握手", flush=True)
+    # AI 诊断面：下游（脚本/agent/另一个模型）自己查统计和报错的入口，常开
+    print(f"[*] AI 诊断面 常开  /admin/diag "
+          f"（总览 / stats / errors / request / bad-bodies / selftest / help，"
+          f"只读，统计回看最近 {gw.DIAG_SCAN_LINES} 行请求日志）", flush=True)
+    print(f"[*] 连接说明 http://{host}:{port}/ai.md "
+          f"（Markdown，带密钥和全部接口，实时生成 · 换地址设 PUBLIC_BASE）", flush=True)
     # 策略文件写不进去时，页面点「保存」会 500（以前是 200 + 旧值，看着像成功）
     _ps = gw.policy_storage()
     if not _ps["writable"]:
