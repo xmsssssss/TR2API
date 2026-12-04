@@ -106,8 +106,17 @@ data/
 | `DEAD_KEY_COOLDOWN` | `21600` | 上游说 key 失效（Unauthorized / invalid api key）时的冷却 |
 | `DEAD_TRY_LIMIT` | `6` | 一次请求最多撞几把失效 key 就放弃 |
 | `SHORT_COOLDOWN` | `600` | 出口 IP 被拒（Forbidden / ip_not_allowed）的短冷却 |
-| `UPSTREAM_TIMEOUT` | `120` | 上游连接超时秒数 |
+| `UPSTREAM_TIMEOUT` | `120` | 上游 socket 超时（连接 + 每次 recv 的空闲上限） |
+| `UPSTREAM_HEADER_TIMEOUT` | `25` | **等响应头的单独超时**。流式上游是立刻回头再慢慢吐字，所以 N 秒还没头 = 这把 key 的通道不通，换一把比干等划算 |
+| `UPSTREAM_HEADER_BPS` | `10000` | 等头超时按请求体积再加 `体积 / BPS` 秒。上游的 prefill 在发响应头之前做，实测 262KB 体等头 17s、624KB 49s、1MB 58s —— 不按体积放宽，大提示词会被当成「通道不通」 |
+| `UPSTREAM_DEADLINE` | `240` | **单个下游请求的总墙钟预算**。超了直接 `504`，不再逐把 key 空转 |
+| `HEADER_TRY_LIMIT` | `4` | 一次请求最多换几把 key 等响应头（`25s × 4 ≈ 100s`，还在预算内） |
+| `TIMEOUT_RETRY_LIMIT` | `1` | 头到了但正文停住时最多再试几次。这类超时跟 key 无关，换 key 也救不回来 |
+| `NONSTREAM_VIA_STREAM` | `1` | 非流式请求改走上游流式 + 本地拼回。**这是长回答不被砍断的关键**，见下文；`0` = 原样转发 |
 | `NET_TRY_LIMIT` | `3` | 网络层失败几次后放弃（换 key 没用，都走同一个出口） |
+| `MAX_WORKERS` | `512` | **同时在线的工作线程上限**。SSE 长连接会一直占着线程，不封顶的话几百并发就是几百个 OS 线程；满了在 TCP 队列排队（背压），不是直接拒连。`0` = 不限 |
+| `LISTEN_BACKLOG` | `256` | TCP accept 队列长度。默认 5 太小，背压时会变成「连接被拒」 |
+| `CORS_ORIGIN` | `*` | `/v1/*` 的跨域来源。浏览器里的 NextChat / OpenWebUI 直连要靠它；**管理面 `/admin/*`、`/pool` 永远不开跨域**。设空字符串 = 完全关闭 |
 | `HEALTH_INTERVAL` | `600` | 体检一轮的间隔 |
 | `PROBE_BATCH` | `0` | 每轮最多探多少把 key，`0` = 全探 |
 | `PROBE_GAP` | `0.15` | 两次 probe 之间歇多久，别跟真实请求抢上游 |
@@ -785,11 +794,83 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 |---|---|---|---|
 | `401` | `invalid gateway token` | **下游自己的 key 错了**（只有这一种 401） | 换成 `/api/gateway/token` 里那把 |
 | `503` | `gateway_keys_rejected` | 号池里的 key 被上游连续拒绝（失效或出口 IP 不白名单） | 看 `/health` 的 `pool_vs_file`，`POST /admin/reload` 或重导数据；IP 问题就换代理节点 |
-| `504` | `upstream_timeout` | 连不上上游（`NET_TRY_LIMIT` 次连续网络故障） | 网络/代理问题，稍后重试 |
+| `504` | `upstream_timeout` | 上游在预算内一直没给数据（超时 / 网络故障） | 网关侧问题，跟你的密钥无关；按 `Retry-After` 重试 |
 | `502` | `upstream_error` | 其它失败 | 看响应里的 `message` |
 | `429` | `rate_limit_error` | 全池冷却中 / 号池为空 / 本次撞满 `RATE_TRY_LIMIT` 次 429 | 按 `Retry-After` 退避；限流类 90 秒后自动恢复 |
 
 上游返回的 `401 Unauthorized` 不会再原样透给下游 —— 那会让人误以为自己的 token 错了。网关会先换 key 重试（`DEAD_TRY_LIMIT` 次），全试完才用 `503` 说明真实原因。
+
+### 上游很慢 / 卡住：为什么以前会挂 361 秒
+
+现象是这样的：
+
+```
+502  361.80s  0  0  —  —  all keys failed: TimeoutError: The read operation timed out
+```
+
+三个问题叠在一起：
+
+1. **上游非流式是「憋完整个回答才吐第一个字节」。** 实测（2026-12）：40k 字符的提示词 + 1500 tokens 输出，非流式响应头在 **35.6s** 才到，而流式只要 **8.3s**。也就是说 socket 读超时对非流式请求等于「生成长度上限」—— 任何超过 `UPSTREAM_TIMEOUT`（120s）的回答必被砍断。
+2. **砍断之后还换 key 重试。** 3 把 × 120s = **361s**，然后回 502。下游客户端早就自己超时了，只剩网关在这儿空转。
+3. **日志和实际返回不一致。** 日志固定写 `502`，实际返回的是 `504`，监控页上看到「502 + TimeoutError」会把人往错方向带。
+
+现在的做法：
+
+- **非流式请求改走上游流式**（`NONSTREAM_VIA_STREAM=1`）。请求体加上 `stream: true` + `stream_options.include_usage`，网关自己把 SSE 拼回一个非流式 `chat.completion`；`/v1/responses` 更省事，`response.completed` 事件里带的就是完整成品。只要上游还在吐字，读超时就不会触发。
+- **等响应头和收正文分开计时。** 流式上游立刻回头，所以 `UPSTREAM_HEADER_TIMEOUT`（25s）没等到头就换下一把 key —— 这是「某把 key 的通道不通」最便宜的处理方式。头到了之后才用 `UPSTREAM_TIMEOUT`（120s）算空闲。
+- **等头超时按体积放宽**（`UPSTREAM_HEADER_BPS`，默认 10KB/s）。上游的 prefill 是在发响应头**之前**做的（实测流式请求 `t_head ≈ t_first`），所以提示词越大等头越久：262KB 体 ≈ 17s，624KB ≈ 49s，1MB ≈ 58s。固定 25s 会把大请求当成「通道不通」乱换 key。
+- **总预算封顶**（`UPSTREAM_DEADLINE`，240s）。每把 key 的 socket 超时都收在剩余预算之内，到点就 `504` + `Retry-After`，不会再出现 361 秒。
+- **日志里写的就是真正返回的状态码。**
+
+代价（都记日志）：
+
+- 非流式回答由网关拼装，形状是干净的 OpenAI `chat.completion`：`content` / `reasoning_content` / `tool_calls`（按 index 分槽合并） / `finish_reason` / `usage`。上游多出来的字段（`token_ids`、`routed_experts` 之类）不会带下去。
+- 上游如果无视 `stream: true` 硬回 JSON，网关照旧当非流式处理，不会出错。
+- 拼不出来（一个 chunk 都没有）时自动退回非流式重发一次，不会把空回答给下游。
+- 想回到老行为：`NONSTREAM_VIA_STREAM=0`。
+
+对应的测试是 `gateway/test_timeout.py`（mock 用模型名带 `stall` 模拟「收了请求一个字节都不吐」）。
+
+## 对外协议与并发：这一轮补的四件事
+
+`gateway/test_scale.py` 逐条验证，跑一遍就全绿。
+
+### 1. `/v1/*` 的跨域（以前浏览器直连必挂）
+
+`app.py` 里有个 `do_OPTIONS`，但**单独跑 `gateway/server.py` 时根本没有这个方法**，正常响应也不带 CORS 头。浏览器里的 NextChat / OpenWebUI / LobeChat 直连 `/v1/chat/completions` 会直接被预检挡掉。
+
+现在：`do_OPTIONS` 在 `Handler` 里（`app.py` 转调同一份），预检 `204` + `Access-Control-Allow-Origin`，并且 **JSON / 流式 / 聚合三条出站路径都补了 CORS 头**。
+
+管理面 `/admin/*`、`/pool` **永远不开跨域**（预检直接 403）：那些接口能改模型策略、加删对外 key、把整池打进冷却，开了 `*` 等于任何网页都能跨域操作。想收紧来源用 `CORS_ORIGIN=https://chat.example.com`，设空字符串则完全关闭。
+
+### 2. `n > 1` 的流式聚合（以前多个 choice 会被拼到一起）
+
+非流式请求改走流式之后，网关要自己把 SSE 拼回 `chat.completion`。以前只有一个槽：`content` / `reasoning_content` / `tool_calls` 全塞进同一个 `message`，`choices` 硬编码 `index: 0`。下游要 `n=2` 时，两个候选的正文会被**串成一段**。
+
+现在按 chunk 里的 `choice.index` 分槽累加，最后按 index 排序输出，每个 choice 保留自己的 `finish_reason`；`tool_calls` 也按 choice 分开，自动补的 id 在多 choice 时带上 choice 前缀（`call_1_0`），避免跨 choice 撞名。
+
+### 3. 请求日志异步落盘（以前同步写文件会拖慢整机）
+
+`ReqLog.add()` 原来在**请求线程里**做 `open / write / close`。并发一高，所有工作线程都堵在同一个文件锁和磁盘 flush 上；Docker 数据卷（bind mount / NFS）尤其明显 —— 表现是「上游很快，网关却整体变慢」。
+
+现在请求线程只做内存累加 + `put_nowait`，由一条 `reqlog-writer` 线程攒批落盘（每 200 条或 200ms 一次）。
+
+- `/admin/requests` 的聚合数**立刻**是对的（内存累加不等落盘）；
+- 队列有界（2 万条），满了丢最旧的日志行并在 `dropped` 里计数 —— 只影响落盘审计，不影响统计；
+- 退出时 `REQLOG.stop()` 把队列写完再走。
+
+### 4. 工作线程封顶（以前并发一高就是几百个 OS 线程）
+
+`ThreadingHTTPServer` 是「一个连接一个线程」，SSE 长连接会把这个线程占满几十秒。几百个并发流就是几百个 OS 线程，每线程约 1MB 栈，加上切换开销直接把机器拖死。
+
+现在 `BoundedThreadingServer` 用信号量给工作线程封顶（`MAX_WORKERS`，默认 512）：
+
+- 没到上限 → 正常起线程，和以前完全一样；
+- 到上限 → accept 循环阻塞在信号量上，连接在 TCP backlog（`LISTEN_BACKLOG`，默认 256）里排队，形成**背压**而不是无限吃内存或直接拒连。
+
+`app.py` 的 `UnifiedServer` 也继承这一份 —— 注册机 UI 和 `/v1` 共用同一个 accept 循环。`MAX_WORKERS=0` 回到老行为。
+
+`test_scale.py` 里用 `MAX_WORKERS=2` 打 6 个慢请求：全部 200，总耗时 6.2s（= 6÷2 × 2s），证明是真排队而不是无限起线程。
 
 ## key 有效期、白名单与自动续期
 

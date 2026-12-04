@@ -24,8 +24,10 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 MOCK_PORT = 8798
-GW_PORT = 8898
-EMPTY_GW_PORT = 8897
+# 8898/8897 会被本机上别的常驻服务占掉（Windows 上是独占绑定，抢不过来），
+# 换到确认空闲的端口，免得测试挂在一个跟代码无关的绑定失败上。
+GW_PORT = 8893
+EMPTY_GW_PORT = 8892
 TMP = os.path.join(HERE, "_test")
 os.makedirs(TMP, exist_ok=True)
 

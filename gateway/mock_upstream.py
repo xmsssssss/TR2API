@@ -20,6 +20,12 @@ STATS = {}
 LAST = {}          # path → 收到的最后一个请求体，测试用来断言网关到底改成了什么
 LOCK = threading.Lock()
 DELAY = float(__import__("os").environ.get("MOCK_DELAY", "0.25"))
+# 模型名里带 "stall" 时：收了请求，一个字节都不吐，直到 STALL 秒过去。
+# 专门用来验证网关的读超时 / 总预算 / 504 —— 真上游卡死就是这样。
+STALL = float(__import__("os").environ.get("MOCK_STALL", "30"))
+# 模型名里带 "slow" 时：总耗时超过网关的读超时，但每片之间只隔 SLOW 秒。
+# 用来对比「流式能活、非流式必被砍」。
+SLOW = float(__import__("os").environ.get("MOCK_SLOW", "1.2"))
 # 假用量：带缓存命中，专门用来验证网关按 cache_ratio 改写后发下游。
 # 三种口径都带上（OpenAI / DeepSeek / Anthropic），网关应该同步改成一致的值。
 USAGE = {
@@ -332,6 +338,43 @@ class H(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _sse(self, obj):
+        chunk = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
+        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+        self.wfile.flush()
+
+    def _stream_responses(self, body, usage):
+        """/v1/responses 的流式：照真上游的样子发，
+        最后一个 response.completed 事件里带完整成品（网关就是靠它拼回非流式的）。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        rid = "resp_mock"
+        self._sse({"type": "response.created", "sequence_number": 0,
+                   "response": {"id": rid, "object": "response", "status": "in_progress"}})
+        for i in range(3):
+            self._sse({"type": "response.output_text.delta", "sequence_number": i + 1,
+                       "item_id": "msg_mock", "output_index": 0, "content_index": 0,
+                       "delta": f"tok{i}"})
+        final = {
+            "id": rid, "object": "response", "created_at": int(time.time()),
+            "model": body.get("model", "mock-model"), "status": "completed",
+            "output": [{"type": "message", "id": "msg_mock", "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "tok0tok1tok2",
+                                     "annotations": []}]}],
+            "usage": {"input_tokens": usage["prompt_tokens"],
+                      "output_tokens": usage["completion_tokens"],
+                      "total_tokens": usage["total_tokens"],
+                      "input_tokens_details": {
+                          "cached_tokens": usage["prompt_tokens_details"]["cached_tokens"]}},
+        }
+        self._sse({"type": "response.completed", "sequence_number": 9, "response": final})
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/stats":
@@ -369,18 +412,65 @@ class H(BaseHTTPRequestHandler):
         bump(key, +1)
         try:
             time.sleep(DELAY)
-            usage = USAGE_COLD if "nocache" in str(body.get("model") or "") else USAGE
+            model = str(body.get("model") or "")
+            usage = USAGE_COLD if "nocache" in model else USAGE
+            if "stall" in model:
+                # 上游卡死：连响应头都不发，让网关的 socket 读超时生效
+                try:
+                    time.sleep(STALL)
+                except Exception:
+                    pass
+                self.close_connection = True
+                return
+            # slow 模型：总耗时 > 网关的读超时，但每片之间只隔 SLOW 秒。
+            # 流式能活下来（一直在吐字），非流式必被砍（全程静默）。
+            slow = "slow" in model
+            # multi 模型：n=2 的两个 choice，用来验证网关按 choice.index 分别聚合。
+            multi = "multi" in model
+            if path.endswith("/responses") and body.get("stream"):
+                return self._stream_responses(body, usage)
             if path.endswith("/chat/completions") and body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                for i in range(3):
+                if multi:
+                    for i in range(3):
+                        chs = [{"index": c, "delta": {"content": f"c{c}tok{i}"}}
+                               for c in (0, 1)]
+                        chunk = (json.dumps({"id": "mock", "object": "chat.completion.chunk",
+                                             "choices": chs}, ensure_ascii=False)
+                                 + "\n\n")
+                        chunk = ("data: " + chunk).encode()
+                        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                    fin = json.dumps({"id": "mock", "object": "chat.completion.chunk",
+                                      "choices": [{"index": 0, "delta": {},
+                                                   "finish_reason": "stop"},
+                                                  {"index": 1, "delta": {},
+                                                   "finish_reason": "length"}]},
+                                     ensure_ascii=False)
+                    fb = ("data: " + fin + "\n\n").encode()
+                    self.wfile.write(b"%x\r\n" % len(fb) + fb + b"\r\n")
+                    self.wfile.flush()
+                    u = json.dumps({"id": "mock", "object": "chat.completion.chunk",
+                                    "choices": [], "usage": usage}, ensure_ascii=False)
+                    uu = ("data: " + u + "\n\n").encode()
+                    self.wfile.write(b"%x\r\n" % len(uu) + uu + b"\r\n")
+                    self.wfile.flush()
+                    done = b'data: [DONE]\n\n'
+                    self.wfile.write(b"%x\r\n" % len(done) + done + b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                n, gap = (5, SLOW) if slow else (3, 0.05)
+                for i in range(n):
                     chunk = (f'data: {{"id":"mock","choices":[{{"delta":{{"content":"tok{i}"}}}}]}}\n\n').encode()
                     self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                     self.wfile.flush()
-                    time.sleep(0.05)
+                    time.sleep(gap)
                 # 默认 OpenAI 流式契约：最后一条带 usage
                 u = json.dumps({"id": "mock", "object": "chat.completion.chunk",
                                 "choices": [], "usage": usage}, ensure_ascii=False)
@@ -392,6 +482,23 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
                 return
+            if slow:
+                # 非流式：真上游就是憋完整个回答才吐第一个字节，这里照做
+                time.sleep(SLOW * 5)
+            if multi:
+                return self._send_json(200, {
+                    "id": "chatcmpl-mock", "object": "chat.completion",
+                    "created": int(time.time()), "model": body.get("model", "mock-model"),
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant",
+                                                 "content": f"m0 {key[-4:]}"},
+                         "finish_reason": "stop"},
+                        {"index": 1, "message": {"role": "assistant",
+                                                 "content": f"m1 {key[-4:]}"},
+                         "finish_reason": "length"},
+                    ],
+                    "usage": usage,
+                })
             return self._send_json(200, {
                 "id": "chatcmpl-mock", "object": "chat.completion", "created": int(time.time()),
                 "model": body.get("model", "mock-model"),

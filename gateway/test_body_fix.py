@@ -316,11 +316,17 @@ def main():
     ctrl, _ = post(MOCK_PORT, "/v1/responses", clean_resp)
     st, txt = post(GW_PORT, "/v1/responses", clean_resp)
     sent = last("/v1/responses")
-    same = (json.dumps(sent, sort_keys=True, ensure_ascii=False)
+    # 网关会把非流式请求改成上游流式（stream/stream_options 是传输层的事，
+    # 不是「归一化」），所以比干净体之前先把这两个字段摘掉。
+    body_wo_transport = {k: v for k, v in sent.items()
+                         if k not in ("stream", "stream_options")}
+    same = (json.dumps(body_wo_transport, sort_keys=True, ensure_ascii=False)
             == json.dumps(clean_resp, sort_keys=True, ensure_ascii=False))
-    print(f"    直连={ctrl} 走网关={st} 送到上游的体未改动={'是' if same else '否'}")
-    if not (ctrl == 200 and st == 200 and same):
-        fails.append(f"干净请求被改坏: {ctrl}/{st} same={same} {txt[:60]}")
+    via_stream = sent.get("stream") is True
+    print(f"    直连={ctrl} 走网关={st} 送到上游的体未改动={'是' if same else '否'} "
+          f"改走上游流式={'是' if via_stream else '否'}")
+    if not (ctrl == 200 and st == 200 and same and via_stream):
+        fails.append(f"干净请求被改坏: {ctrl}/{st} same={same} stream={via_stream} {txt[:60]}")
 
     # ---------------- chat tool_calls：上游报 messages[i]: missing field `id`
     print("[17] chat assistant.tool_calls 缺 id / 缺 type / function:null")

@@ -23,6 +23,7 @@ import collections
 import http.client
 import json
 import os
+import queue
 import secrets
 import sys
 import threading
@@ -50,6 +51,13 @@ KEYS_FILE = os.environ.get("KEYS_FILE") or os.path.join(DATA_DIR, "keys.json")
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(GW_DATA, "pool_state.json")
 TOKENS_FILE = os.environ.get("TOKENS_FILE") or os.path.join(GW_DATA, "gateway_tokens.json")
 REQ_FILE = os.environ.get("REQ_FILE") or os.path.join(GW_DATA, "requests.jsonl")
+# /v1/* 的跨域来源。默认 *（OpenAI 兼容接口本来就不带 cookie，靠 Bearer 鉴权）。
+# 想收紧就设成具体站点，例如 https://chat.example.com；设空字符串 = 完全关闭跨域。
+CORS_ORIGIN = os.environ.get("CORS_ORIGIN", "*").strip()
+# 并发上限：同时在跑的工作线程数（每个 SSE 连接占一个）。0 = 不限，回到老行为。
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "512"))
+# TCP accept 队列长度。默认 5 太小，背压时会直接「连接被拒」。
+LISTEN_BACKLOG = int(os.environ.get("LISTEN_BACKLOG", "256"))
 def _dir_writable(d):
     """目录能不能新建文件（只判写，不判读）。"""
     try:
@@ -270,7 +278,16 @@ def _blank_agg():
 
 
 class ReqLog:
-    """每次 /v1 调用的记录：模型、状态、耗时、prompt/completion token、缓存命中。"""
+    """每次 /v1 调用的记录：模型、状态、耗时、prompt/completion token、缓存命中。
+
+    落盘走「内存队列 + 单写线程批量 flush」，不在请求线程里做文件 I/O。
+    以前 add() 是同步 open/write/close：并发一高，所有工作线程都堵在
+    同一个文件锁和磁盘 flush 上，Docker 数据卷（NFS / bind mount）尤其明显，
+    表现是「上游很快，网关却整体变慢」。现在请求线程只做内存累加 + put_nowait。
+    """
+
+    FLUSH_INTERVAL = 0.2      # 最长攒多久刷一次盘
+    FLUSH_BATCH = 200         # 攒够这么多条立刻刷
 
     def __init__(self, path=REQ_FILE, mem=500):
         self.path = path
@@ -280,6 +297,13 @@ class ReqLog:
         self.by_model = {}
         self.by_status = {}
         self.started = time.time()
+        # 有界队列：宁可丢最旧的日志行，也不让日志把内存吃光
+        self._q = queue.Queue(maxsize=20000)
+        self._dropped = 0
+        self._stop = threading.Event()
+        self._writer = threading.Thread(target=self._write_loop,
+                                        name="reqlog-writer", daemon=True)
+        self._writer.start()
 
     # --- 累加
     @staticmethod
@@ -306,9 +330,49 @@ class ReqLog:
             self._acc(bm, rec)
             s = str(rec.get("status") or "-")
             self.by_status[s] = self.by_status.get(s, 0) + 1
+        # 落盘交给后台线程，请求线程不做文件 I/O
         try:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            self._q.put_nowait(json.dumps(rec, ensure_ascii=False))
+        except queue.Full:
+            self._dropped += 1
+
+    def _write_loop(self):
+        """单线程批量落盘：攒够一批或等够一个间隔就写一次，减少 open/close 次数。"""
+        buf = []
+        while True:
+            stopping = self._stop.is_set()
+            try:
+                buf.append(self._q.get(timeout=self.FLUSH_INTERVAL))
+            except queue.Empty:
+                pass
+            # 继续把队列里已有的掏空（最多一批）
+            while len(buf) < self.FLUSH_BATCH:
+                try:
+                    buf.append(self._q.get_nowait())
+                except queue.Empty:
+                    break
+            if buf:
+                try:
+                    with open(self.path, "a", encoding="utf-8") as f:
+                        f.write("\n".join(buf) + "\n")
+                except Exception:
+                    pass
+                buf = []
+            if stopping and self._q.empty():
+                return
+
+    def flush(self, timeout=3.0):
+        """把队列里剩的写完（关机 / 测试收尾用）。"""
+        end = time.time() + timeout
+        while not self._q.empty() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(self.FLUSH_INTERVAL + 0.02)
+
+    def stop(self):
+        self.flush()
+        self._stop.set()
+        try:
+            self._writer.join(timeout=2)
         except Exception:
             pass
 
@@ -347,7 +411,9 @@ class ReqLog:
             if a["prompt_tokens"] else 0.0
         a["avg_seconds"] = round(a["seconds"] / a["requests"], 2) if a["requests"] else 0.0
         return {"ok": True, "totals": a, "by_model": by_model, "by_status": by_status,
-                "recent": rows, "since": self.started, "file": self.path}
+                "recent": rows, "since": self.started, "file": self.path,
+                # 队列满时丢掉的日志行数（只影响落盘审计，不影响聚合统计）
+                "dropped": self._dropped}
 
 
 REQLOG = ReqLog()
@@ -504,6 +570,183 @@ def inject_usage(body):
         return body, j
     j["stream_options"] = {**(so if isinstance(so, dict) else {}), "include_usage": True}
     return json.dumps(j, ensure_ascii=False).encode("utf-8"), j
+
+
+def agg_kind(path):
+    """这条路径能不能「上游流式 + 本地聚合」。返回 chat / responses / ""。"""
+    p = (path or "").rstrip("/")
+    if p.endswith("/chat/completions"):
+        return "chat"
+    if p.endswith("/responses"):
+        return "responses"
+    return ""
+
+
+def to_stream_body(body):
+    """把非流式请求体改成 stream=true + include_usage。失败返回 (None, None)。"""
+    try:
+        j = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None, None
+    if not isinstance(j, dict):
+        return None, None
+    return inject_usage(json.dumps({**j, "stream": True}, ensure_ascii=False).encode("utf-8"))
+
+
+def _sse_lines(resp, sink):
+    """逐行读上游 SSE，把 data: 后面的 JSON 交给 sink；返回读到的字节数。
+
+    这里刻意不缓冲整段响应：聚合本身就是逐块累加，没必要把几 MB 的
+    原始 SSE 全留在内存里。读超时照常往上抛，由调用方决定重试。
+    """
+    buf = b""
+    n = 0
+    while True:
+        chunk = resp.read(4096)
+        if not chunk:
+            break
+        n += len(chunk)
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            s = line.strip()
+            if not s.startswith(b"data:"):
+                continue
+            p = s[5:].strip()
+            if not p or p == b"[DONE]":
+                continue
+            try:
+                j = json.loads(p.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if isinstance(j, dict):
+                sink(j)
+    return n
+
+
+def collect_chat_stream(resp):
+    """把上游 chat.completion.chunk 流拼回一个非流式 chat.completion 对象。
+
+    返回 (obj, usage, err)。obj 为 None 表示没拼出可用结果（调用方退回非流式重发）。
+    拼装规则按上游实测的 delta 形状来：content / reasoning_content 是纯追加，
+    tool_calls 按 index 分槽，第一片带 id+type+name，后面只有 arguments 碎片。
+
+    多个 choice（n>1）按 chunk 里的 choice.index 分别累加，最后按 index 排序输出；
+    以前只有一个槽，n>1 时所有 choice 的正文会被拼进同一个 message。
+    """
+    meta = {}
+    slots = {}          # choice.index -> {"content","reasoning","tools","finish"}
+    usage = None
+
+    def slot_of(i):
+        s = slots.get(i)
+        if s is None:
+            s = {"content": [], "reasoning": [], "tools": {}, "finish": None}
+            slots[i] = s
+        return s
+
+    def sink(j):
+        nonlocal usage
+        for k in ("id", "created", "model", "system_fingerprint"):
+            if j.get(k) is not None and k not in meta:
+                meta[k] = j[k]
+        if isinstance(j.get("usage"), dict):
+            usage = j["usage"]
+        for ch in j.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            cidx = ch.get("index")
+            if not isinstance(cidx, int):
+                cidx = 0
+            s = slot_of(cidx)
+            d = ch.get("delta")
+            if isinstance(d, dict):
+                if isinstance(d.get("content"), str) and d["content"]:
+                    s["content"].append(d["content"])
+                rc = d.get("reasoning_content")
+                if isinstance(rc, str) and rc:
+                    s["reasoning"].append(rc)
+                for tc in d.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = tc.get("index")
+                    if not isinstance(idx, int):
+                        idx = len(s["tools"])
+                    slot = s["tools"].setdefault(
+                        idx, {"id": "", "type": "function",
+                              "function": {"name": "", "arguments": ""}})
+                    if tc.get("id") and not slot["id"]:
+                        slot["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        slot["type"] = str(tc["type"])
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if fn.get("name") and not slot["function"]["name"]:
+                            slot["function"]["name"] = str(fn["name"])
+                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            slot["function"]["arguments"] += fn["arguments"]
+            if ch.get("finish_reason"):
+                s["finish"] = ch["finish_reason"]
+
+    _sse_lines(resp, sink)
+
+    if not any(s["content"] or s["reasoning"] or s["tools"] or s["finish"]
+               for s in slots.values()):
+        return None, usage, "上游流式没吐出任何内容"
+    single = len(slots) <= 1
+    choices = []
+    for cidx in sorted(slots):
+        s = slots[cidx]
+        msg = {"role": "assistant", "content": "".join(s["content"]) or None}
+        if s["reasoning"]:
+            msg["reasoning_content"] = "".join(s["reasoning"])
+        if s["tools"]:
+            out = []
+            for tidx in sorted(s["tools"]):
+                t = s["tools"][tidx]
+                if not t["id"]:
+                    t["id"] = f"call_{tidx}" if single else f"call_{cidx}_{tidx}"
+                if not t["function"]["arguments"]:
+                    t["function"]["arguments"] = "{}"
+                out.append(t)
+            msg["tool_calls"] = out
+        choices.append({
+            "index": cidx,
+            "message": msg,
+            "finish_reason": s["finish"] or ("tool_calls" if s["tools"] else "stop"),
+        })
+    obj = {
+        "id": meta.get("id") or "chatcmpl-gw",
+        "object": "chat.completion",
+        "created": int(meta.get("created") or time.time()),
+        "model": meta.get("model") or "",
+        "choices": choices,
+    }
+    if meta.get("system_fingerprint"):
+        obj["system_fingerprint"] = meta["system_fingerprint"]
+    if usage:
+        obj["usage"] = usage
+    return obj, usage, ""
+
+
+def collect_responses_stream(resp):
+    """上游 /v1/responses 的 SSE 里 response.completed 事件带的就是完整成品对象，
+    直接拿它当非流式结果 —— 不用自己拼 output 数组，形状天然一致。"""
+    final, err = None, ""
+
+    def sink(j):
+        nonlocal final, err
+        t = j.get("type")
+        if t == "response.completed" and isinstance(j.get("response"), dict):
+            final = j["response"]
+        elif t in ("response.failed", "error"):
+            e = j.get("error") or (j.get("response") or {}).get("error")
+            err = str(e or t)[:200]
+
+    _sse_lines(resp, sink)
+    if final is None:
+        return None, err or "上游流式里没有 response.completed 事件"
+    return final, ""
 
 
 # ------------------------------------------------------------------ 请求体兼容
@@ -1867,6 +2110,33 @@ UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "120"))
 # 连续几次「网络层失败」（连不上 / SSL EOF / 超时）就放弃本次请求。
 # 这类故障换 key 也没用（全都走同一个出口），逐把重试只会让客户端干等到超时。
 NET_TRY_LIMIT = int(os.environ.get("NET_TRY_LIMIT", "3"))
+# 单个下游请求的总墙钟预算（秒）。以前没有上限：每把 key 各 120s 读超时，
+# 3 把就是 361s 才回 502 —— 下游早就自己超时了，网关还在挨个空转。
+UPSTREAM_DEADLINE = int(os.environ.get("UPSTREAM_DEADLINE", "240"))
+# 「连响应头都没等到」的单独超时。流式请求上游是立刻回头、再慢慢吐字的，
+# 所以 N 秒还不见响应头 = 这把 key 的通道不通/排队排死，换一把比干等划算得多。
+# 非流式上游是憋完才发头，这种情况不用这个超时（见 _proxy 里的 hdr_to）。
+UPSTREAM_HEADER_TIMEOUT = int(os.environ.get("UPSTREAM_HEADER_TIMEOUT", "25"))
+# 但上游的 prefill 是在发响应头之前做的（实测流式请求的 t_head ≈ t_first），
+# 提示词越大等头越久：262KB 体 ≈ 17s，624KB ≈ 49s，1MB ≈ 58s。
+# 所以等头超时按体积加：base + 体积 / BYTES_PER_SEC，否则大请求会被当成「通道不通」。
+UPSTREAM_HEADER_BPS = int(os.environ.get("UPSTREAM_HEADER_BPS", "10000"))
+# 一次请求里最多换几把 key 等响应头。25s × 4 ≈ 100s，还在预算之内。
+HEADER_TRY_LIMIT = int(os.environ.get("HEADER_TRY_LIMIT", "4"))
+# 读超时最多重试几次（0 = 一次超时直接放弃）。超时的含义是「上游慢/卡住」，
+# 不是这把 key 坏了：换一把 key 重发同一个生成，多半还是超时。
+TIMEOUT_RETRY_LIMIT = int(os.environ.get("TIMEOUT_RETRY_LIMIT", "1"))
+# 非流式请求改成「上游走流式 + 本地拼回非流式」。
+# 实测上游非流式是憋完整个回答才吐第一个字节（响应头和 body 同时到），
+# 所以 socket 读超时实际等于「生成长度上限」：超过 120s 的回答必被砍断，
+# 再被重试砍两遍 → 361s 之后 all keys failed。改流式后只要还在吐字就不算超时。
+NONSTREAM_VIA_STREAM = int(os.environ.get("NONSTREAM_VIA_STREAM", "1"))
+
+
+def header_timeout(body_len):
+    """等响应头允许多久：上游 prefill 在发头之前做，提示词越大等越久。"""
+    extra = (body_len or 0) / max(1, UPSTREAM_HEADER_BPS)
+    return UPSTREAM_HEADER_TIMEOUT + extra
 
 # 429 的冷却时长。以前 429 走默认 COOLDOWN(24h)，而上游限流常常是「同一出口 IP
 # 打太猛」—— 一次请求里 432 把 key 全被 429，全部冷却 24h 还落盘，重启也救不回，
@@ -2272,6 +2542,41 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    # --- 跨域
+    def _cors_path(self):
+        """只有 /v1/* 开跨域。管理面（/admin/*、/pool）绝不开 ——
+        那些接口能改策略、加删对外 key、把整池打进冷却，
+        开了 Access-Control-Allow-Origin:* 等于任何网页都能跨域操作。"""
+        try:
+            return urllib.parse.urlparse(self.path).path.startswith("/v1/")
+        except Exception:
+            return False
+
+    def _cors(self):
+        """给 /v1/* 的响应补 CORS 头（浏览器里的 NextChat / OpenWebUI 等直连要用）。"""
+        if not CORS_ORIGIN or not self._cors_path():
+            return
+        self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
+        self.send_header("Access-Control-Allow-Headers",
+                         "Authorization, Content-Type, x-api-key, OpenAI-Beta, "
+                         "X-Stainless-Lang, X-Stainless-Package-Version")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        if CORS_ORIGIN != "*":
+            self.send_header("Vary", "Origin")
+
+    def do_OPTIONS(self):
+        """预检。单独跑 gateway/server.py 时以前没有这个方法，浏览器直连必失败。"""
+        if not self._cors_path():
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # --- 小工具
     def _json(self, code, obj, extra=None):
         raw = json.dumps(obj, ensure_ascii=False).encode()
@@ -2279,6 +2584,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self._cors()
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -2634,30 +2940,63 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         dead_tries = 0        # 本次请求里撞到「key 失效/出口被拒」的次数
         rate_tries = 0        # 本次请求里撞到上游 429 的次数
         net_tries = 0         # 本次请求里连不上上游的次数
+        timeout_tries = 0     # 本次请求里「上游一直不吐数据」的次数
+        hdr_tries = 0         # 本次请求里「连响应头都没等到」的次数
+        deadline = t0 + UPSTREAM_DEADLINE
+        # 下游要非流式、但上游非流式会憋到生成完才吐字节 —— 改走流式再本地拼回来。
+        # 聚合失败过一次就退回非流式，别在同一条请求上反复折腾。
+        kind = agg_kind(path) if (NONSTREAM_VIA_STREAM and not stream_req) else ""
+        stream_body, agg_failed, agg_tries = None, False, 0
 
         for attempt in range(max_try):
+            left = deadline - time.time()
+            if left <= 1:
+                log(f"[!] 上游预算 {UPSTREAM_DEADLINE}s 用完，放弃本次请求：{last_err[:60]}")
+                break
             try:
-                st = POOL.acquire(timeout=120)
+                st = POOL.acquire(timeout=max(1, min(120, left)))
             except NoKeyAvailable as e:
                 POOL.bump("failed")
                 self._log_req(path, model, t0, 429, False, err=f"pool exhausted: {e}")
                 return self._err(429, f"pool exhausted: {e}", "rate_limit_error",
                                  {"Retry-After": str(getattr(e, "retry_after", 60))})
             conn = None
+            send_body, via_stream = body, False
+            if kind and not agg_failed:
+                if stream_body is None:
+                    stream_body = to_stream_body(body)[0]
+                if stream_body is not None:
+                    send_body, via_stream = stream_body, True
+            phase = "header"        # header = 还没等到响应头；body = 头到了在收正文
+            hdr_to = UPSTREAM_TIMEOUT   # 兜底：真出意外时日志里也有个数字
             try:
-                conn = make_conn(parsed.scheme, host, port, timeout=UPSTREAM_TIMEOUT)
-                headers = {"Authorization": f"Bearer {st.key}", "Accept": self.headers.get("Accept") or "application/json",
+                # 等响应头用短超时（流式上游立刻回头），收正文用长超时（慢慢吐字很正常）。
+                # 非流式上游是憋完才发头，那种情况只能给足 UPSTREAM_TIMEOUT。
+                hdr_to = (header_timeout(len(send_body)) if (via_stream or stream_req)
+                          else UPSTREAM_TIMEOUT)
+                conn = make_conn(parsed.scheme, host, port,
+                                 timeout=max(1.0, min(hdr_to, left)))
+                headers = {"Authorization": f"Bearer {st.key}",
+                           "Accept": "text/event-stream" if via_stream
+                           else (self.headers.get("Accept") or "application/json"),
                            "Accept-Encoding": "identity"}
                 ctype = self.headers.get("Content-Type")
                 if ctype:
                     headers["Content-Type"] = ctype
-                if body:
-                    headers["Content-Length"] = str(len(body))
+                if send_body:
+                    headers["Content-Length"] = str(len(send_body))
                 for extra in ("OpenAI-Beta", "X-Stainless-Lang", "X-Stainless-Package-Version"):
                     if self.headers.get(extra):
                         headers[extra] = self.headers.get(extra)
-                conn.request(method, target, body=body or None, headers=headers)
+                conn.request(method, target, body=send_body or None, headers=headers)
                 resp = conn.getresponse()
+                phase = "body"
+                try:
+                    # 头到了：正文按「空闲超时」算，且不超总预算
+                    conn.sock.settimeout(max(1.0, min(UPSTREAM_TIMEOUT,
+                                                     deadline - time.time())))
+                except Exception:
+                    pass
 
                 if resp.status == 429 or resp.status in (401, 403):
                     raw = resp.read()
@@ -2728,10 +3067,42 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
-                    usage = self._pipe_stream(resp)
+                    if stream_req:
+                        usage = self._pipe_stream(resp)
+                        POOL.bump("ok")
+                        self._log_req(path, model, t0, resp.status, True, usage=usage,
+                                      stream=True, key=st.key)
+                        return
+                    # 下游要的是非流式：这段 SSE 要么是我们为了躲读超时自己改出来的，
+                    # 要么上游压根不认 stream 标志硬回了流 —— 两种都本地拼回一个 JSON。
+                    ak = kind or agg_kind(path) or "chat"
+                    if ak == "responses":
+                        obj, aerr = collect_responses_stream(resp)
+                        a_usage = parse_usage(obj) if obj else None
+                    else:
+                        obj, a_usage, aerr = collect_chat_stream(resp)
+                    if obj is None:
+                        agg_failed = True
+                        agg_tries += 1
+                        POOL.bump("failed")
+                        last_err = f"流式聚合失败: {aerr}"
+                        log(f"[!] {path} {last_err}，改用非流式重发")
+                        if agg_tries >= 2:
+                            break
+                        conn.close()
+                        conn = None
+                        continue
+                    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                    if _policy["free_only"] and path.rstrip("/") == "/v1/models":
+                        raw, usage = filter_models(raw), a_usage
+                    else:
+                        raw, usage = fix_json_body(raw)
+                        if usage is None:
+                            usage = a_usage
                     POOL.bump("ok")
-                    self._log_req(path, model, t0, resp.status, True, usage=usage,
-                                  stream=True, key=st.key)
+                    self._log_req(path, model, t0, 200, True, usage=usage,
+                                  stream=False, key=st.key)
+                    self._pipe_json(raw)
                     return
                 raw = resp.read()
                 # 兜底：形状归一化还没覆盖到的写法，上游会回 serde 那句 400。
@@ -2747,6 +3118,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     if SAFE_RETRY and not safe_used and safe_body:
                         safe_used = True
                         body = safe_body
+                        stream_body = None   # 体换了，流式版也得跟着重算
                         log(f"[retry] {path} 上游 {resp.status} 形状错误（{note}），"
                             f"改用扁平化请求重试一次")
                         dump_bad(path, "上游 serde 400（压平前）", parsed_body, note)
@@ -2774,6 +3146,26 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 POOL.mark_error(st, f"upstream error: {e}")
                 POOL.bump("failed")
                 last_err = f"{type(e).__name__}: {e}"
+                is_timeout = isinstance(e, TimeoutError) or "timed out" in str(e).lower()
+                if is_timeout and phase == "header":
+                    # 头都没等到：这把 key 的通道不通 / 排队排死。换一把只花一个短超时，
+                    # 比对着同一把死等 UPSTREAM_TIMEOUT 划算得多。
+                    hdr_tries += 1
+                    log(f"[!] key {st.masked} 等了 {hdr_to:.0f}s 连响应头都没有"
+                        f"（请求体 {len(send_body or b'')} 字节），"
+                        f"换下一把（本次第 {hdr_tries} 把）")
+                    if hdr_tries >= HEADER_TRY_LIMIT:
+                        break
+                    continue
+                if is_timeout:
+                    # 头到了、正文却停住 = 上游这次生成卡住了。跟 key 无关，
+                    # 换 key 重发同一个生成多半还是卡，所以只重试一次。
+                    timeout_tries += 1
+                    log(f"[!] 上游 {time.time() - t0:.0f}s 时正文断了"
+                        f"（本次第 {timeout_tries} 次超时）：{last_err[:60]}")
+                    if timeout_tries > TIMEOUT_RETRY_LIMIT:
+                        break
+                    continue
                 net_tries += 1
                 if net_tries >= NET_TRY_LIMIT:
                     # 连不上上游换 key 也没用（都走同一个出口），别再逐把空转
@@ -2810,12 +3202,18 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                           stream=stream_req)
             self._send_cached(status, hdrs, raw)
             return
-        self._log_req(path, model, t0, 502, False, err=f"all keys failed: {last_err}",
+        # 日志里的状态码必须就是真正返回给下游的那个：以前这里固定写 502、
+        # 实际却回 504，监控页上看到「502 + TimeoutError」会把人往错方向带。
+        net_total = net_tries + timeout_tries + hdr_tries
+        code = 504 if net_total else 502
+        self._log_req(path, model, t0, code, False, err=f"all keys failed: {last_err}",
                       stream=stream_req)
-        if net_tries > 0:
-            # 全是网络层故障：502/504 比 401 有用得多，下游能据此重试而不是查密钥
-            return self._err(504, f"upstream network failure after {net_tries} tries: "
-                                  f"{last_err}", "upstream_timeout")
+        if net_total:
+            # 全是网络层故障/超时：502/504 比 401 有用得多，下游能据此重试而不是查密钥
+            return self._err(504, f"upstream gave no data for {time.time() - t0:.0f}s "
+                                  f"after {net_total} tries (last: {last_err}). "
+                                  f"网关侧的上游超时，跟你的密钥无关，稍后重试即可。",
+                             "upstream_timeout", {"Retry-After": "5"})
         return self._err(502, f"all keys failed: {last_err}", "upstream_error")
 
     def _send_cached(self, status, headers, raw):
@@ -2825,6 +3223,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 continue
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
+        self._cors()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -2851,6 +3250,24 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 continue
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _pipe_json(self, raw, status=200):
+        """本地聚合出来的非流式结果：自己发头。
+
+        不能抄上游的头 —— 那是 text/event-stream + chunked，
+        照抄过去下游会按流解析一个定长 JSON，直接卡死。
+        """
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
         self.end_headers()
         try:
             self.wfile.write(raw)
@@ -2865,6 +3282,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 continue
             self.send_header(k, v)
         self.send_header("Transfer-Encoding", "chunked")
+        self._cors()
         self.end_headers()
         usage, buf = None, b""
         try:
@@ -2891,12 +3309,57 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self.wfile.write(b"%x\r\n" % len(buf) + buf + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+        except (TimeoutError, OSError) as e:
+            # 上游流到一半断气：下游拿到的是被截断的流，这里至少留一行线索，
+            # 别让它看起来像「模型就生成了这么多」。
+            log(f"[!] 流式转发中断（{type(e).__name__}: {e}），下游收到的是截断内容")
         except Exception:
             pass
         return usage
 
 
-class GatewayServer(ThreadingHTTPServer):
+class BoundedThreadingServer(ThreadingHTTPServer):
+    """有上限的多线程 HTTP 服务。
+
+    ThreadingHTTPServer 是「一个连接一个线程」，SSE 长连接会把这个线程占满
+    几十秒；并发一高就是几百上千个 OS 线程，内存（每线程 ~1MB 栈）和切换
+    开销直接把机器拖死。这里用信号量给工作线程数封顶：
+      · 没到上限 → 正常起线程，和以前一样；
+      · 到上限 → accept 循环阻塞在信号量上（TCP backlog 排队），
+        形成背压而不是无限吃内存。
+    request_queue_size 从默认的 5 提到 256，否则背压会变成「连接被拒」。
+
+    MAX_WORKERS=0 表示不限制（回到老行为）。
+    """
+
+    daemon_threads = True
+    request_queue_size = LISTEN_BACKLOG
+    max_workers = MAX_WORKERS
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._slots = (threading.BoundedSemaphore(self.max_workers)
+                       if self.max_workers > 0 else None)
+
+    def process_request(self, request, client_address):
+        if self._slots is not None:
+            self._slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            if self._slots is not None:
+                self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self._slots is not None:
+                self._slots.release()
+
+
+class GatewayServer(BoundedThreadingServer):
     """客户端半路断开（ConnectionResetError / BrokenPipeError）是常态 ——
     浏览器关标签、curl 被 Ctrl-C、下游超时都会留下这种 traceback。
     默认实现会往 stderr 刷整段栈，把真正的问题埋掉，这里只保留有意义的异常。"""
@@ -2936,6 +3399,15 @@ def main():
         + f"  cache_ratio={cr:g}")
     log(f"网关地址：http://{HOST}:{PORT}   （OpenAI base_url = http://{HOST}:{PORT}/v1）")
     log(f"监控页：http://{HOST}:{PORT}/pool   池状态 JSON：/admin/pool")
+    log("上游超时："
+        + (f"非流式请求改走上游流式再本地拼回（长回答不会被读超时砍断）  "
+           if NONSTREAM_VIA_STREAM else "非流式请求原样转发  ")
+        + f"总预算 {UPSTREAM_DEADLINE}s / 等响应头 {UPSTREAM_HEADER_TIMEOUT}s"
+          f"（按体积再加，{UPSTREAM_HEADER_BPS} B/s） / 读空闲 {UPSTREAM_TIMEOUT}s")
+    log(f"并发上限：工作线程最多 {MAX_WORKERS or '不限'} 个 · listen backlog "
+        f"{LISTEN_BACKLOG}（满了在 TCP 队列里排队，不再无限起线程）")
+    log(f"跨域：/v1/* {'允许来源 ' + CORS_ORIGIN if CORS_ORIGIN else '已关闭'}"
+        f"（管理面 /admin/*、/pool 一律不开）")
     start_health_loop(POOL)
     watch_keys(POOL)
     srv = GatewayServer((HOST, PORT), Handler)
@@ -2944,6 +3416,12 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] 已停止", flush=True)
+    finally:
+        # 把请求日志队列里剩的写完再退出，别丢最后几条
+        try:
+            REQLOG.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

@@ -34,7 +34,6 @@ import os
 import sys
 import threading
 import urllib.parse
-from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -93,22 +92,16 @@ class UnifiedHandler(web.Handler, gw.Handler):
         # 只给 /v1 开跨域预检。以前这里对任意路径都回 Access-Control-Allow-Origin: *，
         # 而 /admin/* 又不鉴权 —— 等于任何网页都能跨域改模型策略、加删对外 key、
         # 把整个号池打进冷却。管理面不开跨域，浏览器就直接被 CORS 挡住。
-        path = urllib.parse.urlparse(self.path).path
-        if not path.startswith("/v1/"):
-            self.send_response(403)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        # 具体头和开关统一交给网关那份（CORS_ORIGIN），两个入口行为一致。
+        return gw.Handler.do_OPTIONS(self)
 
 
-class UnifiedServer(ThreadingHTTPServer):
-    """客户端半路断开是常态，别把整段 traceback 刷到 stderr 里。"""
+class UnifiedServer(gw.BoundedThreadingServer):
+    """客户端半路断开是常态，别把整段 traceback 刷到 stderr 里。
+
+    工作线程数封顶（MAX_WORKERS）也继承自网关那份：注册机 UI 和 /v1 共用
+    同一个 accept 循环，SSE 长连接一样会把线程占满。
+    """
     daemon_threads = True
 
     def handle_error(self, request, client_address):
@@ -172,6 +165,13 @@ def main():
     print(f"[*] 请求体归一化 effort={gw.EFFORT_FIX} shape={gw.SHAPE_FIX} "
           f"safe_retry={gw.SAFE_RETRY}"
           f"（全开时下游带脏 effort / 混合 content 也不会变成上游 400）", flush=True)
+    # 超时口径：上游非流式是憋完整个回答才吐字节，不改成流式的话读超时就等于生成长度上限
+    print(f"[*] 上游超时 非流式请求{'改走流式再本地拼回' if gw.NONSTREAM_VIA_STREAM else '原样转发'}"
+          f" · 总预算 {gw.UPSTREAM_DEADLINE}s · 等响应头 {gw.UPSTREAM_HEADER_TIMEOUT}s"
+          f"（按体积再加） · 读空闲 {gw.UPSTREAM_TIMEOUT}s", flush=True)
+    print(f"[*] 并发上限 工作线程最多 {gw.MAX_WORKERS or '不限'} 个 · listen backlog "
+          f"{gw.LISTEN_BACKLOG} · /v1/* 跨域 "
+          f"{'允许 ' + gw.CORS_ORIGIN if gw.CORS_ORIGIN else '已关闭'}", flush=True)
     # 策略文件写不进去时，页面点「保存」会 500（以前是 200 + 旧值，看着像成功）
     _ps = gw.policy_storage()
     if not _ps["writable"]:
@@ -196,6 +196,11 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] 已停止", flush=True)
+    finally:
+        try:
+            gw.REQLOG.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

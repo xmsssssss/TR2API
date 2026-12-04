@@ -39,6 +39,8 @@
 !/gateway/test_key_dead.py
 !/gateway/test_rate_storm.py
 !/gateway/test_body_fix.py
+!/gateway/test_timeout.py
+!/gateway/test_scale.py
 
 # --- 注册机 UI ---
 !/webui/
