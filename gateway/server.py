@@ -588,6 +588,25 @@ def fix_sse_line(line):
     return b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"), u
 
 
+def _stream_finish_chunk(meta, fr):
+    """造一条「只有 finish_reason」的收尾帧，形状与上游本来会发的那条一致。
+
+    只在 `_pipe_stream` 判定上游整条流都没给 finish_reason 时用。id / model / created
+    从上游第一条 chunk 借用，借不到就退化成通用值 —— 客户端只关心 finish_reason 本身。
+    """
+    m = meta or {}
+    try:
+        created = int(m.get("created") or time.time())
+    except (TypeError, ValueError):
+        created = int(time.time())
+    o = {"id": m.get("id") or "chatcmpl-gw",
+         "object": "chat.completion.chunk",
+         "created": created,
+         "model": m.get("model") or "",
+         "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]}
+    return b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
 def inject_usage(body):
     """流式请求自动补 stream_options.include_usage，否则拿不到 token 用量。"""
     if not body:
@@ -829,6 +848,17 @@ EFFORT_FIX = os.environ.get("EFFORT_FIX", "1").strip().lower() not in ("0", "fal
 SHAPE_FIX = os.environ.get("SHAPE_FIX", "1").strip().lower() not in ("0", "false", "no", "off")
 SAFE_RETRY = os.environ.get("SAFE_RETRY", "1").strip().lower() not in ("0", "false", "no", "off")
 DEBUG_BODY = os.environ.get("DEBUG_BODY", "0").strip().lower() not in ("0", "false", "no", "off")
+#   4) 流式收尾兜底：上游整条流不发 finish_reason 时替它补一条。
+#      严格客户端（pi / opencode 的 openai-completions 那一类，supportsFinishReason
+#      默认 true）拿到「流结束但没 finish_reason」会整次判失败，报
+#      "Stream ended without finish_reason" —— 哪怕内容其实已经收全了。
+STREAM_FINISH_FIX = os.environ.get("STREAM_FINISH_FIX", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+#      上游中途断气（不是正常收尾）时补什么：length=截断（默认，客户端会拒收半截
+#      tool_calls）/ stop=装成正常结束。不知道就保持 length。
+STREAM_FINISH_ON_CUT = os.environ.get("STREAM_FINISH_ON_CUT", "length").strip().lower()
+if STREAM_FINISH_ON_CUT not in ("length", "stop"):
+    STREAM_FINISH_ON_CUT = "length"
 
 _EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_RANK = {n: i for i, n in enumerate(_EFFORT_ORDER)}
@@ -3332,7 +3362,8 @@ def _diag_norm_msg(s):
 def _diag_row(r):
     d = {k: r.get(k) for k in ("rid", "at", "ts", "path", "model", "status", "ok",
                                "stream", "seconds", "prompt_tokens", "completion_tokens",
-                               "total_tokens", "cached_tokens", "has_usage", "key", "err")}
+                               "total_tokens", "cached_tokens", "has_usage", "finish",
+                               "key", "err")}
     d["kind"] = _diag_kind(r)
     return d
 
@@ -3385,6 +3416,9 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
         "requests": n, "ok": ok, "failed": n - ok,
         "success_rate": round(ok * 100.0 / n, 1) if n else 0.0,
         "stream": sum(1 for r in rows if r.get("stream")),
+        # 有多少条流是上游没给 finish_reason、由我们补的帧（= 下游本来会报
+        # "Stream ended without finish_reason" 的那批请求）
+        "stream_padded": sum(1 for r in rows if r.get("finish")),
         "no_usage": sum(1 for r in rows if not r.get("has_usage")),
         "seconds": round(sum(sl), 2),
         "avg_seconds": round(sum(sl) / n, 3) if n else 0.0,
@@ -3822,6 +3856,8 @@ def diag_overview():
             "effort_fix": EFFORT_FIX, "shape_fix": SHAPE_FIX, "safe_retry": SAFE_RETRY,
             "debug_body": DEBUG_BODY, "bad_body_file": BAD_BODY_FILE,
             "nonstream_via_stream": NONSTREAM_VIA_STREAM,
+            "stream_finish_fix": STREAM_FINISH_FIX,
+            "stream_finish_on_cut": STREAM_FINISH_ON_CUT,
             "upstream_deadline": UPSTREAM_DEADLINE,
             "upstream_timeout": UPSTREAM_TIMEOUT,
             "keepalive": UPSTREAM_KEEPALIVE,
@@ -4477,6 +4513,10 @@ class Handler(BaseHTTPRequestHandler):
                 "safe_retry": SAFE_RETRY,
                 "debug_body": DEBUG_BODY,
                 "bad_body_file": BAD_BODY_FILE,
+                # 流式收尾兜底：下游报 "Stream ended without finish_reason" 时先看这里，
+                # 开着就说明网关会替不发 finish_reason 的上游补一帧
+                "stream_finish_fix": STREAM_FINISH_FIX,
+                "stream_finish_on_cut": STREAM_FINISH_ON_CUT,
                 "cache_ratio": cache_ratio(),
                 "cache_mode": cache_mode(),
                 # 策略能不能落盘：true 才代表「页面点保存」能持久化。
@@ -4764,7 +4804,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             pass
 
     # --- 请求记录
-    def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key=""):
+    def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key="",
+                 finish=""):
         try:
             REQLOG.add({
                 "path": path, "model": model or "", "status": status, "ok": bool(ok),
@@ -4774,6 +4815,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 "total_tokens": int((usage or {}).get("total_tokens") or 0),
                 "cached_tokens": int((usage or {}).get("cached_tokens") or 0),
                 "has_usage": bool(usage),
+                # 这轮流是「上游自己收的尾」还是「我们替它补的帧」：
+                # 空 = 上游给全了；finish=stop / [DONE] 说明补过；带 cut 说明上游中途断气。
+                "finish": (finish or "")[:60],
                 "key": mask_token(key), "err": (err or "")[:200],
                 # 下游拿到的 X-Request-Id：靠它把「下游看到的错误」和「这一行日志」对上
                 "rid": getattr(self, "_rid", ""),
@@ -4963,7 +5007,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     if stream_req:
-                        usage, complete = self._pipe_stream(resp)
+                        usage, complete, sfix = self._pipe_stream(resp, path)
                         if complete:
                             lease.keep(resp)
                             conn = None
@@ -4971,7 +5015,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             lease.drop()
                         POOL.bump("ok")
                         self._log_req(path, model, t0, resp.status, True, usage=usage,
-                                      stream=True, key=st.key)
+                                      stream=True, key=st.key, finish=sfix)
                         return
                     # 下游要的是非流式：这段 SSE 要么是我们为了躲读超时自己改出来的，
                     # 要么上游压根不认 stream 标志硬回了流 —— 两种都本地拼回一个 JSON。
@@ -5185,11 +5229,25 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         except Exception:
             pass
 
-    def _pipe_stream(self, resp):
+    def _pipe_stream(self, resp, path=""):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
 
-        返回 (usage, complete)。complete=False 表示上游中途断气（下游拿到的是截断内容），
+        返回 (usage, complete, fix)。complete=False 表示上游中途断气（下游拿到的是截断内容），
         那种连接不能还回池子。
+
+        顺带兜两件事（STREAM_FINISH_FIX，默认开）：
+
+        · 上游整条流里一个 finish_reason 都没给 → 收尾前补一条。
+          这是不少客户端的硬性要求：严格实现（pi / opencode 的 openai-completions
+          那一类，supportsFinishReason 默认 true）看到「流结束但没有 finish_reason」
+          会直接报 `Stream ended without finish_reason` 把整次请求判失败，
+          哪怕内容其实已经收全了。而部分聚合上游 / vLLM 派生的渠道就是不发这一条。
+          正常收尾补 stop；中途断气补 STREAM_FINISH_ON_CUT（默认 length）——
+          让下游知道这是截断，别把半截 tool_calls 当真去执行。
+
+        · 保证 chunked 一定正常结束（0 chunk），异常路径也发。
+          否则下游读到的是「连接被掐」，有的客户端宽容地当 EOF，
+          正好落进上面那个「流结束却没有 finish_reason」的判断。
         """
         self.send_response(resp.status)
         for k, v in resp.getheaders():
@@ -5201,39 +5259,126 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self._rid_header()
         self.end_headers()
         usage, buf = None, b""
-        complete = False
+        complete, ended = False, False
+        saw_finish, saw_done = False, False
+        meta, fix = None, ""
+        # 只有 chat.completion.chunk 才有 finish_reason 语义。/v1/responses 的事件流
+        # （response.completed / response.incomplete 收尾）不能乱塞，那儿保持纯透传。
+        chat_shape = (not path) or path.rstrip("/").endswith("/chat/completions")
+        # 要补帧时 [DONE] 不能立刻转发：下游一看到 [DONE] 就收工，补的 finish_reason
+        # 如果排在它后面，客户端永远看不到（那还是报 Stream ended without finish_reason）。
+        # 所以把它挂起，收尾时统一发 —— 顺序变成 ...增量...，finish_reason，[DONE]。
+        hold_done = STREAM_FINISH_FIX and chat_shape
+
+        def _emit(raw):
+            if not raw:
+                return True
+            try:
+                self.wfile.write(b"%x\r\n" % len(raw) + raw + b"\r\n")
+                self.wfile.flush()
+                return True
+            except OSError:
+                return False
+
+        def _scan(raw):
+            """切出 raw 里的整行并处理，返回（可直接写出的字节, 剩余未成行的尾巴）。
+
+            顺手记下：下游到底有没有拿到 finish_reason / [DONE]，以及补帧要借用的
+            id / model / created。meta 只在第一行解析一次，之后仅当这行真的提到
+            finish_reason 才再解析 —— 不给每条增量帧加额外开销。
+            """
+            nonlocal usage, saw_finish, saw_done, meta
+            out = b""
+            while b"\n" in raw:
+                line, raw = raw.split(b"\n", 1)
+                nl, u = fix_sse_line(line)
+                if u:
+                    usage = u
+                ss = line.strip()
+                if ss.startswith(b"data:"):
+                    p = ss[5:].strip()
+                    if p == b"[DONE]":
+                        saw_done = True
+                        if hold_done:
+                            continue          # 挂起，收尾时发（见 hold_done 的说明）
+                    elif p and (meta is None or b"finish_reason" in ss):
+                        try:
+                            j = json.loads(p.decode("utf-8", "replace"))
+                        except Exception:
+                            j = None
+                        if isinstance(j, dict):
+                            if meta is None:
+                                meta = {"id": j.get("id"), "model": j.get("model"),
+                                        "created": j.get("created")}
+                            for ch in (j.get("choices") or []):
+                                if isinstance(ch, dict) and ch.get("finish_reason"):
+                                    saw_finish = True
+                out += nl + b"\n"
+            return out, raw
+
         try:
             while True:
                 chunk = resp.read(1024)
                 if not chunk:
+                    ended = True
                     break
-                buf += chunk
-                out = b""
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    nl, u = fix_sse_line(line)
-                    if u:
-                        usage = u
-                    out += nl + b"\n"
-                if buf:
-                    if len(buf) > 262144:     # 上游发超长单行时别把缓冲撑爆
-                        out += buf
-                        buf = b""
-                if out:
-                    self.wfile.write(b"%x\r\n" % len(out) + out + b"\r\n")
-                    self.wfile.flush()
+                out, buf = _scan(buf + chunk)
+                if buf and len(buf) > 262144:      # 上游发超长单行时别把缓冲撑爆
+                    out += buf
+                    buf = b""
+                if out and not _emit(out):
+                    break                          # 下游跑了，再读上游也没意义
+            complete = ended
             if buf:
-                self.wfile.write(b"%x\r\n" % len(buf) + buf + b"\r\n")
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-            complete = True
-        except (TimeoutError, OSError) as e:
+                _emit(buf)
+                buf = b""
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
             # 上游流到一半断气：下游拿到的是被截断的流，这里至少留一行线索，
             # 别让它看起来像「模型就生成了这么多」。
+            # IncompleteRead 也要接住 —— 那是 chunked 流没收到 0 长度块就 EOF
+            # （上游 worker 死掉就是这样），它是 HTTPException 而不是 OSError，
+            # 漏了就只能被下一行静默吞掉，日志里什么线索都没有。
             log(f"[!] 流式转发中断（{type(e).__name__}: {e}），下游收到的是截断内容")
+            # 断流前已经收到的内容要照常转给下游 —— IncompleteRead.partial 里就是
+            # 那部分，直接扔掉等于下游白发一次请求，只拿到一句「被截断了」。
+            partial = getattr(e, "partial", None)
+            if isinstance(partial, (bytes, bytearray)) and partial:
+                out, buf = _scan(buf + bytes(partial))
+                tail_buf = buf
+                if out:
+                    _emit(out)
+                if tail_buf:
+                    _emit(tail_buf)
+                    buf = b""
         except Exception:
             pass
-        return usage, complete
+
+        # —— 收尾：补帧 + 保证 chunked 正常结束 ——
+        tail, padded = b"", []
+        if hold_done and not saw_finish:
+            # 正常收尾（读到 EOF）补 stop；中途断气补 STREAM_FINISH_ON_CUT，
+            # 让下游知道这是截断，别把半截 tool_calls 当真去执行。
+            fr = "stop" if ended else STREAM_FINISH_ON_CUT
+            tail += _stream_finish_chunk(meta, fr)
+            padded.append("finish=" + fr)
+        if hold_done:
+            tail += b"data: [DONE]\n\n"     # 上游那条被挂起的在这里统一发；没发过就补
+            if not saw_done:
+                padded.append("[DONE]")
+        fix = ",".join(padded)
+        if not ended:
+            fix = (fix + ",cut") if fix else "cut"
+        if tail:
+            _emit(tail)
+        if padded:
+            log(f"[fix] {path or '/'} 上游流没收好（补 {fix}），免得下游报 "
+                f"Stream ended without finish_reason")
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+        return usage, complete, fix
 
 
 class BoundedThreadingServer(ThreadingHTTPServer):
@@ -5327,6 +5472,10 @@ def main():
     log(f"上游连接复用：{'开启' if UPSTREAM_KEEPALIVE else '关闭'}"
         f"（每个上游最多闲置 {CONN_POOL_MAX} 条，闲置 {CONN_IDLE_TTL:g}s 丢弃）"
         f" —— 省掉每次 TCP + TLS 握手")
+    log("流式收尾兜底："
+        + (f"开启（上游不发 finish_reason 就补一条，断流补 {STREAM_FINISH_ON_CUT}，"
+           f"我方零代价，下游不会再报 Stream ended without finish_reason）"
+           if STREAM_FINISH_FIX else "关闭（原样透传，上游不发 finish_reason 下游就自己炸）"))
     log(f"跨域：/v1/* {'允许来源 ' + CORS_ORIGIN if CORS_ORIGIN else '已关闭'}"
         f"（管理面 /admin/*、/pool 一律不开）")
     _pc = proxy_cfg()

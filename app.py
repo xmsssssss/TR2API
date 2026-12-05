@@ -183,6 +183,13 @@ def main():
     print(f"[*] 上游连接复用 {'开启' if gw.UPSTREAM_KEEPALIVE else '关闭'}"
           f"（每个上游最多闲置 {gw.CONN_POOL_MAX} 条 / 闲置 {gw.CONN_IDLE_TTL:g}s 丢弃）"
           f" —— 省掉每次 TCP + TLS 握手", flush=True)
+    # 严格客户端（pi / opencode 的 openai-completions 那类）看到「流结束但没有
+    # finish_reason」会整次判失败并报 Stream ended without finish_reason，
+    # 而部分上游就是不发这一条 —— 这里替它收尾。
+    print("[*] 流式收尾兜底 "
+          + (f"开启（上游不发 finish_reason 就补一条，断流补 {gw.STREAM_FINISH_ON_CUT}）"
+             if gw.STREAM_FINISH_FIX
+             else "关闭（原样透传，上游不发 finish_reason 下游就自己炸）"), flush=True)
     _pc = gw.proxy_cfg()
     if _pc.get("kind") == "invalid":
         print(f"[!] 上游代理配置无效：{_pc.get('error')}", flush=True)

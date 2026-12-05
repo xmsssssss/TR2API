@@ -127,7 +127,8 @@ def gw_env(**kw):
     e = {"PORT": str(GW_PORT), "UPSTREAM": f"http://127.0.0.1:{MOCK_PORT}",
          "KEYS_FILE": KEYS, "STATE_FILE": STATE, "POLICY_FILE": POLICY,
          "TOKENS_FILE": TOKENS, "REQ_FILE": REQ, "BAD_BODY_FILE": BAD,
-         "PROXY": "", "ADMIN_TOKEN": ADMIN, "KEY_LIMIT": "10", "COOLDOWN": "86400",
+         "PROXY": "", "PROXY_FILE": os.path.join(TMP, "proxy.json"),
+         "ADMIN_TOKEN": ADMIN, "KEY_LIMIT": "10", "COOLDOWN": "86400",
          "DEBUG_BODY": "1"}
     e.update(kw)
     return e
@@ -430,8 +431,11 @@ def main():
     r = conn.getresponse()
     md2 = r.read().decode("utf-8", "replace")
     conn.close()
-    ok = (r.status == 200 and "http://gw.example.test:8443" in md2
-          and "http://127.0.0.1" not in md2.split("## 三")[0])
+    # 只认「地址 / base_url 这两行跟着 Host 走」，不去扫整段正文 ——
+    # 正文里本来就会提到出口代理之类带 127.0.0.1 的东西（代理行一出现就误报）。
+    ok = (r.status == 200
+          and "| 地址 | `http://gw.example.test:8443` |" in md2
+          and "`http://gw.example.test:8443/v1`" in md2)
     print(f"[23] /ai.md 按 Host 自适应: status={r.status} "
           f"含 gw.example.test:8443={('http://gw.example.test:8443' in md2)} "
           f"-> {'OK' if ok else 'FAIL'}")

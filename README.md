@@ -133,6 +133,8 @@ data/
 | `EFFORT_FIX` | `1` | 转发前把三处 `reasoning_effort` / `reasoning.effort` 投到上游认的取值；`0` = 原样透传 |
 | `SHAPE_FIX` | `1` | 把 `content` 块、`/v1/responses` 的 `input` 条目、`role` 捏成上游认的形状；`0` = 原样透传 |
 | `SAFE_RETRY` | `1` | 万一还是撞上 serde 形状 400，压成纯文本最小请求重发一次（会打 `[retry]` 日志）；`0` = 不兜底 |
+| `STREAM_FINISH_FIX` | `1` | 上游整条流不发 `finish_reason` 就替它补一条，免得下游报 `Stream ended without finish_reason`；`0` = 纯透传，见「流式收尾」 |
+| `STREAM_FINISH_ON_CUT` | `length` | 上游中途断气时补什么：`length`（这轮不完整）/ `stop`（装成正常结束） |
 | `AUTO_RELOAD_INTERVAL` | `15` | 每几秒检查一次 `keys.json`，变了就热加载号池；`<=0` 关闭 |
 
 改 `docker-compose.yml` 的 `environment`，或者在旁边放一个 `.env`。
@@ -967,6 +969,41 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 - `release()` 改 `notify(1)` —— 一个空位只可能被一个等待者拿走；
 - 等待改成 `cond.wait(min(0.5, left))`，带上限当保险，万一通知丢了也能自己醒过来，不会睡死；
 - 冷却 / 重载池子仍然用 `notify_all()`（那时候可能一次放出很多把 key）。
+
+## 流式收尾：`Stream ended without finish_reason`
+
+下游一旦报这句，**先看是谁的问题**。这不是 HTTP 层报错，也不是网关自己写的 —— 它是严格客户端在「流已经结束，但整条流里没有一条 `finish_reason` 非 null 的 chunk」时自己抛的。pi / opencode 的 `openai-completions` 那一类默认 `supportsFinishReason: true`，遇到这种流直接整次判失败，哪怕 `content` 其实已经收全了。
+
+上游能出这种流，是因为 `finish_reason` 只在「最后一帧」出现，而有些渠道就是不发它：
+
+```
+data: {"choices":[{"delta":{"content":"1, 2, 3"},"finish_reason":null}]}
+data: {"choices":[{"delta":{"content":"4, 5"},"finish_reason":null}]}
+data: {"choices":[],"usage":{...}}
+data: [DONE]                                  ← 到这里就结束了，一条 finish_reason 都没有
+```
+
+纯透传的网关到这里只能把问题原样交给下游。所以网关现在自己收尾（`STREAM_FINISH_FIX=1`，默认开）：
+
+| 上游实际行为 | 网关补什么 | 下游看到 |
+|---|---|---|
+| 正常带 `finish_reason` | **一个字节都不动** | 和以前完全一样 |
+| 内容收全了，但没 `finish_reason`，有 `[DONE]` | 补 `finish_reason: "stop"` | 正常结束 |
+| 分块正常结束，连 `[DONE]` 都没有 | 补 `stop` + `[DONE]` | 正常结束 |
+| 中途断气（chunked 没收到 0 长度块就 EOF / 超时） | 补 `length` + `[DONE]` | 知道这轮不完整 |
+| 半截 `tool_calls` 被打断 | 补 `length` | agent 不会拿半截参数去执行 |
+| `200` 但一条 data 都没有 | 补 `stop` + `[DONE]` | 空回答，但不是坏的流 |
+
+两个实现细节值得记一下，都是踩出来的：
+
+- **补的那帧必须排在 `[DONE]` 前面**。下游一看到 `[DONE]` 就收工，补在它后面等于没补 —— 所以上游那条 `[DONE]` 会被**挂起**，等收尾时和补帧一起发。副作用是 `[DONE]` 的位置可能被挪到最后（上游在 `[DONE]` 之后又吐数据时），这对任何客户端都更正确。
+- **断流时已经收到的内容要照常转给下游**。`http.client` 在 chunked 没收到终止块时抛 `IncompleteRead`，它是 `HTTPException` 不是 `OSError`，而且**已读到的字节在 `e.partial` 里**。不接住这层，下游就是白发一次请求、只拿到一句「被截断了」。
+
+`STREAM_FINISH_ON_CUT=stop` 可以把断流也装成正常结束 —— 只在你自己接管重试时才这么用。
+
+`/v1/responses` 的事件流不走这套（它用 `response.completed` / `response.incomplete` 收尾，形状不同），那边只保证 chunked 正常结束。
+
+**查有没有触发**：日志里是 `[fix] /v1/chat/completions 上游流没收好（补 finish=stop）`，请求记录里 `finish` 字段非空，`GET /admin/diag/stats` 的 `totals.stream_padded` 就是「本来会被下游判失败的那批请求数」。这个数一直为 0 说明上游很干净；突然涨起来就是上游换渠道了。
 
 ## AI 诊断面：`/admin/diag/*`
 
