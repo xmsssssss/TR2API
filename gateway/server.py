@@ -588,11 +588,14 @@ def fix_sse_line(line):
     return b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"), u
 
 
-def _stream_finish_chunk(meta, fr):
+def _stream_finish_chunk(meta, buckets):
     """造一条「只有 finish_reason」的收尾帧，形状与上游本来会发的那条一致。
 
     只在 `_pipe_stream` 判定上游整条流都没给 finish_reason 时用。id / model / created
     从上游第一条 chunk 借用，借不到就退化成通用值 —— 客户端只关心 finish_reason 本身。
+
+    buckets 是 [(choice_index, reason), ...]：n>1 时每个 choice 都要有自己的一条，
+    只补 index 0 的话另外几个 choice 仍然是缺 finish_reason 的残缺结尾。
     """
     m = meta or {}
     try:
@@ -603,8 +606,37 @@ def _stream_finish_chunk(meta, fr):
          "object": "chat.completion.chunk",
          "created": created,
          "model": m.get("model") or "",
-         "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]}
+         "choices": [{"index": i, "delta": {}, "finish_reason": fr}
+                     for i, fr in buckets]}
     return b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+def _hit_max_tokens(req, usage):
+    """上游没给 finish_reason 时，判断这轮是不是顶到 max_tokens 被砍断的。
+
+    唯一能用的证据是 usage：`completion_tokens` 已经等于（或超过）请求里的
+    `max_tokens` / `max_completion_tokens`，那内容就是被截断的 —— 这种时候补
+    `stop` 等于告诉下游「生成完了」，下游会把半截回答当成完整结论，
+    所以宁可补 `length`。
+    """
+    if not isinstance(req, dict) or not isinstance(usage, dict):
+        return False
+    limit = 0
+    for k in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+        v = req.get(k)
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int) and v > 0:
+            limit = max(limit, v)
+        elif isinstance(v, str) and v.strip().isdigit():
+            limit = max(limit, int(v.strip()))
+    if not limit:
+        return False
+    try:
+        done = int(usage.get("completion_tokens") or 0)
+    except (TypeError, ValueError):
+        return False
+    return done >= limit
 
 
 def inject_usage(body):
@@ -5007,7 +5039,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     if stream_req:
-                        usage, complete, sfix = self._pipe_stream(resp, path)
+                        usage, complete, sfix = self._pipe_stream(resp, path, parsed_body)
                         if complete:
                             lease.keep(resp)
                             conn = None
@@ -5229,7 +5261,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         except Exception:
             pass
 
-    def _pipe_stream(self, resp, path=""):
+    def _pipe_stream(self, resp, path="", req=None):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
 
         返回 (usage, complete, fix)。complete=False 表示上游中途断气（下游拿到的是截断内容），
@@ -5261,6 +5293,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         usage, buf = None, b""
         complete, ended = False, False
         saw_finish, saw_done = False, False
+        seen_idx, has_tools = set(), False
         meta, fix = None, ""
         # 只有 chat.completion.chunk 才有 finish_reason 语义。/v1/responses 的事件流
         # （response.completed / response.incomplete 收尾）不能乱塞，那儿保持纯透传。
@@ -5283,11 +5316,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         def _scan(raw):
             """切出 raw 里的整行并处理，返回（可直接写出的字节, 剩余未成行的尾巴）。
 
-            顺手记下：下游到底有没有拿到 finish_reason / [DONE]，以及补帧要借用的
+            顺手记下补帧要用的东西：下游到底有没有拿到 finish_reason / [DONE]，
+            这条流出现过哪几个 choice index，有没有吐出过 tool_calls，以及借用的
             id / model / created。meta 只在第一行解析一次，之后仅当这行真的提到
             finish_reason 才再解析 —— 不给每条增量帧加额外开销。
             """
-            nonlocal usage, saw_finish, saw_done, meta
+            nonlocal usage, saw_finish, saw_done, meta, has_tools
             out = b""
             while b"\n" in raw:
                 line, raw = raw.split(b"\n", 1)
@@ -5311,8 +5345,18 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                 meta = {"id": j.get("id"), "model": j.get("model"),
                                         "created": j.get("created")}
                             for ch in (j.get("choices") or []):
-                                if isinstance(ch, dict) and ch.get("finish_reason"):
+                                if not isinstance(ch, dict):
+                                    continue
+                                ci = ch.get("index")
+                                if isinstance(ci, int) and not isinstance(ci, bool):
+                                    seen_idx.add(ci)
+                                elif isinstance(ci, str) and ci.strip().isdigit():
+                                    seen_idx.add(int(ci.strip()))   # 有的渠道给字符串
+                                if ch.get("finish_reason"):
                                     saw_finish = True
+                                dl = ch.get("delta")
+                                if isinstance(dl, dict) and dl.get("tool_calls"):
+                                    has_tools = True
                 out += nl + b"\n"
             return out, raw
 
@@ -5356,18 +5400,35 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         # —— 收尾：补帧 + 保证 chunked 正常结束 ——
         tail, padded = b"", []
         if hold_done and not saw_finish:
-            # 正常收尾（读到 EOF）补 stop；中途断气补 STREAM_FINISH_ON_CUT，
-            # 让下游知道这是截断，别把半截 tool_calls 当真去执行。
-            fr = "stop" if ended else STREAM_FINISH_ON_CUT
-            tail += _stream_finish_chunk(meta, fr)
-            padded.append("finish=" + fr)
+            # 补什么不是拍脑袋决定的 —— 一律 stop 会让下游把「被砍断的回答」当完整结果，
+            # 也会让 agent 忽略已经吐完整的 tool_calls（OpenAI 语义里那种结尾是
+            # "tool_calls" 不是 "stop"）。所以按证据挑：
+            #   上游中途断气            → length（内容确实不完整）
+            #   吐过 tool_calls        → tool_calls（工具调用该被执行）
+            #   completion 顶到 max_tokens → length（超了上限才停的）
+            #   其余                     → stop（内容完整，只是格式缺）
+            if not ended:
+                fr = STREAM_FINISH_ON_CUT
+                padded.append("cut")
+            elif has_tools:
+                fr = "tool_calls"
+            elif _hit_max_tokens(req, usage):
+                fr = "length"
+                padded.append("at-max-tokens")
+            else:
+                fr = "stop"
+            idxs = sorted(seen_idx) if seen_idx else [0]
+            tail += _stream_finish_chunk(meta, [(i, fr) for i in idxs])
+            padded.insert(0, "finish=" + fr)
+            if not seen_idx:
+                padded.append("empty")      # 上游一条 data 都没有：流是合法的，但也没内容
+            elif len(idxs) > 1:
+                padded.append(f"idx={len(idxs)}")
         if hold_done:
             tail += b"data: [DONE]\n\n"     # 上游那条被挂起的在这里统一发；没发过就补
             if not saw_done:
                 padded.append("[DONE]")
         fix = ",".join(padded)
-        if not ended:
-            fix = (fix + ",cut") if fix else "cut"
         if tail:
             _emit(tail)
         if padded:

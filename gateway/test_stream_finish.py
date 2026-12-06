@@ -85,6 +85,24 @@ TOOL_HEAD = json.dumps({
                      "function": {"name": "write_file",
                                   "arguments": '{"path":"a.txt","content":"AAAA'}}]},
                  "finish_reason": None}]})
+TOOL_COMPLETE = json.dumps({
+    "id": "up-1", "object": "chat.completion.chunk", "created": 1700000000,
+    "model": "up-model",
+    "choices": [{"index": 0,
+                 "delta": {"tool_calls": [{
+                     "index": 0, "id": "call_x", "type": "function",
+                     "function": {"name": "read_file",
+                                  "arguments": '{"path":"a.txt"}'}}]},
+                 "finish_reason": None}]})
+USE_MAXED = ('{"id":"up-1","object":"chat.completion.chunk","created":1700000000,'
+             '"model":"up-model","choices":[],"usage":{"prompt_tokens":5,'
+             '"completion_tokens":32,"total_tokens":37}}')
+
+
+def CH(idx, delta_json):
+    return ('{"id":"up-1","object":"chat.completion.chunk","created":1700000000,'
+            f'"model":"up-model","choices":[{{"index":{idx},"delta":{delta_json},'
+            '"finish_reason":null}]}')
 T1 = 'response.output_text.delta'
 RESP_START = ('{"type":"response.created","response":{"id":"resp_1","object":'
               '"response","status":"in_progress","output":[]}}')
@@ -179,6 +197,25 @@ class UpSrv(threading.Thread):
                 return
             elif model == "m-empty":
                 close_ok()                     # 200 + 空流
+            elif model == "m-n2":
+                # n=2：两个 choice 各吐一条，都不给 finish_reason
+                emit(chunk(CH(0, '{"content":"A"}')))
+                emit(chunk(CH(1, '{"content":"B"}')))
+                emit(chunk(USE))
+                emit("data: [DONE]")
+                close_ok()
+            elif model == "m-tool-ok":
+                # 工具调用参数是完整 JSON，只是上游没给 finish_reason
+                emit(chunk(TOOL_COMPLETE))
+                emit(chunk(USE))
+                emit("data: [DONE]")
+                close_ok()
+            elif model == "m-max":
+                # completion_tokens 正好顶到请求里的 max_tokens，上游却不说是 length
+                emit(chunk(CH(0, '{"content":"x"}')))
+                emit(chunk(USE_MAXED))
+                emit("data: [DONE]")
+                close_ok()
             elif model == "m-done-then-more":
                 for d in (D1, D2):
                     emit(chunk(d))
@@ -242,11 +279,13 @@ def strict_client(raw):
     return fr, done_at, ev
 
 
-def chat(port, model, what="stream", timeout=40):
+def chat(port, model, what="stream", timeout=40, extra=None):
     body = {"model": model, "stream": True,
             "messages": [{"role": "user", "content": "hi"}]}
     if what == "responses":
         body = {"model": model, "stream": True, "input": "hi"}
+    if extra:
+        body.update(extra)
     path = "/v1/responses" if what == "responses" else "/v1/chat/completions"
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
@@ -392,6 +431,36 @@ def main():
     ok = not err and fr == "length"
     check("[5]", ok, f"半截 tool_calls 用 length 不用 stop: fr={fr} "
                      f"args={args[:24]!r}")
+
+    # ---- 5a. n>1：每个 choice 都得有自己的 finish_reason，只补 index 0 = 另一个残缺 ----
+    raw, err = chat(GW_PORT, "m-n2")
+    per_idx = {}
+    for _e, d in sse_events(raw):
+        if d == b"[DONE]":
+            break
+        try:
+            j = json.loads(d.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        for ch in (j.get("choices") or []):
+            if ch.get("finish_reason"):
+                per_idx[ch.get("index")] = ch["finish_reason"]
+    ok = not err and sorted(per_idx) == [0, 1] and set(per_idx.values()) == {"stop"}
+    check("[5a]", ok, f"n=2 每个 choice 都补到: {per_idx}")
+
+    # ---- 5b. 工具调用参数完整、只是上游没给 reason：补 tool_calls，补 stop 会让
+    #          按 finish_reason 分流的 client 把这次工具调用整个跳过 ----
+    raw, err = chat(GW_PORT, "m-tool-ok")
+    fr, done_at, ev = strict_client(raw)
+    ok = not err and fr == "tool_calls"
+    check("[5b]", ok, f"tool_calls 完整 → 补 tool_calls 不补 stop: fr={fr}")
+
+    # ---- 5c. completion_tokens 顶到请求里的 max_tokens：这是在长度上限被砍断的，
+    #          补 stop 会让下游把半截回答当完整结论 ----
+    raw, err = chat(GW_PORT, "m-max", extra={"max_tokens": 32})
+    fr, done_at, ev = strict_client(raw)
+    ok = not err and fr == "length"
+    check("[5c]", ok, f"顶到 max_tokens → 补 length 不补 stop: fr={fr}")
 
     # ---- 6. 上游 200 但空流 ----
     raw, err = chat(GW_PORT, "m-empty")

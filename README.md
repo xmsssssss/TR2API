@@ -989,10 +989,21 @@ data: [DONE]                                  ← 到这里就结束了，一条
 |---|---|---|
 | 正常带 `finish_reason` | **一个字节都不动** | 和以前完全一样 |
 | 内容收全了，但没 `finish_reason`，有 `[DONE]` | 补 `finish_reason: "stop"` | 正常结束 |
+| **吐过 `tool_calls`**（参数已经完整） | 补 **`tool_calls`** | 工具调用会被执行 |
+| **`completion_tokens` 顶到请求的 `max_tokens`** | 补 **`length`** | 知道被砍断了 |
 | 分块正常结束，连 `[DONE]` 都没有 | 补 `stop` + `[DONE]` | 正常结束 |
 | 中途断气（chunked 没收到 0 长度块就 EOF / 超时） | 补 `length` + `[DONE]` | 知道这轮不完整 |
 | 半截 `tool_calls` 被打断 | 补 `length` | agent 不会拿半截参数去执行 |
 | `200` 但一条 data 都没有 | 补 `stop` + `[DONE]` | 空回答，但不是坏的流 |
+
+**不能一律补 `stop`**，这是踩过一遍才看清的：`stop` 的意思是「模型自然说完了」。补错了两头都会坏——
+
+- 工具调用参数已经完整、只是上游没发 `finish_reason`，按 OpenAI 语义那种结尾是 `tool_calls`。补 `stop` 会让按 `finish_reason` 分流的 client（LangChain、一部分 agent 框架）**直接把这次工具调用跳过**，明明该执行的动作不执行了；
+- `completion_tokens` 正好等于请求里的 `max_tokens`，那内容就是被长度上限砍断的。补 `stop` 等于告诉下游「生成完了」，半截回答被当成完整结论——比让它报错更糟。
+
+所以补什么要看证据：断流 → `length`；有 `tool_calls` → `tool_calls`；撞 `max_tokens` → `length`；其余才是 `stop`。这几个判据都在 `finish` 字段里标着（`cut` / `at-max-tokens` / `empty`），出问题一眼能看出走的是哪条。
+
+**`n > 1` 时每个 choice 都要补到**。只补 `index: 0` 的话，客户端如果按 choice 聚合，`index: 1` 那个还是缺 `finish_reason` 的残缺结尾。补的是一条帧带多个 `choices`，不是发多条帧。
 
 两个实现细节值得记一下，都是踩出来的：
 
