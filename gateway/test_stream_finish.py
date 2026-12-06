@@ -210,6 +210,12 @@ class UpSrv(threading.Thread):
                 emit(chunk(USE))
                 emit("data: [DONE]")
                 close_ok()
+            elif model == "m-tool-bad":
+                # 流是正常结束的，但工具参数拼不成完整 JSON（上游自己吐崩了）
+                emit(chunk(TOOL_HEAD))
+                emit(chunk(USE))
+                emit("data: [DONE]")
+                close_ok()
             elif model == "m-max":
                 # completion_tokens 正好顶到请求里的 max_tokens，上游却不说是 length
                 emit(chunk(CH(0, '{"content":"x"}')))
@@ -461,6 +467,13 @@ def main():
     fr, done_at, ev = strict_client(raw)
     ok = not err and fr == "length"
     check("[5c]", ok, f"顶到 max_tokens → 补 length 不补 stop: fr={fr}")
+
+    # ---- 5d. 流正常结束、但工具参数是半截 JSON：补 length，不能补 tool_calls，
+    #          否则下游拿 '{"path":"a.txt","content":"AAAA' 去写文件 ----
+    raw, err = chat(GW_PORT, "m-tool-bad")
+    fr, done_at, ev = strict_client(raw)
+    ok = not err and fr == "length"
+    check("[5d]", ok, f"参数半截 → 补 length 不补 tool_calls: fr={fr}")
 
     # ---- 6. 上游 200 但空流 ----
     raw, err = chat(GW_PORT, "m-empty")

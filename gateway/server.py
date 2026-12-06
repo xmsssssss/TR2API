@@ -611,6 +611,23 @@ def _stream_finish_chunk(meta, buckets):
     return b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n"
 
 
+def _tools_complete(tc_args):
+    """工具调用的参数是不是完整 JSON。
+
+    流式 tool_calls 的 arguments 是分片拼出来的，上游正常结束时应该是合法 JSON。
+    拼不起来就是「参数被截断」—— 这种时候补 `tool_calls` 会让下游拿半截参数去
+    执行（写文件写一半、发邮件发一半），比让它报错糟得多，所以判 `length`。
+    """
+    if not tc_args:
+        return False
+    for v in tc_args.values():
+        try:
+            json.loads(v)
+        except Exception:
+            return False
+    return True
+
+
 def _hit_max_tokens(req, usage):
     """上游没给 finish_reason 时，判断这轮是不是顶到 max_tokens 被砍断的。
 
@@ -5294,6 +5311,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         complete, ended = False, False
         saw_finish, saw_done = False, False
         seen_idx, has_tools = set(), False
+        tc_args = {}            # (choice_idx, tool_idx) -> 拼接中的 arguments
         meta, fix = None, ""
         # 只有 chat.completion.chunk 才有 finish_reason 语义。/v1/responses 的事件流
         # （response.completed / response.incomplete 收尾）不能乱塞，那儿保持纯透传。
@@ -5357,6 +5375,20 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                 dl = ch.get("delta")
                                 if isinstance(dl, dict) and dl.get("tool_calls"):
                                     has_tools = True
+                                    # 把分片参数拼起来 —— 收尾时要判断它们是不是完整
+                                    # JSON。流「正常结束」但参数半截（上游自己吐崩了）
+                                    # 的场合，补 tool_calls 会让下游拿半截参数去执行。
+                                    for tcn in (dl.get("tool_calls") or []):
+                                        if not isinstance(tcn, dict):
+                                            continue
+                                        ti = tcn.get("index")
+                                        if not isinstance(ti, int) or isinstance(ti, bool):
+                                            ti = 0
+                                        fn = tcn.get("function")
+                                        if isinstance(fn, dict) and isinstance(
+                                                fn.get("arguments"), str):
+                                            k = (ci if isinstance(ci, int) else 0, ti)
+                                            tc_args[k] = tc_args.get(k, "") + fn["arguments"]
                 out += nl + b"\n"
             return out, raw
 
@@ -5403,13 +5435,17 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             # 补什么不是拍脑袋决定的 —— 一律 stop 会让下游把「被砍断的回答」当完整结果，
             # 也会让 agent 忽略已经吐完整的 tool_calls（OpenAI 语义里那种结尾是
             # "tool_calls" 不是 "stop"）。所以按证据挑：
-            #   上游中途断气            → length（内容确实不完整）
-            #   吐过 tool_calls        → tool_calls（工具调用该被执行）
-            #   completion 顶到 max_tokens → length（超了上限才停的）
-            #   其余                     → stop（内容完整，只是格式缺）
+            #   上游中途断气                → length（内容确实不完整）
+            #   工具参数拼不成完整 JSON      → length（补 tool_calls 会去执行半截参数）
+            #   吐过 tool_calls（参数完整）  → tool_calls（工具调用该被执行）
+            #   completion 顶到 max_tokens  → length（超了上限才停的）
+            #   其余                        → stop（内容完整，只是格式缺）
             if not ended:
                 fr = STREAM_FINISH_ON_CUT
                 padded.append("cut")
+            elif has_tools and not _tools_complete(tc_args):
+                fr = "length"
+                padded.append("tools-truncated")
             elif has_tools:
                 fr = "tool_calls"
             elif _hit_max_tokens(req, usage):
