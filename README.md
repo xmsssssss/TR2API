@@ -1017,6 +1017,53 @@ data: [DONE]                                  ← 到这里就结束了，一条
 
 **查有没有触发**：日志里是 `[fix] /v1/chat/completions 上游流没收好（补 finish=stop）`，请求记录里 `finish` 字段非空，`GET /admin/diag/stats` 的 `totals.stream_padded` 就是「本来会被下游判失败的那批请求数」。这个数一直为 0 说明上游很干净；突然涨起来就是上游换渠道了。
 
+### 正文里出现 `[DONE]` 会不会掐断流
+
+答案是**看下游怎么判**，这件事能测出一个明确边界：
+
+```js
+// 规范写法：整个 data 字段的值等于 [DONE]
+const data = line.slice(5).trim();
+if (!data || data === '[DONE]') break;      // 安全
+```
+
+`content` 是 `"[DONE]"` 时，那一行是 `data: {"id":...,"choices":[{"delta":{"content":"[DONE]"}}]}` —— 剥掉前缀后是**一个 JSON 对象**，不等于 `[DONE]`，不触发。实测四种场合（正文恰好是 `[DONE]`、正文里讨论 `data: [DONE]`、正文含真实换行、`reasoning_content` 里出现）全部原样到达下游：
+
+```
+[8a] 正文里的 [DONE] 原样到达、流没提前断: ['[DONE]', 'after'] fr=stop   OK
+```
+
+真正会炸的是这两种糙写法：
+
+```js
+if (payload.includes('[DONE]')) break;                 // ① 包含就断
+const d = line.replace(/^data:\s*/, '').trim();        // ② 剥前缀后再比较
+if (!d || d === '[DONE]') break;                       //    不以 data: 开头的行也照打
+```
+
+① 正文一提到这个词就断。② 平时没事（JSON 行剥完还是 JSON），但**如果上游把 `[DONE]` 单独切成一行**，剥前缀成了空操作，`d` 就真的等于 `[DONE]` —— 断在正文中间。这种行只有一个成因：**上游发了未转义的换行**，把一条 `data:` 行切成了几行：
+
+```
+data: {"choices":[{"delta":{"content":"第一行      ← 这行 JSON 是残的
+[DONE]                                              ← 成了裸行
+第三行"}}]}                                          ← 也是裸行
+```
+
+网关现在把这类**裸行直接丢掉**（SSE 规范里未知字段本来就该被忽略），不转给下游：
+
+```
+[8b] 裸 [DONE] 行不透传: bare=0 fr=stop   OK
+```
+
+同时记进 `finish` 字段：
+
+```
+{"finish":"finish=stop,dropped=2,badjson=1"}
+         ↑ 丢了 2 行裸行    ↑ 有 1 条 data 行拼不成 JSON（内容已缺，但流不会歪）
+```
+
+结论：**正文里出现 `[DONE]` 本身无害；有害的是下游用「包含」或「剥前缀后比较」判定，再叠加一个会吐坏 SSE 的上游。** 前者改客户端，后者网关已经兜住并留了痕。
+
 ## AI 诊断面：`/admin/diag/*`
 
 这一组接口是给**调用方不是人**准备的：脚本、agent、另一个模型。它们拿到一个 5xx 之后没法「看一眼监控页」，只能靠猜 —— 所以这里把「现在什么状况、这类错误多少、哪把 key 在拖后腿」做成了可以直接问的接口。

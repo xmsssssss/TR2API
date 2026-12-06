@@ -5312,6 +5312,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         saw_finish, saw_done = False, False
         seen_idx, has_tools = set(), False
         tc_args = {}            # (choice_idx, tool_idx) -> 拼接中的 arguments
+        prev_blank, dropped = True, 0    # 上一行是不是事件边界 / 丢了几个裸行
+        badjson = 0                      # 上游发过几条拼不成 JSON 的 data 行
         meta, fix = None, ""
         # 只有 chat.completion.chunk 才有 finish_reason 语义。/v1/responses 的事件流
         # （response.completed / response.incomplete 收尾）不能乱塞，那儿保持纯透传。
@@ -5339,7 +5341,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             id / model / created。meta 只在第一行解析一次，之后仅当这行真的提到
             finish_reason 才再解析 —— 不给每条增量帧加额外开销。
             """
-            nonlocal usage, saw_finish, saw_done, meta, has_tools
+            nonlocal usage, saw_finish, saw_done, meta, has_tools, dropped, badjson
             out = b""
             while b"\n" in raw:
                 line, raw = raw.split(b"\n", 1)
@@ -5347,17 +5349,23 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 if u:
                     usage = u
                 ss = line.strip()
+                if not ss:
+                    prev_blank = True
+                    out += nl + b"\n"
+                    continue
                 if ss.startswith(b"data:"):
                     p = ss[5:].strip()
                     if p == b"[DONE]":
                         saw_done = True
+                        prev_blank = False
                         if hold_done:
                             continue          # 挂起，收尾时发（见 hold_done 的说明）
-                    elif p and (meta is None or b"finish_reason" in ss):
+                    elif p:
                         try:
                             j = json.loads(p.decode("utf-8", "replace"))
                         except Exception:
                             j = None
+                            badjson += 1      # 上游发了一条拼不成 JSON 的 data 行
                         if isinstance(j, dict):
                             if meta is None:
                                 meta = {"id": j.get("id"), "model": j.get("model"),
@@ -5389,6 +5397,23 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                                 fn.get("arguments"), str):
                                             k = (ci if isinstance(ci, int) else 0, ti)
                                             tc_args[k] = tc_args.get(k, "") + fn["arguments"]
+                    prev_blank = False
+                elif prev_blank and ss == b"[DONE]":
+                    # 裸 [DONE]（没带 data: 前缀）而且正好在事件边界上 —— 有些上游
+                    # 就这么发终止符，认它。
+                    saw_done = True
+                    prev_blank = False
+                    if hold_done:
+                        continue
+                elif ss.startswith((b"event:", b"id:", b"retry:", b":")):
+                    prev_blank = False       # 其它合法字段，原样透传
+                else:
+                    # 剩下的是「被真实换行切碎的内容碎片」，或者上游吐的一句裸 [DONE]。
+                    # SSE 规范里未知字段本来就该被忽略，这里直接丢掉，别转给下游 ——
+                    # 下游若用宽松判定（replace 掉 data: 前缀再比 "[DONE]"），
+                    # 这一行就会被当成流结束，正文被腰斩。
+                    dropped += 1
+                    continue
                 out += nl + b"\n"
             return out, raw
 
@@ -5460,6 +5485,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 padded.append("empty")      # 上游一条 data 都没有：流是合法的，但也没内容
             elif len(idxs) > 1:
                 padded.append(f"idx={len(idxs)}")
+            if dropped:
+                padded.append(f"dropped={dropped}")    # 上游发过裸行/坏分片，已丢弃
+            if badjson:
+                padded.append(f"badjson={badjson}")    # 上游发过解析不了的 data 行
         if hold_done:
             tail += b"data: [DONE]\n\n"     # 上游那条被挂起的在这里统一发；没发过就补
             if not saw_done:

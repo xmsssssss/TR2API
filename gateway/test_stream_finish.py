@@ -103,6 +103,13 @@ def CH(idx, delta_json):
     return ('{"id":"up-1","object":"chat.completion.chunk","created":1700000000,'
             f'"model":"up-model","choices":[{{"index":{idx},"delta":{delta_json},'
             '"finish_reason":null}]}')
+
+
+# 故意的坏帧：content 里是真实换行（没转成 \\n），一条 data 行被切成三行，
+# 中间那句恰好是 [DONE] —— 这就是「正文里出现终止符」的真实成因。
+BAD_MULTI = ('{"id":"up-1","object":"chat.completion.chunk","created":1700000000,'
+             '"model":"up-model","choices":[{"index":0,"delta":{"content":"第一行'
+             '\n[DONE]\n第三行"},"finish_reason":null}]}')
 T1 = 'response.output_text.delta'
 RESP_START = ('{"type":"response.created","response":{"id":"resp_1","object":'
               '"response","status":"in_progress","output":[]}}')
@@ -227,6 +234,20 @@ class UpSrv(threading.Thread):
                     emit(chunk(d))
                 emit("data: [DONE]")
                 emit(chunk(USE))               # [DONE] 之后还在吐
+                close_ok()
+            elif model == "m-content-done":
+                # 正文里恰好就是 "[DONE]"（正常 JSON，转义正确），不是终止符
+                emit(chunk(CH(0, '{"content":"[DONE]"}')))
+                emit(chunk(CH(0, '{"content":"after"}')))
+                emit(chunk(USE))
+                emit("data: [DONE]")
+                close_ok()
+            elif model == "m-bare-done":
+                # 上游发了未转义的换行，把一条 data 行切成三行，中间那句恰好是 [DONE]。
+                # 我们那边如果原样透传，下游用宽松判定就会当流结束（正文腰斩）。
+                emit("data: " + BAD_MULTI)
+                emit(chunk(D3))
+                emit("data: [DONE]")
                 close_ok()
             elif model == "m-responses":
                 for e in (RESP_START, RESP_DELTA, RESP_DONE):
@@ -494,6 +515,33 @@ def main():
           and b"response.completed" in raw)
     check("[8]", ok, f"responses 流不被塞 chat 帧: bytes={len(raw)} "
                      f"has_completed={b'response.completed' in raw} err={err or '-'}")
+
+    # ---- 8a. 正文里恰好就是 "[DONE]"（正常 JSON）：它只是内容，不能当终止符 ----
+    raw, err = chat(GW_PORT, "m-content-done")
+    fr, done_at, ev = strict_client(raw)
+    texts = []
+    for _e, d in ev:
+        if d == b"[DONE]":
+            break
+        try:
+            j = json.loads(d.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        for ch in (j.get("choices") or []):
+            c = (ch.get("delta") or {}).get("content")
+            if c:
+                texts.append(c)
+    ok = not err and texts == ["[DONE]", "after"] and fr == "stop"
+    check("[8a]", ok, f"正文里的 [DONE] 原样到达、流没提前断: {texts} fr={fr}")
+
+    # ---- 8b. 上游发裸 [DONE]（真实换行把一条 data 行切碎）：不能透传给下游。
+    #          下游若用宽松判定（去掉 data: 前缀再比 "[DONE]"），这一行会让正文腰斩 ----
+    raw, err = chat(GW_PORT, "m-bare-done")
+    fr, done_at, ev = strict_client(raw)
+    bare = [ln for ln in raw.split(b"\n") if ln.strip() == b"[DONE]"]
+    ok = not err and not bare and fr == "stop" and done_at is not None
+    check("[8b]", ok, f"裸 [DONE] 行不透传: bare={len(bare)} fr={fr} "
+                     f"events={len(ev)} err={err or '-'}")
 
     # ---- 9. 开关关掉：回到纯透传 ----
     raw, err = chat(GW2_PORT, "m-nofin")
