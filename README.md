@@ -470,6 +470,30 @@ curl -b cookie.txt -H 'Content-Type: application/json' \
 
 `POST /api/dedupe` 可以单独对本地表去重（不动 keys 内容，只并记录），页面上的「本地账号去重」按钮就是它。
 
+### 从 Excel / CSV 直接导入（agent 用）
+
+表格是 agent 拿得到、JSON 不是。所以有个不带网页的一步式脚本 `import_sheet.py`：
+
+```bash
+python import_sheet.py 账号表.xlsx --dry-run                       # 只看会加几条
+python import_sheet.py 账号表.xlsx --password '站点密码'            # 真导，默认 append
+python import_sheet.py 账号表.xlsx --out bundle.json                # 只生成 bundle，拿去网页拖
+python import_sheet.py 账号表.xlsx --offline --keys-file /data/keys.json \
+        --token sk-tr-xxxx                                          # 碰不到网页时直接改文件 + reload
+```
+
+- **格式**：`.xlsx` / `.xlsm` / `.csv` / `.tsv`（`.xls` 老二进制格式不支持，另存成 xlsx）。xlsx 用标准库 `zipfile` 解，**不需要 pandas / openpyxl**，容器里也能跑。
+- **表头**认中英文、顺序随便：`邮箱/账号/email`、`密码/password/pwd`、`api_key/密钥/key`、`ck/cookie`、`deviceId`、`disabled/状态`、`batch/批次`、`note/备注`。表头不一定在第 1 行，前 20 行里自动找。
+- **三条硬规矩**：
+  1. 既没 email 也没 api_key 的行跳过并计数（`skipped`），不静默吞；
+  2. `sk-tr-` 开头的是**对外 key**，不是上游 key —— 导进号池只会在上游 401，所以当场拦下，要硬塞得加 `--allow-gateway-key`；
+  3. 文件内同一邮箱出现多次先合并字段（常有一行只有密码、一行只有 ck），再交给服务端 `merge_keys`。
+- **模式**：默认 `append`（只加新账号，已有的一个字段都不碰），另有 `merge` / `replace`；`--no-dedupe` 关掉按邮箱去重。
+- **离线**：`--offline --keys-file` 直接写 `keys.json`（写完可用 `--token` 顺手 `POST /admin/reload`，否则要重启网关）。这条路径只动 `keys`，不碰对外 key / 策略。
+- **导完看哪里**：`/health` 的 `keys_in_file`（条数）与 `keys_in_file.usable`（真正能进号池的），`/admin/pool` 的 `available`。只有账号没有 `api_key` 的记录会留在账号表里，但不会变成号池里的 key。
+
+回归测试 `gateway/test_import_sheet.py`（27 项，覆盖乱序表头 / 空行 / 文件内重复 / 幂等 / sk-tr- 拦截 / `--out` / `--offline`）。
+
 ### 按注册批次导出
 
 每次点「开始注册」都会生成一个批次号（`b<毫秒时间戳>`），写进该批每条账号记录的 `batch` 字段。
@@ -852,6 +876,44 @@ Docker 的 `ports` 默认把 8090 映射到 `0.0.0.0`，所以**公网部署务�
 
 上游返回的 `401 Unauthorized` 不会再原样透给下游 —— 那会让人误以为自己的 token 错了。网关会先换 key 重试（`DEAD_TRY_LIMIT` 次），全试完才用 `503` 说明真实原因。
 
+### `cache-only admission rejected…`：这不是限流，也不是你的 key
+
+上游路由器在**副本不肯收**的时候回的就是这个（HTTP 429）：
+
+```
+cache-only admission rejected a cold, unavailable, or overloaded request (request id: …)
+```
+
+三句话拆开就是三种情况：前缀缓存不在这个副本上（`cold`）、副本下线（`unavailable`）、
+或者它正忙（`overloaded`）。它跟某一把 key 的好坏没有关系 —— 换 key 命中的还是同一批副本。
+
+以前这条路跟真 429 共用，撞一次就把那把 key 冷却 `RATE_COOLDOWN`（90s）。线上看到的就是：
+
+- `pool_offenders` 里每个 key `cooldown_count` 六十多次；
+- `/admin/pool` 的 `429` 计数两万多（`rate_limited: 21325`）；
+- **下游一条错都没有** —— 内部重试全消化了。
+
+也就是说：代价花在冷却上，问题一点没解决，统计口径还被搅成「上游在限流」。现在分开处理：
+
+| | 真 429 | 准入被拒 |
+|---|---|---|
+| 谁的问题 | 出口/账号打太猛 | 那一刻没有副本愿意收这个请求 |
+| key 冷却 | 是（`RATE_COOLDOWN`） | **否** |
+| 计数 | `rate_limited` | `admission`（新） |
+| 重试 | 换 key，最多 `RATE_TRY_LIMIT` 次 | 换 attempt，最多 `ADMISSION_TRY_LIMIT` 次，第 2 次起等 `ADMISSION_BACKOFF` 秒 |
+| 记账 | —— | 仍然计进那把 key 的 `errors` / `last_error` |
+| 下游 | 429 | 只有撞满次数才 429（原文透传），否则无感 |
+
+`/admin/pool` 和 `/health` 里多了 `admission` 这个数，`/admin/diag` 的 `problems` 里也会有一条
+`code=admission` 的 info（占比算给你，但它不该把 verdict 打成 degraded —— 它不代表故障）。
+
+```json
+{"pool": {"keys": 432, "available": 432, "cooling": 0, "rate_limited": 0,
+          "admission": 21325, "failed": 4385}}
+```
+
+看到它占比高（线上 5.7%），该调的是上游容量/副本数，不是号池。回归测试 `gateway/test_admission.py`（20 项）。
+
 ### 上游很慢 / 卡住：为什么以前会挂 361 秒
 
 现象是这样的：
@@ -1121,12 +1183,41 @@ $ curl -s "http://127.0.0.1:8090/admin/diag/request?rid=r6f3a1b2c9d4e" -H "Autho
 | `policy` | 被 `free_only` 模型白名单挡掉 | `/admin/policy` |
 | `pool` | 号池无可用 key | `selftest` 的 `pool` / `keys_file` |
 | `quota` | 上游额度用尽 | 换 key 或等额度 |
-| `upstream_auth` | 上游 401/403 | 401=key 失效，403=出口 IP 不在白名单 |
+| `upstream_auth` | 上游 401/403 | 401=key 失效，403=出口 IP 不在白名单 / WAF / key 被禁 |
 | `timeout` | 上游生成卡住 / 太慢 | 看 p99，必要时调 `UPSTREAM_DEADLINE` |
 | `network` | 到上游的 TCP/TLS 故障 | `PROXY` / DNS / 出口 |
 | `rate_limit` | 上游 429 | 短冷却换 key 重试 |
+| `admission` | 上游副本拒收（`cache-only admission rejected…`） | 跟 key 无关；网关照常重试，占比高说明上游容量不够 |
 | `shape` | 请求体形状上游不认 | `DEBUG_BODY=1` 再看 `bad-bodies` |
 | `server` | 网关自身异常 | 容器日志里的 traceback |
+
+`policy` 只认**我们自己**挡的 403：那一定带着 `model_not_allowed (free only)`。没有这两个词的
+403 是上游 / 边缘拒的，归 `upstream_auth` —— 两者的排查方向正好相反（一个去查模型名，
+一个去查出口 IP、WAF、key 状态）。
+
+### 透传上游错误时，`err` 记的是上游原话
+
+上游 400 / 500 / 403 会把原因写进体里（`top_p: Validation error: top_p must be in (0, 1]`、
+`convert_request_failed`、Cloudflare 的 HTML 拦截页）。网关以前在透传路径上只记状态码，
+`err` 留空，于是看板上长这样：
+
+```json
+{"message": "", "count": 25, "statuses": {"400": 25}, "kinds": {"shape": 25}}
+```
+
+25 条一模一样的空 message，拿 `rid` 去 `/admin/diag/request` 查也只有 `"err": ""` ——
+上游把话说清楚了、也转给客户端了，日志却一个字没留，只能对着 column 猜。现在这三类都取上游那句：
+
+| 上游体的形状 | 记进 `err` 的 |
+|---|---|
+| `{"error": {"message": ...}}` | message，末尾补 `[code]` |
+| `{"message"/"msg"/"detail": ...}` | 那个字段 |
+| 不是 JSON（HTML 拦截页 / 空体） | `<title>`，没有就取去标签后的前 200 字 |
+
+顺带修掉一处：透传响应头不再带重复的 `Date` / `Server`。`send_response()` 已经按自己的实现
+补过一份，再抄上游那份下游会收到两个 `Server`（`TRUnified/1.0` 和 `nginx`）。
+
+回归测试 `gateway/test_err_log.py`（16 项）。
 
 ### 统计口径
 

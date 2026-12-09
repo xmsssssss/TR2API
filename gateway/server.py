@@ -157,7 +157,10 @@ HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriz
 # 转发上游响应时还要额外丢掉的头。x-request-id：那是上游自己的 id，我们每个请求
 # 都会发自己的 X-Request-Id（跟请求日志里的 rid 是同一个），两个一起发下游会拿到重复头，
 # 取第一个的话我们的 rid 就丢了 —— 而那正是「拿 id 回来查」这个功能的根。
-STRIP_HEADERS = HOP_HEADERS | {"x-request-id"}
+# date / server：http.server 的 send_response() 已经按自己的实现补过一份了，
+# 再抄上游的那份会让下游收到两个 Date、两个 Server（nginx + TRUnified），
+# 有的客户端按「重复头 = 中间有代理篡改」处理，也有的取第一个就取错了。
+STRIP_HEADERS = HOP_HEADERS | {"x-request-id", "date", "server"}
 
 
 def log(*a):
@@ -1626,6 +1629,60 @@ def shape_error(raw):
     return any(h in txt for h in _SHAPE_HINTS)
 
 
+# 上游路由器的「准入控制」拒绝，不是限流、也不是这把 key 有问题：
+#   cache-only admission rejected a cold, unavailable, or overloaded request
+# 说的是「这个副本现在不收」—— 前缀缓存不在它上面（cold）、副本下线（unavailable）、
+# 或者它正忙（overloaded）。vllm / aibrix 那套 KV 感知路由就是这么回 429 的。
+# 处理方式必须跟真·限流分开：冷却 key 只会把一把好 key 摘出轮转 90 秒，而下一把
+# 照样可能被同一个副本拒 —— 线上看就是 offenders 里每个 key 几十次冷却、429 记了
+# 两万多次，可下游一条错都没看到。
+_ADMISSION_MARKERS = (
+    "cache-only", "cache only",
+    "admission rejected",
+    "cold, unavailable, or overloaded",
+)
+
+
+def admission_rejected(msg):
+    t = str(msg or "").lower()
+    return any(m in t for m in _ADMISSION_MARKERS)
+
+
+def err_message(raw):
+    """把上游错误体里那句人话抽出来，供请求日志的 err 字段用（透传路径专用）。
+
+    见到的几种形状：OpenAI 风格 {"error": {"message": ...}}、new-api 的
+    {"message": ...}、以及根本不是 JSON 的（Cloudflare / nginx 的 HTML 拦截页）。
+    以前透传路径只记状态码不记正文，/admin/diag/errors 上就只剩一堆 message 为空的
+    400 / 500 —— 上游明明把原因写清楚了（top_p 越界、context 超长、
+    convert_request_failed…），日志里却什么都没留下，只能靠猜。
+    """
+    try:
+        txt = raw.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    try:
+        j = json.loads(txt)
+    except Exception:
+        m = re.search(r"<title>(.*?)</title>", txt, re.I | re.S)
+        plain = re.sub(r"<[^>]+>", " ", m.group(1) if m else txt)
+        return " ".join(plain.split())[:200]
+    if isinstance(j, dict):
+        e = j.get("error")
+        if isinstance(e, dict):
+            msg = str(e.get("message") or "").strip()
+            code = str(e.get("code") or "").strip()
+            if msg:
+                return (msg + (f" [{code}]" if code else ""))[:200]
+        elif isinstance(e, str) and e.strip():
+            return e.strip()[:200]
+        for k in ("message", "msg", "detail"):
+            v = j.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()[:200]
+    return ""
+
+
 # ---- 本地预校验：把实测的接受面写成断言，发出去之前先自己过一遍。
 # 只查「一定会 400」的硬伤，不追求跟上游的 serde 一模一样 —— 宁可放过，也不要
 # 把本来能用的请求压成纯文本。
@@ -2766,6 +2823,13 @@ RATE_COOLDOWN = int(os.environ.get("RATE_COOLDOWN", "90"))
 # 属于该 key 真没额度，仍然按 COOLDOWN 长冷却（交给 _match_codes 判定）。
 RATE_TRY_LIMIT = int(os.environ.get("RATE_TRY_LIMIT", "20"))
 
+# 准入被拒（cache-only admission rejected…）单独一套：不冷却 key，只在本次请求里
+# 重发几次。路由按前缀缓存挑副本，重发一次常常就落到别的副本上；同一个副本连拒
+# 多次才回 429 给下游 —— 那才是真的没容量。
+ADMISSION_TRY_LIMIT = int(os.environ.get("ADMISSION_TRY_LIMIT", "6"))
+# 第 2 次起稍等一下再发：给 least-loaded 路由换一个副本的机会，别贴着同一个热副本怼。
+ADMISSION_BACKOFF = float(os.environ.get("ADMISSION_BACKOFF", "0.2"))
+
 # 体检：每轮最多探多少把（0 = 不限，保持老行为）；两次 probe 之间歇多久；
 # 启动后先等多久再开始 —— 重启瞬间对 432 把 key 挨个打一遍会跟首屏请求抢资源。
 PROBE_BATCH = int(os.environ.get("PROBE_BATCH", "0"))
@@ -2967,6 +3031,9 @@ class Pool:
         self.total = 0
         self.ok = 0
         self.rate_limited = 0
+        # 上游副本「准入控制」拒收的次数（cache-only admission rejected…）。
+        # 跟 rate_limited 分开记：它不代表 key 被限流，也不该冷却 key。
+        self.admission = 0
         self.failed = 0
         self._load_state()
 
@@ -3095,6 +3162,7 @@ class Pool:
             "total_requests": self.total,
             "ok": self.ok,
             "rate_limited": self.rate_limited,
+            "admission": self.admission,
             "failed": self.failed,
             "pool": [s.snapshot() for s in self.states],
         }
@@ -3338,6 +3406,10 @@ _KIND_RULES = (
     ("upstream_auth",   ("unauthorized", "forbidden", "invalid token", "invalid api key",
                          "api key is not", "ip_not_allowed", "not allowed from")),
     ("rate_limit",      ("rate limit", "too many requests", "rate_limit")),
+    # 上游副本的准入控制（cache-only admission rejected…）。跟 rate_limit 反着看：
+    # 它不说明任何一把 key 有问题，只说明那一刻没有副本愿意收这个请求。
+    ("admission",       ("admission rejected", "cache-only", "cache only",
+                         "cold, unavailable, or overloaded")),
     # 代理这一跳自己的问题：连不上代理、认证失败、配置写错。放在 network 前面 ——
     # 这些不是「到上游的网络故障」，去查 PROXY 比去查上游对得多。
     ("proxy",           ("socks5", "socks4", "socks", "连不上代理", "代理配置无效",
@@ -3363,6 +3435,8 @@ _KIND_HINT = {
     "timeout":         "上游生成卡住或太慢：看 p99，必要时提高 UPSTREAM_DEADLINE",
     "network":         "本机到上游的网络/代理故障：SSL EOF、连接重置、隧道断",
     "rate_limit":      "上游限流：短冷却后换 key 重试即可",
+    "admission":       "上游副本拒收（cache-only / 冷缓存 / 正忙）：跟 key 无关，"
+                       "网关已自动重试；持续出现说明上游容量不够，看 /admin/diag/stats 的 p95",
     "proxy":           "上游代理这一跳有问题：地址 / 端口 / 账号，或代理本身挂了"
                        "（GET /admin/proxy?test=1 一条命令验证）",
     "shape":           "请求体形状上游不认：开 DEBUG_BODY=1 再看 /admin/diag/bad-bodies",
@@ -3385,6 +3459,12 @@ def _diag_kind(rec):
         return _KIND_BY_STATUS.get(st, "server")
     if rec.get("ok"):
         return "ok"
+    if st == 403:
+        # 我们自己的白名单拒绝一定带 model_not_allowed / free only（见 _proxy 里那句
+        # err="model_not_allowed (free only)"）。没有这两个词的 403 是上游 / 边缘拒的
+        # —— 出口 IP 不在白名单、WAF、这把 key 被禁用，跟「模型策略」一点关系都没有。
+        # 以前一律按状态码归成 policy，看板的 kind 把人的方向带偏。
+        return "policy" if ("model_not_allowed" in err or "free only" in err) else "upstream_auth"
     return _KIND_BY_STATUS.get(st, "unknown")
 
 
@@ -3881,6 +3961,17 @@ def diag_overview():
     if REQLOG._dropped:
         prob("warn", "reqlog_dropped", f"请求日志丢了 {REQLOG._dropped} 行",
              "落盘队列满了，只影响审计", "")
+    # 上游副本的准入拒收：网关内部重试消化掉，下游看不到错，所以它在 failures 里
+    # 一条都不出现（线上 2 万多次 rate_limited 里绝大多数是这个）。不给它一个位置
+    # 的话，只能从 pool_offenders 的 last_error 里一行行猜。
+    if pool.get("admission"):
+        adm = int(pool["admission"])
+        tot = max(1, int(pool.get("total_requests") or 0))
+        prob("info", "admission",
+             f"上游副本拒收 {adm} 次（{round(adm * 100.0 / tot, 1)}% 的请求，已内部重试）",
+             "跟 key 无关：那一刻没有副本愿意收（冷缓存 / 下线 / 正忙）。"
+             "连续拒收达到上限才会 429 给下游",
+             "GET /admin/pool")
     if not problems:
         prob("info", "none", "没有发现异常", "", "")
 
@@ -4545,7 +4636,8 @@ class Handler(BaseHTTPRequestHandler):
                 "limit_per_key": st["limit_per_key"], "cooldown_seconds": st["cooldown_seconds"],
                 "available": st["available"], "cooling": st["cooling"], "inflight": st["inflight"],
                 "total_requests": st["total_requests"], "ok_requests": st["ok"],
-                "rate_limited": st["rate_limited"], "failed": st["failed"],
+                "rate_limited": st["rate_limited"], "admission": st["admission"],
+                "failed": st["failed"],
                 # 诊断：容器里「号池 0/0」最常见的原因是读了另一个 keys 文件（DATA_DIR
                 # 没指对 / 数据卷没挂上），或者那个文件里的记录全被 disabled / 没有 api_key。
                 # 把路径和文件里的条数一起报出来，省得对着 0 猜。
@@ -4839,7 +4931,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 <h1>TokenRouter 号池</h1><div class="dim">上游 {UPSTREAM} · 每 key 上限 {st['limit_per_key']} 并发 · 429 冷却 {st['cooldown_seconds']}s</div>
 <div class="kpi"><div>可用 <b>{st['available']}</b></div><div>冷却 <b>{st['cooling']}</b></div>
 <div>在飞 <b>{st['inflight']}</b></div><div>总请求 <b>{st['total_requests']}</b></div>
-<div>成功 <b>{st['ok']}</b></div><div>429 <b>{st['rate_limited']}</b></div></div>
+<div>成功 <b>{st['ok']}</b></div><div>429 <b>{st['rate_limited']}</b></div>
+<div>拒收 <b>{st['admission']}</b></div></div>
 <table><tr><th>Key</th><th>并发</th><th>状态</th><th>请求</th><th>错误</th><th>最后错误</th></tr>{rows}</table>
 </body></html>"""
         raw = html.encode()
@@ -4912,6 +5005,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         net_tries = 0         # 本次请求里连不上上游的次数
         timeout_tries = 0     # 本次请求里「上游一直不吐数据」的次数
         hdr_tries = 0         # 本次请求里「连响应头都没等到」的次数
+        adm_tries = 0         # 本次请求里「上游副本拒收（准入控制）」的次数
         deadline = t0 + UPSTREAM_DEADLINE
         # 下游要非流式、但上游非流式会憋到生成完才吐字节 —— 改走流式再本地拼回来。
         # 聚合失败过一次就退回非流式，别在同一条请求上反复折腾。
@@ -4996,6 +5090,33 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     except Exception:
                         pass
                     secs = None
+                    if not code and reason == f"HTTP {resp.status}":
+                        # 体不是 {"error": {...}} 也不是 JSON（HTML 拦截页 / 空体）：
+                        # 以前这里就只剩 "HTTP 403" 这一句，日志里 15 条一模一样的
+                        # 「HTTP 403」谁也不知道是哪一层拒的。err_message 会把
+                        # title / 纯文本 / message 字段捞出来，救回可辨认的原因。
+                        reason = err_message(raw) or reason
+                    if resp.status == 429 and admission_rejected(reason):
+                        # 准入被拒 ≠ 这把 key 被限流。以前它跟真 429 共用一条路：
+                        # 每撞一次就把 key 冷却 90 秒。线上后果是 offenders 里每个 key
+                        # 「cooldown_count 60~77」、rate_limited 记了两万多次，而下游
+                        # 一条错都没看到 —— 全是内部重试消化掉的。冷却不解决任何问题
+                        # （副本挑谁跟 key 无关），只是白白少一把可用 key。
+                        # 这里改成：不冷却、立刻换个 attempt，只在本次请求里限次数。
+                        POOL.bump("admission")
+                        POOL.mark_error(st, reason)   # 仍计入该 key 的 errors / last_error
+                        adm_tries += 1
+                        last_err = reason
+                        last_upstream = (resp.status, resp.getheaders(), raw)
+                        lease.keep(resp)              # 体读完了，连接可以还回池子
+                        conn = None
+                        if adm_tries >= ADMISSION_TRY_LIMIT:
+                            log(f"[!] 上游连续 {adm_tries} 次拒收（{reason[:60]}），"
+                                f"这次请求放弃，429 原样回给下游")
+                            break
+                        if adm_tries > 1 and ADMISSION_BACKOFF > 0:
+                            time.sleep(ADMISSION_BACKOFF)
+                        continue
                     if resp.status == 429:
                         POOL.bump("rate_limited")
                         should_cool = True
@@ -5129,10 +5250,15 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     raw, usage = fix_json_body(raw)
                 lease.keep(resp)          # 非流式体已读完
                 conn = None
+                # 透传上游的错误体时把里面那句 message 记进日志。不记的话
+                # /admin/diag/errors 只有状态码，message 全是空串 —— 上游把原因
+                # 写得清清楚楚（top_p 越界 / context 超长 / convert_request_failed），
+                # 传给了客户端却没进日志，事后只能对着 rid 瞎猜。
+                uperr = "" if resp.status < 400 else err_message(raw)
                 self._pipe_raw(resp, raw)
-                POOL.bump("ok")
+                POOL.bump("ok" if resp.status < 400 else "failed")
                 self._log_req(path, model, t0, resp.status, resp.status < 400, usage=usage,
-                              stream=stream_req, key=st.key)
+                              stream=stream_req, key=st.key, err=uperr)
                 return
             except (BrokenPipeError, ConnectionResetError):
                 POOL.mark_error(st, "client disconnected")

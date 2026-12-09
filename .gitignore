@@ -27,6 +27,7 @@
 !/tr_login.py
 !/clash_pipe.py
 !/backfill_stats.py
+!/import_sheet.py
 
 # --- 号池网关 ---
 !/gateway/
@@ -44,6 +45,9 @@
 !/gateway/test_diag.py
 !/gateway/test_proxy.py
 !/gateway/test_stream_finish.py
+!/gateway/test_err_log.py
+!/gateway/test_admission.py
+!/gateway/test_import_sheet.py
 
 # --- 注册机 UI ---
 !/webui/
