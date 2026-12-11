@@ -417,15 +417,11 @@
       </div>
       <div class="row" style="margin-top:16px;align-items:flex-end">
         <div style="min-width:190px">
-          <label for="cacheMode">缓存下发口径</label>
-          <select id="cacheMode" style="width:100%;padding:7px 9px">
-            <option value="rate">固定命中率</option>
-            <option value="scale">按上游命中缩放</option>
-            <option value="pass">原值透传</option>
-          </select>
+          <label>缓存下发口径</label>
+          <div style="padding:7px 0;color:var(--txt)">按上游命中缩放<b class="muted" style="font-weight:400">（固定）</b></div>
         </div>
         <div style="flex:2;min-width:200px">
-          <label for="cacheRatio">比例 <code id="cacheRatioVal">1.00</code></label>
+          <label for="cacheRatio">默认比例 <code id="cacheRatioVal">1.00</code></label>
           <input id="cacheRatio" type="range" min="0" max="1" step="0.01" value="1" />
         </div>
         <div style="max-width:120px">
@@ -434,6 +430,8 @@
         </div>
       </div>
       <div class="hint" id="cacheHint">—</div>
+      <div class="hint">这个比例是<b>默认值</b>：没单独设的对外 key 都按它算。
+        某条 key 想用自己的比例，去下面「对外 key」表里那一行改。</div>
       <div class="hint" id="policyHint">—</div>
     </section>
 
@@ -1364,18 +1362,42 @@ r = client.chat.completions.create(
 print(r.choices[0].message.content)`;
 
   const pool = d.pool || [];
+  const deadN = d.dead_keys || pool.filter((p) => p.dead).length;
   $("#poolWrap").innerHTML = pool.length
-    ? `<table><thead><tr><th>Key</th><th>在飞</th><th>请求</th><th>错误</th><th>状态</th><th>最后错误</th></tr></thead>
+    ? ((deadN
+        ? `<div class="hint" style="margin:0 0 8px">有 <b>${deadN}</b> 把 key 因出口 IP
+           被上游反复拒签已拉黑（不再进可用集）。换过代理节点后可以放回：
+           <button class="ghost mini" onclick="reviveKeys('')">全部放回</button></div>`
+        : "") +
+       `<table><thead><tr><th>Key</th><th>在飞</th><th>请求</th><th>错误</th><th>状态</th><th>最后错误</th></tr></thead>
        <tbody>${pool.map((p) => `<tr>
         <td><code>${escapeHtml(p.key)}</code></td>
         <td class="muted">${p.inflight}/${p.limit}</td>
         <td class="muted">${p.requests}</td>
         <td class="muted">${p.errors}</td>
-        <td>${p.cooling ? `<span class="badge err">冷却 ${Math.round(p.cooldown_left / 60)}m</span>`
+        <td>${p.dead ? `<span class="badge err">已拉黑</span>
+             <button class="ghost mini" onclick="reviveKeys('${escapeHtml(p.key)}')">放回</button>`
+                     : p.cooling ? `<span class="badge err">冷却 ${Math.round(p.cooldown_left / 60)}m</span>`
                        : '<span class="badge ok">可用</span>'}</td>
         <td class="muted">${escapeHtml(p.last_error || "—")}</td>
-      </tr>`).join("")}</tbody></table>`
+      </tr>`).join("")}</tbody></table>`)
     : '<span class="muted">号池为空</span>';
+}
+
+async function reviveKeys(key) {
+  try {
+    const r = await fetch("/api/gateway/revive", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: key || "" }),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "操作失败");
+    toast(d.revived ? `已放回 ${d.revived} 把 key（剩余拉黑 ${d.dead_keys}）`
+                    : "没有需要放回的 key");
+    loadApi();
+  } catch (e) {
+    toast(String(e.message || e));
+  }
 }
 
 /* ------------------------------------------------------------ 模型策略 */
@@ -1384,37 +1406,28 @@ function fmtRatio(v) {
   return (Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1).toFixed(2);
 }
 
-function cacheModeNow() {
-  const el = $("#cacheMode");
-  return (el && el.value) || "rate";
-}
-
-function ratioHint(mode, r) {
-  if (mode === "pass")
-    return "上游给多少缓存就发多少，下游看到的是<b>上游真实命中数</b>（下面的比例不生效）。";
+function ratioHint(r) {
   if (r <= 0)
     return "下游一律看到 <code>cached_tokens: 0</code>：缓存完全不给下游（<code>prompt_tokens</code> 不变）。";
-  if (mode === "scale")
-    return `下游看到 <code>round(上游真实命中 × ${fmtRatio(r)})</code>：上游没命中就还是 0。`;
-  const hit = Math.round(1000 * r);
-  return `下游看到 <code>round(prompt_tokens × ${fmtRatio(r)})</code>：每条请求固定 <b>${(r * 100).toFixed(0)}%</b> 命中，` +
-         `跟上游命中多少无关（例：prompt 1000 → cached ${hit}、miss ${1000 - hit}）。`;
+  if (r >= 1)
+    return "下游看到的<b>就是上游真实命中数</b>（比例 1.00 = 原值透传）。";
+  return `下游看到 <code>round(上游真实命中 × ${fmtRatio(r)})</code>：` +
+         `上游命中 800 → 下游 800×${fmtRatio(r)}；上游没命中就还是 0，不会凭空造命中。`;
 }
 
-function setRatioInputs(v, skipNum, mode) {
+function setRatioInputs(v, skipNum) {
   const s = fmtRatio(v);
-  if (mode && $("#cacheMode")) $("#cacheMode").value = mode;
   if ($("#cacheRatio")) $("#cacheRatio").value = s;
   if (!skipNum && $("#cacheRatioNum")) $("#cacheRatioNum").value = s;
   if ($("#cacheRatioVal")) $("#cacheRatioVal").textContent = s;
-  if ($("#cacheHint")) $("#cacheHint").innerHTML = "缓存下发：" + ratioHint(cacheModeNow(), Number(s));
+  if ($("#cacheHint")) $("#cacheHint").innerHTML = "下游缓存命中：" + ratioHint(Number(s));
 }
 
 function renderPolicy(p) {
   p = p || {};
   $("#freeOnly").checked = !!p.free_only;
   $("#freePat").value = (p.pattern || []).join(",");
-  setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio, false, p.cache_mode || "rate");
+  setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio, false);
   $("#policyHint").innerHTML = p.free_only
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
@@ -1440,7 +1453,6 @@ async function applyPolicy() {
     free_only: $("#freeOnly").checked,
     pattern: ($("#freePat").value || "").trim() || "free",
     cache_ratio: fmtRatio($("#cacheRatioNum").value),
-    cache_mode: cacheModeNow(),
   };
   try {
     const r = await fetch("/api/gateway/policy", {
@@ -1451,8 +1463,7 @@ async function applyPolicy() {
     if (!d.ok) throw new Error(d.error || "保存失败");
     renderPolicy(d);
     toast((d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制") +
-          " · 缓存 " + ({ rate: "固定命中率 ", scale: "按上游缩放 ", pass: "原值透传 " }[d.cache_mode] || "") +
-          fmtRatio(d.cache_ratio));
+          " · 缓存默认比例 " + fmtRatio(d.cache_ratio));
     loadApi();
   } catch (e) {
     toast(String(e.message || e));
@@ -1462,14 +1473,23 @@ async function applyPolicy() {
 /* ------------------------------------------------------------ 对外 key */
 function renderTokens(tok) {
   const list = (tok && tok.tokens) || [];
+  const glob = (tok && tok.cache_ratio) != null ? tok.cache_ratio : 1;
   $("#tokenHint").innerHTML = list.length
-    ? `已启用 <b>${list.length}</b> 个。调用 /v1 带 <code>Authorization: Bearer &lt;key&gt;</code>；删掉最后一个就恢复「不校验」。`
+    ? `已启用 <b>${list.length}</b> 个。调用 /v1 带 <code>Authorization: Bearer &lt;key&gt;</code>；删掉最后一个就恢复「不校验」。<br>` +
+      `缓存比例：留空 = 跟全局默认（<code>${fmtRatio(glob)}</code>）；填 0~1 = 这条 key 自己的，` +
+      `下游看到 <code>round(上游真实命中 × 比例)</code>。`
     : "当前<b>不校验</b>：任何人都能调 /v1。点「生成新 key」开启鉴权。";
   $("#tokenWrap").innerHTML = list.length
-    ? `<table><thead><tr><th>Key</th><th>备注</th><th>创建</th><th>调用次数</th><th>最后使用</th><th></th></tr></thead>
+    ? `<table><thead><tr><th>Key</th><th>备注</th><th>缓存比例</th><th>创建</th><th>调用次数</th><th>最后使用</th><th></th></tr></thead>
        <tbody>${list.map((t) => `<tr>
         <td><code>${escapeHtml(t.token)}</code></td>
         <td class="muted">${escapeHtml(t.note || "—")}</td>
+        <td style="white-space:nowrap">
+          <input class="tokRatio" data-token="${escapeHtml(t.token)}" type="text" inputmode="decimal"
+                 placeholder="全局 ${fmtRatio(glob)}" style="width:74px" value="${t.cache_ratio == null ? "" : fmtRatio(t.cache_ratio)}" />
+          <button class="ghost mini" onclick="saveTokenRatio('${escapeHtml(t.token)}')">保存</button>
+          <span class="muted" style="font-size:11px">生效 ${fmtRatio(t.cache_ratio_effective)}</span>
+        </td>
         <td class="muted">${escapeHtml((t.created_at || "").replace("T", " ").slice(5, 16))}</td>
         <td class="muted">${t.uses || 0}</td>
         <td class="muted">${escapeHtml((t.last_used || "—").replace("T", " ").slice(5, 16))}</td>
@@ -1479,6 +1499,23 @@ function renderTokens(tok) {
         </td>
       </tr>`).join("")}</tbody></table>`
     : '<span class="muted">还没有对外 key</span>';
+}
+
+async function saveTokenRatio(token) {
+  const el = [...document.querySelectorAll(".tokRatio")].find((x) => x.dataset.token === token);
+  const raw = el ? (el.value || "").trim() : "";
+  // 留空 = 跟全局走（接口收 null / "inherit"）。填了就必须是 0~1，别静默夹成 1.0
+  if (raw !== "" && !(Number.isFinite(Number(raw)) && Number(raw) >= 0 && Number(raw) <= 1)) {
+    toast("比例要是 0~1 之间的数字，留空表示跟全局");
+    return;
+  }
+  const d = await tokenAction({ action: "ratio", token, cache_ratio: raw === "" ? null : Number(raw) });
+  if (d) {
+    const t = (d.tokens || []).find((x) => x.token === token) || {};
+    toast(raw === ""
+      ? "已改为跟全局默认（" + fmtRatio(d.cache_ratio) + "）"
+      : "缓存比例已保存：" + fmtRatio(t.cache_ratio_effective));
+  }
 }
 
 async function tokenAction(body, okMsg) {
@@ -1776,7 +1813,6 @@ $("#testProxy").addEventListener("click", () => saveProxy(false));
 $("#cacheRatio").addEventListener("input", (e) => setRatioInputs(e.target.value));
 $("#cacheRatioNum").addEventListener("input", (e) => setRatioInputs(e.target.value, true));
 $("#cacheRatioNum").addEventListener("change", (e) => setRatioInputs(e.target.value));
-$("#cacheMode").addEventListener("change", () => setRatioInputs($("#cacheRatioNum").value, true));
 $("#clearTokens").addEventListener("click", clearTokens);
 $("#keySearch").addEventListener("input", renderKeys);
 $("#copyAllKeys").addEventListener("click", () => {
@@ -1806,6 +1842,7 @@ $("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent)
     const g = await r2.json();
     let line =
       `号池：${g.available}/${g.keys} 可用 · 在飞 ${g.inflight} · 每 key ${g.limit_per_key} 并发`;
+    if (g.dead) line += ` · 拉黑 ${g.dead}`;
     // 号池为 0 时把原因直接写在脸上，不然只能去翻容器日志猜
     if (!g.keys) {
       const f = g.keys_in_file || {};

@@ -218,6 +218,10 @@ def main():
         "TOKENS_FILE": TOKENS, "REQ_FILE": REQ, "PROXY_FILE": PROXY,
         "KEY_LIMIT": "4", "COOLDOWN": "86400", "DEBUG_BODY": "0",
         "NONSTREAM_VIA_STREAM": "1",
+        # 这套测的是「上游的错原样透传给下游」，所以把端点预检关掉：
+        # 默认 BLOCK_PATHS 会在门口把 /v1/embeddings 拦成 400，那就测不到透传了。
+        # 预检本身的行为在 test_ops.py 里单独验。
+        "BLOCK_PATHS": "",
     })
     assert wait(f"http://127.0.0.1:{GW_PORT}/health"), "网关未就绪"
     if not is_ours(verbose=True):
@@ -262,8 +266,12 @@ def main():
     row = by_rid(rid)
     err = row.get("err") or ""
     check("err 记到了上游原文", "convert_request_failed" in err, repr(err[:80]))
-    check("kind 仍是 server", diag_row(rid).get("kind") == "server",
+    check("kind 归到 upstream（上游 500 不再算网关自身异常）",
+          diag_row(rid).get("kind") == "upstream",
           str(diag_row(rid).get("kind")))
+    st5, e5 = get_json("/admin/diag/errors?window=5m&kind=server")
+    check("/admin/diag/errors?kind=server 里没有它（它不再冒充网关自身异常）",
+          all((r.get("rid") != rid) for r in (e5.get("rows") or [])), str(e5.get("matched")))
 
     # ---- 403：不是 JSON 的拦截页
     print("[5] 上游 403（HTML 拦截页）：err 不能只剩 HTTP 403")

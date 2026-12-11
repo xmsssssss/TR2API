@@ -26,6 +26,8 @@ services:
 
       # 号池
       KEY_LIMIT: "${KEY_LIMIT:-10}"
+      # 工作线程上限。每个在飞请求占 2 个 fd（下游+上游），所以别超过 nofile/4。
+      MAX_WORKERS: "${MAX_WORKERS:-512}"
       COOLDOWN: "${COOLDOWN:-86400}"
       COOLDOWN_CODES: "429,insufficient_user_quota,ip_not_allowed"
       HEALTH_INTERVAL: "${HEALTH_INTERVAL:-600}"
@@ -46,14 +48,23 @@ services:
       # /admin/* 管理口令。Docker 把 8090 映射到 0.0.0.0，公网部署务必设置。
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
 
-      # 缓存下发口径 + 比例：下游看到的 cached_tokens 由你定，不照抄上游。
-      #   rate（默认）= 下游 = round(prompt_tokens × CACHE_RATIO)，与上游命中无关
-      #   scale       = 下游 = round(上游真实命中 × CACHE_RATIO)
-      #   pass        = 原值透传
-      # CACHE_RATIO: 0~1，0 = 下游一律看不到缓存。
-      # 留空 = 用 policy.json 里的值，都没有就按 rate/1.0。页面「模型策略」里也能改。
-      CACHE_MODE: "${CACHE_MODE:-}"
+      # 缓存下发比例：下游看到的 cached_tokens 由你定，不照抄上游。
+      # 口径固定「按上游命中缩放」：下游 = round(上游真实命中 × CACHE_RATIO)，
+      # 上游没命中就还是 0；CACHE_RATIO=0 = 下游一律看不到缓存。
+      # 留空 = 用 policy.json 里的值，都没有就按 1.0。页面「模型策略」里也能改。
+      # 这只是默认值：每条对外 key 可以在页面「对外 key」表里单独设自己的比例。
+      # CACHE_MODE 已废弃（口径不可切换），留了也不生效。
       CACHE_RATIO: "${CACHE_RATIO:-}"
+      # 上游只有 chat 能力时，挡掉 embeddings / images / audio 这类端点，直接回 400
+      # （不然会打到上游换一个看不懂的 500）。置空字符串 = 关闭屏蔽。
+      BLOCK_PATHS: "${BLOCK_PATHS-embeddings,images,audio,moderations,files,fine_tuning,batches}"
+      # 转发前按字符粗估 prompt，超模型上限就直接 400，不白烧上游配额。
+      # 模型上限从上游那句 "maximum context length is N tokens" 里学，存在
+      # /data/gateway/model_limits.json。
+      CONTEXT_PRECHECK: "${CONTEXT_PRECHECK:-1}"
+      # 出口 IP 被上游 403 累计多少次就把这把 key 拉黑（0=关闭）。
+      # 拉黑后不再进可用集；换代理后用 POST /admin/cooldown {"all":true,"revive":true} 放回。
+      DEAD_BLACKLIST: "${DEAD_BLACKLIST:-3}"
       # 留空 = /data/gateway/policy.json；目录不可写时自动退到 /data/policy.json
       POLICY_FILE: "${POLICY_FILE:-}"
 
@@ -88,6 +99,13 @@ services:
       MAIL_PROVIDER: "${MAIL_PROVIDER:-}"
       MAIL_ORDER: "${MAIL_ORDER:-mailnesia,tempmail_plus,temp_mail_org,guerrilla}"
 
+    # 文件描述符上限。默认 1024 时，512 个工作线程各占「下游+上游」两个 socket
+    # 就会撞顶 —— 表现是 EMFILE，一批 key 的 last_error 变成 "Too many open files"。
+    # 同时建议 MAX_WORKERS 不超过 nofile/4。
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     volumes:
       - ./data:/data
     healthcheck:

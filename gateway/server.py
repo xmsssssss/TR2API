@@ -21,6 +21,7 @@ TokenRouter 号池网关 —— 对外 OpenAI 兼容协议
 """
 import base64
 import collections
+import errno
 import http.client
 import json
 import os
@@ -151,6 +152,49 @@ PROBE_COOLDOWN = int(os.environ.get("PROBE_COOLDOWN", "1800"))
 # IP 类拒绝（出口段被上游封）通常换个出口就好了，不用按 24h 冷却
 SHORT_COOLDOWN = int(os.environ.get("SHORT_COOLDOWN", "600"))
 IP_COOLDOWN_MARKERS = ("ip_not_allowed", "ip not allowed", "forbidden")
+# 出口 IP 被上游 403 的 key：同一把累计撞够这么多**不同**的拒签次数就当死号拉黑，
+# 不再回池子空转（现在池子里有 10 把 key 各撞了 229 次，每次冷却到期就再来一轮）。
+# 0 = 关闭。设 dead / revive 走 POST /admin/cooldown。
+DEAD_BLACKLIST = int(os.environ.get("DEAD_BLACKLIST", "3"))
+# 上游这条通道只有 chat 能力（/v1/models 里两个模型都是 Text）。
+# 打 /v1/embeddings、/v1/images/generations 上游会回 500 convert_request_failed，
+# 每次白烧一次配额 + 一条误导性的「网关自身异常」。这里按前缀直接 400。
+# 设空字符串（BLOCK_PATHS=）关闭，或换成 "embeddings,images" 只挡常用的。
+BLOCK_PATHS = [p.strip().strip("/") for p in
+               os.environ.get("BLOCK_PATHS", "embeddings,images,audio,moderations,"
+                                             "files,fine_tuning,batches").split(",") if p.strip()]
+# 转发前按字符粗估 prompt，超过「已知模型上限」就直接 400，别先花十几秒打到上游再被拒。
+# 上限来源：每次上游回 "maximum context length is N tokens" 就记下来（见 model_limits.json）。
+CONTEXT_PRECHECK = int(os.environ.get("CONTEXT_PRECHECK", "1"))
+
+
+def blocked_endpoint(path):
+    """上游这条通道根本没有的能力（embedding / image / audio…）→ 直接 400。
+
+    以前这些请求会原样转上去，上游回 500 `convert_request_failed`，下游拿到一个
+    看不懂的 500，网关还把它记成「自身异常」。现在按前缀拦在门口，回一个能照做的
+    400，顺便省掉一次上游配额。BLOCK_PATHS= 置空即关闭。
+    """
+    if not BLOCK_PATHS:
+        return None
+    tail = (path or "").strip("/").lower()
+    if not tail.startswith("v1/"):
+        return None
+    tail = tail[3:]
+    for b in BLOCK_PATHS:
+        if tail == b or tail.startswith(b + "/"):
+            return {
+                "error": {
+                    "message": (f"{path} 这条通道不提供：上游只挂了 chat 类模型"
+                                f"（看 /v1/models 的 supported_endpoint_types）。"
+                                f"可用端点：/v1/chat/completions、/v1/completions、"
+                                f"/v1/responses、/v1/models"),
+                    "type": "invalid_request_error",
+                    "param": "",
+                    "code": "unsupported_endpoint",
+                }
+            }
+    return None
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
@@ -169,7 +213,9 @@ def log(*a):
 
 # ------------------------------------------------------------------ 对外 key
 # 下游调用 /v1/* 时要带的 key。空列表 = 不校验（任何人可调）。
-TOKENS = []          # [{"token","note","created_at","uses","last_used"}]
+# 每条记录可以单独带 cache_ratio：null/没有 = 跟全局 policy 的 cache_ratio 走，
+# 配了 0~1 就用它自己的 —— 同一个网关，不同买家看到的缓存命中数可以不一样。
+TOKENS = []          # [{"token","note","created_at","uses","last_used","cache_ratio"}]
 _tok_lock = threading.Lock()
 _tok_dirty = False   # uses/last_used 变了还没落盘
 
@@ -181,6 +227,51 @@ def _now_str():
 def mask_token(tok):
     tok = tok or ""
     return tok if len(tok) <= 12 else tok[:8] + "…" + tok[-4:]
+
+
+def _clamp_ratio(v):
+    """把 cache_ratio 收成 0~1 的浮点；空值返回 None（表示「没配」）。"""
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f:                      # NaN
+        return 1.0
+    return max(0.0, min(1.0, f))
+
+
+def _own_ratio(rec):
+    """这条 key 自己配的比例；None = 没单独配（跟全局走）。"""
+    if not isinstance(rec, dict):
+        return None
+    return _clamp_ratio(rec.get("cache_ratio"))
+
+
+def parse_ratio_arg(v):
+    """把接口传进来的比例解析成 0~1 或 None（None = 跟全局走）。
+
+    空串 / "inherit" / "default" / null 都是「删掉这条 key 自己的设置」。
+    非法字符串抛 ValueError，由调用方原样回 400 —— 静默夹成 1.0 会让人以为设置生效了。
+    """
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise ValueError("cache_ratio 必须是 0~1 之间的数字，或用 inherit / null 表示跟全局")
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("", "inherit", "default", "global", "none", "null", "auto"):
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            raise ValueError("cache_ratio 必须是 0~1 之间的数字，或用 inherit / null 表示跟全局")
+    else:
+        f = float(v)
+    if f != f:                      # NaN
+        raise ValueError("cache_ratio 不能是 NaN")
+    return max(0.0, min(1.0, f))
 
 
 def _load_tokens():
@@ -203,17 +294,18 @@ def _load_tokens():
     for t in items or []:
         if isinstance(t, str) and t.strip():
             out.append({"token": t.strip(), "note": "", "created_at": _now_str(),
-                        "uses": 0, "last_used": None})
+                        "uses": 0, "last_used": None, "cache_ratio": None})
         elif isinstance(t, dict) and (t.get("token") or "").strip():
             out.append({"token": t["token"].strip(), "note": t.get("note") or "",
                         "created_at": t.get("created_at") or _now_str(),
-                        "uses": int(t.get("uses") or 0), "last_used": t.get("last_used")})
+                        "uses": int(t.get("uses") or 0), "last_used": t.get("last_used"),
+                        "cache_ratio": _own_ratio(t)})
     if not out and GATEWAY_TOKEN:          # 兼容老的 GATEWAY_TOKEN 环境变量（逗号分隔）
         for x in GATEWAY_TOKEN.split(","):
             x = x.strip()
             if x:
                 out.append({"token": x, "note": "env", "created_at": _now_str(),
-                            "uses": 0, "last_used": None})
+                            "uses": 0, "last_used": None, "cache_ratio": None})
     TOKENS = out
     return TOKENS
 
@@ -234,17 +326,35 @@ def gen_token(prefix="sk-tr"):
     return f"{prefix}-{secrets.token_urlsafe(32)}"
 
 
-def add_token(note="", token="", save=True):
+def add_token(note="", token="", cache_ratio=None, save=True):
     token = (token or "").strip() or gen_token()
+    own = parse_ratio_arg(cache_ratio)
     with _tok_lock:
         if any(t["token"] == token for t in TOKENS):
             raise ValueError("这个 key 已经存在")
         rec = {"token": token, "note": note or "", "created_at": _now_str(),
-               "uses": 0, "last_used": None}
+               "uses": 0, "last_used": None, "cache_ratio": own}
         TOKENS.append(rec)
         if save:
             _save_tokens()
         return dict(rec)
+
+
+def set_token_ratio(token, ratio):
+    """给某条对外 key 单独设缓存比例；ratio=None/inherit = 删掉覆盖，跟全局走。
+
+    返回更新后的记录；token 不存在返回 None（调用方回 404）。
+    只动 cache_ratio，不碰 uses / last_used / note。
+    """
+    token = (token or "").strip()
+    own = parse_ratio_arg(ratio)
+    with _tok_lock:
+        for t in TOKENS:
+            if t["token"] == token:
+                t["cache_ratio"] = own
+                _save_tokens()
+                return dict(t)
+    return None
 
 
 def remove_token(token):
@@ -265,22 +375,42 @@ def clear_tokens():
         return n
 
 
-def token_ok(tok):
-    """没配置 key 时放行（本地自用）；配置了就必须带对。"""
+def token_match(tok):
+    """校验对外 key，返回 (通过, 命中的记录)。
+
+    没配置 key 时（本地自用）返回 (True, None)：没有 key 就没有「按 key 设比例」
+    这回事，缓存比例一切按全局策略来。
+    """
     global _tok_dirty
     if not TOKENS:
-        return True
+        return True, None
     tok = (tok or "").strip()
     if not tok:
-        return False
+        return False, None
     with _tok_lock:
         for t in TOKENS:
             if secrets.compare_digest(t["token"], tok):
                 t["uses"] = int(t.get("uses") or 0) + 1
                 t["last_used"] = _now_str()
                 _tok_dirty = True
-                return True
-    return False
+                return True, t
+    return False, None
+
+
+def token_ok(tok):
+    """没配置 key 时放行（本地自用）；配置了就必须带对。"""
+    return token_match(tok)[0]
+
+
+def _token_public(t, glob):
+    own = _own_ratio(t)
+    return {"token": t["token"], "mask": mask_token(t["token"]),
+            "note": t.get("note") or "", "created_at": t.get("created_at"),
+            "uses": int(t.get("uses") or 0), "last_used": t.get("last_used"),
+            # cache_ratio: 这条 key 自己的设置（null = 跟全局走）
+            "cache_ratio": own,
+            "cache_ratio_effective": float(glob if own is None else own),
+            "cache_ratio_source": "key" if own is not None else "global"}
 
 
 def tokens_public():
@@ -293,13 +423,12 @@ def tokens_public():
             except Exception:
                 pass
             _tok_dirty = False
+        glob = cache_ratio()          # 没单独设的 key 用的默认比例
         return {
             "enabled": bool(TOKENS),
             "count": len(TOKENS),
-            "tokens": [{"token": t["token"], "mask": mask_token(t["token"]),
-                        "note": t.get("note") or "", "created_at": t.get("created_at"),
-                        "uses": int(t.get("uses") or 0), "last_used": t.get("last_used")}
-                       for t in TOKENS],
+            "cache_ratio": glob,
+            "tokens": [_token_public(t, glob) for t in TOKENS],
         }
 
 
@@ -333,6 +462,10 @@ class ReqLog:
         self.by_model = {}
         self.by_status = {}
         self.started = time.time()
+        # 按小时轮转：小时一变就把当前文件改名成 requests-YYYYMMDD-HH.jsonl。
+        # 以前只追加不切分，跑几周就是一个几百 MB 的单文件，所有诊断都要 tail 它。
+        self._hour = time.strftime("%Y%m%d-%H", time.localtime())
+        self.rotated = 0
         # 有界队列：宁可丢最旧的日志行，也不让日志把内存吃光
         self._q = queue.Queue(maxsize=20000)
         self._dropped = 0
@@ -340,6 +473,22 @@ class ReqLog:
         self._writer = threading.Thread(target=self._write_loop,
                                         name="reqlog-writer", daemon=True)
         self._writer.start()
+
+    def _rotate_if_needed(self):
+        hour = time.strftime("%Y%m%d-%H", time.localtime())
+        if hour == self._hour:
+            return
+        old, self._hour = self._hour, hour
+        try:
+            if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+                d = os.path.dirname(self.path) or "."
+                stem, ext = os.path.splitext(os.path.basename(self.path))
+                dst = os.path.join(d, f"{stem}-{old}{ext}")
+                os.replace(self.path, dst)
+                self.rotated += 1
+                log(f"[reqlog] 轮转 {os.path.basename(self.path)} → {os.path.basename(dst)}")
+        except Exception as e:
+            log("[reqlog] 轮转失败:", e)
 
     # --- 累加
     @staticmethod
@@ -377,6 +526,7 @@ class ReqLog:
         buf = []
         while True:
             stopping = self._stop.is_set()
+            self._rotate_if_needed()
             try:
                 buf.append(self._q.get(timeout=self.FLUSH_INTERVAL))
             except queue.Empty:
@@ -413,12 +563,12 @@ class ReqLog:
             pass
 
     def load_history(self, max_lines=5000):
-        """重启后把落盘的记录读回来重建聚合（只读最后 max_lines 行）。"""
+        """重启后把落盘的记录读回来重建聚合（活动文件 + 已轮转的，只读最后 max_lines 行）。"""
         try:
-            with open(self.path, encoding="utf-8") as f:
-                lines = f.readlines()[-max_lines:]
+            raw, _cut = _tail_text_lines_multi(_req_log_files(self.path), max_lines)
         except Exception:
             return 0
+        lines = [b.decode("utf-8", "replace") for b in raw]
         n = 0
         for ln in lines:
             try:
@@ -481,16 +631,18 @@ def parse_usage(j):
     return out
 
 
-def normalize_usage(j):
+def normalize_usage(j, ratio=None):
     """把 usage 里的缓存字段补成两套都有，并按 cache_ratio 改写后再发下游。
 
     上游（vLLM / DeepSeek）给的是 prompt_cache_hit_tokens，
     而 OpenAI 兼容客户端只认 prompt_tokens_details.cached_tokens —— 不补的话
     下游永远显示「缓存 0」。反向也补一遍，DeepSeek 原生客户端同样能读。
 
-    下游看到的缓存命中数由本地的 cache_mode + cache_ratio 决定（见 target_cached），
-    不照抄上游：prompt_tokens 永远不动，只有缓存那一组字段被改，
-    miss = prompt_tokens - 命中数 同步重算，保证下游自己加得回来。
+    下游看到的缓存命中数固定是「上游真实命中 × 比例」（见 target_cached），
+    比例由本次请求的对外 key 决定（key 自己配了就用 key 的，否则用全局默认）。
+    不照抄上游、也不按 prompt_tokens 伪造：prompt_tokens 永远不动，
+    只有缓存那一组字段被改，miss = prompt_tokens - 命中数 同步重算，
+    保证下游自己加得回来。
     """
     if not isinstance(j, dict):
         return False
@@ -522,8 +674,8 @@ def normalize_usage(j):
         prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
     except (TypeError, ValueError):
         prompt = 0
-    # 发给下游的缓存命中数：按你配的策略算，不看上游命中多少（rate 口径）
-    sent = target_cached(prompt, hit)
+    # 发给下游的缓存命中数：上游真实命中 × 本次请求的比例（key 覆盖 > 全局默认）
+    sent = target_cached(prompt, hit, ratio)
 
     # OpenAI 口径
     if d.get("cached_tokens") != sent:
@@ -555,7 +707,7 @@ def normalize_usage(j):
     return changed
 
 
-def fix_json_body(raw):
+def fix_json_body(raw, ratio=None):
     """非流式 JSON 响应：补完 usage 再转发。
 
     返回 (转发用的 body, 上游真实用量)。真实用量是在按 cache_ratio 改写之前取的，
@@ -568,12 +720,12 @@ def fix_json_body(raw):
     except Exception:
         return raw, None
     true_usage = parse_usage(j)
-    if not normalize_usage(j):
+    if not normalize_usage(j, ratio):
         return raw, true_usage
     return json.dumps(j, ensure_ascii=False).encode("utf-8"), true_usage
 
 
-def fix_sse_line(line):
+def fix_sse_line(line, ratio=None):
     """SSE 单行：data: {...} 里补 usage 字段。返回 (新行, usage或None)。"""
     s = line.strip()
     if not s.startswith(b"data:") or b'"usage"' not in s:
@@ -586,7 +738,7 @@ def fix_sse_line(line):
     except Exception:
         return line, None
     u = parse_usage(j)
-    if not normalize_usage(j):
+    if not normalize_usage(j, ratio):
         return line, u
     return b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"), u
 
@@ -1940,36 +2092,25 @@ def prepare_request_body(body, path):
 # ------------------------------------------------------------------ 模型策略
 # 默认只放行名字里带 "free" 的模型，其余一律 403（不消耗号池、不占并发）。
 #
-# cache_ratio / cache_mode：下游（买你接口的人）能看到的「缓存命中 token 数」
-# 由你这边定，不是照抄上游。cache_mode 两种口径：
-#   rate  = 固定命中率（默认）：下游 cached_tokens = round(prompt_tokens × ratio)。
-#           设 0.1 → 下游每条请求都看到 10% 命中，跟上游命中多少完全无关。
-#   scale = 按上游缩放：下游 = round(上游真实命中 × ratio)，上游没命中就还是 0。
-#   pass  = 原值透传：上游给多少发多少（老版本行为，1.0 且没写 mode 时按这个走）。
-# ratio=0 两种口径都是「下游一律看不到缓存」。
+# cache_ratio：下游（买你接口的人）能看到的「缓存命中 token 数」由你这边定，
+# 口径**固定**成「按上游命中缩放」：
+#     下游 cached_tokens = round(上游真实命中 × ratio)
+# 上游没命中就还是 0 —— 永远只在真命中上打折，不凭空造命中。
+#   ratio=1.0 → 等于原值透传；ratio=0 → 下游一律看不到缓存。
 # prompt_tokens 不动，只改 cached_tokens / prompt_cache_hit_tokens /
 # prompt_cache_miss_tokens / cache_read_input_tokens 这一组互相咬合的字段。
-_CACHE_MODES = ("rate", "scale", "pass")
-_policy = {"free_only": True, "pattern": ["free"],
-           "cache_ratio": 1.0, "cache_mode": "rate"}
-
-
-def _clamp_ratio(v):
-    """把 cache_ratio 收成 0~1 的浮点；空值返回 None（表示「没配」）。"""
-    if v is None or v == "":
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    if f != f:                      # NaN
-        return 1.0
-    return max(0.0, min(1.0, f))
+#
+# 这里的 ratio 是**默认值**：每条对外 key 可以在 tokens.json 里单独设 cache_ratio
+# 覆盖它（set_token_ratio / POST /admin/tokens {"action":"ratio"}），没设的跟这个走。
+_policy = {"free_only": True, "pattern": ["free"], "cache_ratio": 1.0,
+           "cache_mode": "scale"}
 
 
 def load_policy():
     """gateway/policy.json：
-    {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1, "cache_mode": "rate"}
+    {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1}
+
+    文件里残留的 cache_mode 只用来提示一句，不参与计算（口径固定 scale）。
     """
     global _policy
     d = {}
@@ -2001,17 +2142,15 @@ def load_policy():
         cr = _clamp_ratio(os.environ.get("CACHE_RATIO"))
     if cr is None:
         cr = 1.0
-    # cache_mode：文件里写了就用文件的，没写按「老配置推断」——
-    #   ratio=1.0（历史默认值，等于不动）→ pass，保持旧行为不变；
-    #   其它中间值（比如你配的 0.1）→ rate，也就是「下游看到的就是这个比例」。
-    cm = str(d.get("cache_mode") or os.environ.get("CACHE_MODE") or "").strip().lower()
-    if not cm:
-        cm = "pass" if cr >= 1.0 else "rate"
-    elif cm not in _CACHE_MODES:
-        log(f"[!] cache_mode={cm!r} 不认识，按 rate 处理（可选：{' / '.join(_CACHE_MODES)}）")
-        cm = "rate"
+    # 口径固定 scale。老文件里的 cache_mode=rate 语义变了（以前是「伪造固定命中率」），
+    # 不说一声的话，线上会安静地从「下游固定 10%」变成「上游命中×10%」——
+    # 后者在没命中的场景下直接是 0，容易被当成「缓存下发坏了」。
+    legacy = str(d.get("cache_mode") or "").strip().lower()
+    if legacy in ("rate", "pass"):
+        log(f"[!] policy.json 里的 cache_mode={legacy!r} 已废弃：缓存下发口径固定为 "
+            f"scale（下游 = round(上游真实命中 × {cr:g})，上游没命中就是 0）")
     _policy = {"free_only": bool(fo), "pattern": pats or ["free"],
-               "cache_ratio": cr, "cache_mode": cm}
+               "cache_ratio": cr, "cache_mode": "scale"}
     return _policy
 
 
@@ -2080,19 +2219,16 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
         d["pattern"] = [str(p).strip().lower() for p in pattern if str(p).strip()] or ["free"]
     if cache_mode is not None:
         cm = str(cache_mode).strip().lower()
-        if cm not in _CACHE_MODES:
-            raise ValueError(f"cache_mode 只能是 {' / '.join(_CACHE_MODES)}")
-        d["cache_mode"] = cm
+        if cm not in ("scale", "pass"):
+            # 口径固定 scale，rate 这类老值已经没有对应语义。只提示不报错：
+            # 缓存了旧页面 / 旧脚本的客户端还在传这个字段，硬 400 会把整次保存搞失败，
+            # 而真正要保存的 free_only / ratio 其实完全能落盘。
+            log(f"[!] cache_mode={cm!r} 已废弃，忽略（口径固定：下游 = 上游真实命中 × ratio）")
     if cache_ratio is not None:
         cr = _clamp_ratio(cache_ratio)
         if cr is None:
             raise ValueError("cache_ratio 必须是 0~1 之间的数字")
         d["cache_ratio"] = cr
-        # 老接口只传 cache_ratio 不传 mode：旧版是「按上游缩放」，但现在默认口径是
-        # 「下游固定命中率」。既没传 mode 又还是 pass 的话，中间值按 rate 生效，
-        # 否则用户设了 0.5 却什么都不改，看着像失效。
-        if cache_mode is None and d.get("cache_mode") == "pass" and cr < 1.0:
-            d["cache_mode"] = "rate"
     _policy = d                       # 先让本进程按新值走，落盘成不成都不白设
     tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
@@ -2118,45 +2254,60 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
 
 
 def cache_ratio():
-    """当前缓存命中数的透传比例（0~1）。"""
+    """全局默认比例（0~1）：没有单独配比例的对外 key 都用它。"""
     return _policy.get("cache_ratio", 1.0)
 
 
 def cache_mode():
-    """当前的缓存下发口径：rate / scale / pass。"""
-    return _policy.get("cache_mode", "rate")
+    """缓存下发口径。固定就是 scale —— 保留这个函数是因为 /health、/admin/diag、
+    /ai.md 和一堆老客户端在读这个键，值永远回 "scale"。"""
+    return _policy.get("cache_mode", "scale")
 
 
-def target_cached(prompt, hit):
-    """按当前策略算出「要发给下游的缓存命中 token 数」。
+# 每个请求自己该用哪个比例：在 _authorized 里按命中的对外 key 落一次。
+# 线程是会复用的（ThreadingHTTPServer），所以每个 /v1 请求都必须重设，
+# 不能靠「这个线程上次设过」——否则换一把 key 会沿用上一把的比率。
+_CACHE_CTX = threading.local()
 
-    rate  （默认）：下游看到的命中数 = round(prompt_tokens × ratio)，与上游无关；
-    scale：round(上游真实命中 × ratio)，上游没命中就还是 0；
-    pass ：原值透传。
+
+def set_request_cache_ratio(rec):
+    """把「本次请求用哪个缓存比例」落到线程本地。rec=None = 用全局默认。"""
+    _CACHE_CTX.ratio = _own_ratio(rec)
+
+
+def request_cache_ratio():
+    """本次请求该用的比例：key 自己配了就用 key 的，否则用全局默认。"""
+    v = getattr(_CACHE_CTX, "ratio", None)
+    return cache_ratio() if v is None else float(v)
+
+
+def target_cached(prompt, hit, ratio=None):
+    """算出「要发给下游的缓存命中 token 数」：round(上游真实命中 × ratio)。
+
+    口径固定成「按上游命中缩放」，没有第二种算法：
+      上游没命中（hit=0）→ 0，绝不凭空造命中；
+      ratio=1.0 → 原值透传（等于老版本的 pass）；
+      ratio=0   → 0，下游一律看不到缓存；
+      prompt 只用来兜上界，命中数不会超过 prompt_tokens。
+    ratio=None 时按「本次请求该用的比例」（key 的覆盖值优先，否则全局默认）。
     """
     hit = max(0, int(hit or 0))
     prompt = max(0, int(prompt or 0))
-    mode = cache_mode()
-    r = float(cache_ratio())
-    if mode == "pass":
-        return hit
-    if r <= 0.0:
-        return 0
-    if mode == "scale":
-        return hit if r >= 1.0 else int(hit * r + 0.5)
-    # rate：下游命中率就是你配的这个数
-    if prompt <= 0:
-        return hit if r >= 1.0 else 0
-    return max(0, min(prompt, int(prompt * r + 0.5)))
-
-
-def scale_cached(hit, ratio=None):
-    """兼容旧调用：只给命中数（没有 prompt）时按 scale 口径换算。"""
-    hit = max(0, int(hit or 0))
-    r = cache_ratio() if ratio is None else float(ratio)
+    if prompt:
+        hit = min(hit, prompt)
+    r = request_cache_ratio() if ratio is None else float(ratio)
     if hit <= 0 or r <= 0.0:
         return 0
     return hit if r >= 1.0 else int(hit * r + 0.5)
+
+
+def scale_cached(hit, ratio=None):
+    """兼容旧调用：只给命中数（没有 prompt）时同样按 scale 口径换算。
+
+    ratio=None 也走「本次请求该用的比例」，跟 target_cached 完全同一套规则，
+    免得两条路算出两个数。
+    """
+    return target_cached(0, hit, ratio)
 
 
 def is_free_model(name):
@@ -2888,10 +3039,12 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
                 continue
             ok, reason, is_net = probe_key(s)
             if ok:
-                if s.cooling():
+                if s.cooling() or s.dead or s.dead_hits:
                     with pool.cond:
                         s.cool_until = 0.0
                         s.last_error = ""
+                        s.dead = False
+                        s.dead_hits = 0
                         pool.cond.notify_all()
                     pool._save_state()
                     log(f"key {s.masked} 体检通过，已放回池子")
@@ -2995,6 +3148,10 @@ class KeyState:
         self.errors = 0
         self.last_error = ""
         self.last_used = 0.0
+        # 死号：出口 IP 被上游反复 403 的 key。拉黑后不再进可用集，
+        # 想放回来用 POST /admin/cooldown {"key":..., "revive":true}。
+        self.dead = False
+        self.dead_hits = 0
 
     @property
     def masked(self):
@@ -3011,6 +3168,8 @@ class KeyState:
             "limit": self.limit,
             "inflight": self.inflight,
             "cooling": self.cooling(now),
+            "dead": self.dead,
+            "dead_hits": self.dead_hits,
             "cooldown_left": max(0, int(self.cool_until - now)),
             "cooldown_count": self.cooldown_count,
             "requests": self.requests,
@@ -3058,16 +3217,22 @@ class Pool:
                 s.cool_until = until
             s.cooldown_count = int(rec.get("cooldown_count") or 0)
             s.last_error = rec.get("last_error") or ""
-        log(f"载入冷却状态：{sum(1 for s in self.states if s.cooling())} 个 key 仍在冷却")
+            s.dead = bool(rec.get("dead"))
+            s.dead_hits = int(rec.get("dead_hits") or 0)
+        dead = sum(1 for s in self.states if s.dead)
+        log(f"载入冷却状态：{sum(1 for s in self.states if s.cooling())} 个 key 仍在冷却"
+            + (f"，{dead} 个已拉黑" if dead else ""))
 
     def _save_state(self):
         d = {"saved_at": int(time.time()), "keys": {}}
         for s in self.states:
-            if s.cooldown_count or s.cool_until:
+            if s.cooldown_count or s.cool_until or s.dead or s.dead_hits:
                 d["keys"][s.key] = {
                     "cool_until": s.cool_until,
                     "cooldown_count": s.cooldown_count,
                     "last_error": s.last_error,
+                    "dead": s.dead,
+                    "dead_hits": s.dead_hits,
                 }
         try:
             tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -3097,10 +3262,16 @@ class Pool:
                     # 变成 500。号码池为空是可预期的运行状态，给 429 让下游重试。
                     raise NoKeyAvailable("号池为空：keys.json 里没有可用 key",
                                          retry_after=30)
-                avail = [s for s in self.states if not s.cooling(now)]
+                avail = [s for s in self.states if not s.dead and not s.cooling(now)]
                 if not avail:
+                    alive = [s for s in self.states if not s.dead]
+                    if not alive:
+                        raise NoKeyAvailable(
+                            f"所有 key 都被拉黑（{len(self.states)} 把，出口 IP 被上游拒）："
+                            f"换代理节点后 POST /admin/cooldown {{\"all\":true,\"revive\":true}} 放回来",
+                            retry_after=60)
                     # 全部冷却：只有在很快恢复（≤5s）时才等一下，否则立刻 429
-                    wait = min(s.cool_until for s in self.states) - now
+                    wait = min(s.cool_until for s in alive) - now
                     if wait <= 5 and time.time() < deadline:
                         self.cond.wait(max(wait, 0.05) + 0.02)
                         continue
@@ -3150,14 +3321,43 @@ class Pool:
             s.errors += 1
             s.last_error = reason
 
+    def note_reject(self, s, reason):
+        """出口 IP 类拒签的累计；够数就拉黑，不再回池空转。"""
+        if DEAD_BLACKLIST <= 0:
+            return False
+        with s.lock:
+            s.dead_hits += 1
+            hits = s.dead_hits
+            if s.dead or hits < DEAD_BLACKLIST:
+                return False
+            s.dead = True
+            s.last_error = reason
+        log(f"[!] key {s.masked} 被上游连续拒签 {hits} 次（出口 IP 不在白名单），"
+            f"已拉黑；换代理后 POST /admin/cooldown {{\"key\":\"{s.masked}\",\"revive\":true}} 放回")
+        with self.cond:
+            self.cond.notify_all()
+        self._save_state()
+        return True
+
+    def revive(self, s):
+        with s.lock:
+            s.dead = False
+            s.dead_hits = 0
+            s.cool_until = 0.0
+            s.last_error = ""
+        with self.cond:
+            self.cond.notify_all()
+        return True
+
     def stats(self):
         now = time.time()
         return {
             "keys": len(self.states),
             "limit_per_key": self.limit,
             "cooldown_seconds": self.cooldown_secs,
-            "available": sum(1 for s in self.states if not s.cooling(now)),
-            "cooling": sum(1 for s in self.states if s.cooling(now)),
+            "available": sum(1 for s in self.states if not s.dead and not s.cooling(now)),
+            "cooling": sum(1 for s in self.states if not s.dead and s.cooling(now)),
+            "dead": sum(1 for s in self.states if s.dead),
             "inflight": sum(s.inflight for s in self.states),
             "total_requests": self.total,
             "ok": self.ok,
@@ -3272,6 +3472,181 @@ def _as_int(v, default, lo, hi):
     return max(lo, min(hi, n))
 
 
+# ------------------------------------------------------- 资源 / 持久化 / 模型上限
+# 一次 fd 用尽（EMFILE）能让 90 多把 key 的 last_error 变成「Too many open files」，
+# 而看板以前完全不显示 fd 数 —— 排障只能靠猜。这里直接读 /proc/self/fd。
+def fd_stats():
+    """当前进程的文件描述符用量 + 上限。
+
+    Linux 上读 /proc/self/fd 就够了；没有 /proc（Windows / macOS 开发机）时
+    退回 psutil（装了才有），都没有就把 used 留 None —— 看板显示 "?"，
+    别编一个假数字出来。
+    """
+    d = {"used": None, "soft_limit": None, "hard_limit": None, "pct": None,
+         "source": ""}
+    try:
+        d["used"] = len(os.listdir("/proc/self/fd"))
+        d["source"] = "/proc/self/fd"
+    except Exception:
+        try:
+            import psutil                      # 可选依赖，装了就更好用
+            p = psutil.Process()
+            d["used"] = p.num_handles() if hasattr(p, "num_handles") else p.num_fds()
+            d["source"] = "psutil"
+        except Exception:
+            d["source"] = "unavailable"
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        d["soft_limit"] = None if soft in (-1, resource.RLIM_INFINITY) else int(soft)
+        d["hard_limit"] = None if hard in (-1, resource.RLIM_INFINITY) else int(hard)
+    except Exception:
+        pass
+    if d["used"] is not None and d["soft_limit"]:
+        d["pct"] = round(100.0 * d["used"] / d["soft_limit"], 1)
+    return d
+
+
+def _mount_point_of(path):
+    """从 /proc/self/mountinfo 里找出覆盖 path 的最长挂载点。"""
+    best = None
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) < 5:
+                    continue
+                mp = parts[4].replace("\\040", " ")
+                if path == mp or path.startswith(mp.rstrip("/") + "/"):
+                    if best is None or len(mp) > len(best):
+                        best = mp
+    except Exception:
+        return None
+    return best
+
+
+def persist_stats():
+    """数据目录会不会在重建容器时被丢掉。
+
+    判据（Linux）：DATA_DIR 落在哪个挂载点上，以及它的 st_dev 是否等于 / 的 st_dev。
+    · 挂载点不是 / 且设备号不同  → 是挂出来的卷，重建容器数据还在
+    · 挂载点是 / 或设备号相同    → 在容器的可写层里，`docker rm` 一次就全没了
+    """
+    dd = os.path.realpath(DATA_DIR)
+    out = {"data_dir": dd, "supported": (os.name == "posix"),
+           "mount_point": None, "device": None, "root_device": None,
+           "persistent": None, "reason": ""}
+    try:
+        out["device"] = os.stat(dd).st_dev
+    except Exception as e:
+        out["reason"] = f"stat {dd} 失败：{e}"
+        return out
+    if os.name != "posix":
+        out["reason"] = "非 Linux 环境，不做判断（本地开发）"
+        return out
+    try:
+        out["root_device"] = os.stat("/").st_dev
+    except Exception:
+        pass
+    mp = _mount_point_of(dd)
+    out["mount_point"] = mp
+    if mp is None:
+        out["reason"] = "读不到 /proc/self/mountinfo，无法判断"
+        return out
+    separate = (mp != "/") and (out["root_device"] is None
+                                or out["device"] != out["root_device"])
+    out["persistent"] = bool(separate)
+    if not separate:
+        out["reason"] = (f"{dd} 落在容器可写层（挂载点 {mp}，device={out['device']}"
+                         f" 与 / 相同）—— docker rm / 重建容器时这里的数据会一起消失")
+    return out
+
+
+MODEL_LIMITS_FILE = os.path.join(GW_DATA, "model_limits.json")
+MODEL_LIMITS = {}          # model -> 上下文上限（tokens），从上游 400 里学的
+_LIMIT_RE = re.compile(r"maximum context length is (\d+)\s*tokens", re.I)
+
+
+def _load_model_limits():
+    try:
+        with open(MODEL_LIMITS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return {str(k): int(v) for k, v in (d or {}).items() if int(v) > 0}
+    except Exception:
+        return {}
+
+
+def _save_model_limits():
+    try:
+        tmp = f"{MODEL_LIMITS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(MODEL_LIMITS, f, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp, MODEL_LIMITS_FILE)
+    except Exception as e:
+        log("模型上限落盘失败:", e)
+
+
+MODEL_LIMITS.update(_load_model_limits())
+
+
+def note_model_limit(model, text):
+    """从上游那句 400 里学模型上下文上限，记下来给下一次预检用。"""
+    if not model or not text:
+        return None
+    m = _LIMIT_RE.search(str(text))
+    if not m:
+        return None
+    try:
+        n = int(m.group(1))
+    except Exception:
+        return None
+    if n <= 0:
+        return None
+    if MODEL_LIMITS.get(model) != n:
+        MODEL_LIMITS[model] = n
+        _save_model_limits()
+        log(f"[limit] 记住 {model} 上下文上限 {n} tokens（下次转发前预检）")
+    return n
+
+
+def estimate_prompt_tokens(obj):
+    """粗估 prompt token 数。ASCII 按 4 字符 1 token，非 ASCII（中日韩）按 1 字符 1 token。
+
+    不追求精确：只用来在「明显超限」时提前拦下，估算值偏低才不会误杀正常请求。
+    """
+    try:
+        text = json.dumps(obj, ensure_ascii=False) if not isinstance(obj, str) else obj
+    except Exception:
+        return 0
+    ascii_n = sum(1 for ch in text if ord(ch) < 128)
+    other_n = len(text) - ascii_n
+    return int(ascii_n / 4) + other_n
+
+
+def context_guard(model, parsed_body):
+    """明显超上下文上限就直接返回错误体，不往上打。"""
+    if not CONTEXT_PRECHECK or not model:
+        return None
+    limit = MODEL_LIMITS.get(model)
+    if not limit:
+        return None
+    est = estimate_prompt_tokens(parsed_body)
+    if est <= int(limit * 1.02):
+        return None
+    return {
+        "error": {
+            "message": (f"预检拦截：这条请求大约 {est} tokens，超过 {model} 的上限 {limit} tokens"
+                        f"（网关按字符估算，和上游口径可能有 5~10% 差异；"
+                        f"确实没超就把 CONTEXT_PRECHECK 设为 0 关掉预检）"),
+            "type": "invalid_request_error",
+            "param": "messages",
+            "code": "context_length_exceeded",
+        },
+        "_estimated_tokens": est,
+        "_model_limit": limit,
+    }
+
+
 def _tail_text_lines(path, max_lines, max_bytes=_DIAG_TAIL_MAX_BYTES):
     """从文件尾部往回读，最多 max_lines 行，返回 (lines, cut)。
 
@@ -3304,13 +3679,67 @@ def _tail_text_lines(path, max_lines, max_bytes=_DIAG_TAIL_MAX_BYTES):
     return lines, cut
 
 
+def _req_log_files(path=None):
+    """请求日志的候选文件：当前活动文件在前，已轮转的按时间新的在前。"""
+    path = path or REQ_FILE
+    d = os.path.dirname(path) or "."
+    out = [path]
+    try:
+        stem, ext = os.path.splitext(os.path.basename(path))
+        rotated = []
+        for n in os.listdir(d):
+            if n.startswith(stem + "-") and n.endswith(ext):
+                p = os.path.join(d, n)
+                rotated.append((os.path.getmtime(p), p))
+        rotated.sort(reverse=True)
+        out += [p for _, p in rotated]
+    except Exception:
+        pass
+    return out
+
+
+def _req_log_sig(paths):
+    parts = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            parts.append((st.st_size, st.st_mtime_ns))
+        except Exception:
+            parts.append((0, 0))
+    return tuple(parts)
+
+
+def _tail_text_lines_multi(paths, max_lines, max_bytes=_DIAG_TAIL_MAX_BYTES):
+    """跨「活动 + 轮转」文件往回读，凑够 max_lines 行，返回 (lines, cut)。
+
+    以前只读 requests.jsonl 一个文件 + 最多 20000 行，于是 window=24h 永远只能看到
+    最近两三个小时（requests 正好停在 20000，cut=true）。轮转之后老数据还在盘上，
+    这里把它们按时间倒序拼起来，窗口有多长就能覆盖多长。
+    """
+    max_lines = max(1, int(max_lines))
+    out, cut = [], False
+    for p in paths:
+        if len(out) >= max_lines:
+            cut = True
+            break
+        lines, c = _tail_text_lines(p, max_lines - len(out), max_bytes)
+        if c:
+            cut = True
+        if lines:
+            out = lines + out
+    if len(out) > max_lines:
+        out = out[-max_lines:]
+        cut = True
+    return out, cut
+
+
 def diag_records(force=False):
     """解析请求日志尾部并缓存（按 size + mtime）。"""
     empty = {"rows": [], "scanned": 0, "cut": False, "bad_lines": 0,
              "at": time.time(), "cached": False, "sig": None}
     try:
-        st = os.stat(REQ_FILE)
-        sig = (st.st_size, st.st_mtime_ns)
+        files = _req_log_files()
+        sig = _req_log_sig(files)
     except Exception:
         return dict(empty, error=f"读不到 {REQ_FILE}")
     if not force:
@@ -3318,7 +3747,7 @@ def diag_records(force=False):
             c = _DIAG_CACHE
             if c["sig"] == sig and (time.time() - c["at"]) < DIAG_CACHE_TTL:
                 return dict(c, cached=True)
-    lines, cut = _tail_text_lines(REQ_FILE, DIAG_SCAN_LINES)
+    lines, cut = _tail_text_lines_multi(files, DIAG_SCAN_LINES)
     rows, bad = [], 0
     for ln in lines:
         try:
@@ -3398,11 +3827,19 @@ _KIND_RULES = (
     ("downstream_auth", ("invalid gateway token", "admin auth required",
                          "admin token required")),
     ("client_gone",     ("client disconnected",)),
+    # 本进程 fd 用尽。以前它混在 server 里、还被记到具体某把 key 头上，看着像上游的问题。
+    ("fd",              ("too many open files", "emfile", "errno 24")),
+    ("unsupported",     ("unsupported_endpoint", "unsupported endpoint")),
     ("policy",          ("model_not_allowed", "free only")),
     ("pool",            ("pool exhausted", "号池为空", "均在冷却")),
     ("quota",           ("insufficient_user_quota", "insufficient quota", "quota",
                          "balance", "余额")),
     ("timeout",         ("timed out", "timeout", "超时", "deadline", "time out")),
+    # 上游自己 5xx：内部转换/生成失败，跟我们的代码和号池都没关系。
+    # 典型就是 /v1/embeddings 打成 500 convert_request_failed —— 以前归 server，
+    # hint 让人去看容器 traceback，白跑一趟。
+    ("upstream",        ("convert_request_failed",
+                         "no available channel", "无可用渠道", "model not found")),
     ("upstream_auth",   ("unauthorized", "forbidden", "invalid token", "invalid api key",
                          "api key is not", "ip_not_allowed", "not allowed from")),
     ("rate_limit",      ("rate limit", "too many requests", "rate_limit")),
@@ -3440,6 +3877,14 @@ _KIND_HINT = {
     "proxy":           "上游代理这一跳有问题：地址 / 端口 / 账号，或代理本身挂了"
                        "（GET /admin/proxy?test=1 一条命令验证）",
     "shape":           "请求体形状上游不认：开 DEBUG_BODY=1 再看 /admin/diag/bad-bodies",
+    "upstream":        "上游自身 5xx（不是网关崩了）：这条通道处理不了这个请求"
+                       "（端点或模型不支持 / 内部转换失败）。重试一般没用，换端点或等上游恢复；"
+                       "看 /v1/models 里的 supported_endpoint_types 确认能力",
+    "unsupported":     "网关在转发前就挡下了：上游这条通道没有这个能力（embedding / image / audio…）。"
+                       "看 /v1/models 的 supported_endpoint_types；确实要用就把 BLOCK_PATHS 置空",
+    "fd":              "本进程文件描述符用尽（EMFILE）：容器 nofile 太小或并发太高。"
+                       "Docker 加 --ulimit nofile=65535，并把 MAX_WORKERS 降到 nofile/4 以内；"
+                       "看 /admin/diag 的 resources.fd.used / soft_limit",
     "server":          "网关自身异常：看容器日志里的 traceback",
     "unknown":         "未归类，看 rows 里的 err 原文",
 }
@@ -3611,8 +4056,8 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
     if n and tokens["prompt_tokens"] >= 1000 and tokens["cache_rate"] < 1.0:
         hints.append("缓存命中率接近 0：统计里的 cached_tokens 是上游真实命中"
                      "（故意不跟下发给客户端的数混），短 prompt / 首次请求本来就命中不了；"
-                     "要确认下发口径看 /admin/policy 的 cache_mode"
-                     "（rate=按比例伪造命中，scale=按上游真实命中缩放）")
+                     "下发数固定是「上游真实命中 × 比例」，比例看 /admin/policy 的 "
+                     "cache_ratio（每条对外 key 还能单独覆盖，见 /admin/tokens）")
     if src.get("cut"):
         hints.append(f"只回看了最近 {src['scanned']} 行日志"
                      f"（DIAG_SCAN_LINES={DIAG_SCAN_LINES}），更早的统计不完整")
@@ -3883,6 +4328,16 @@ def diag_selftest(probe=False, model=""):
     add("workers", True, {"threads": threading.active_count(), "max_workers": MAX_WORKERS,
                           "listen_backlog": LISTEN_BACKLOG})
 
+    _fd = fd_stats()
+    add("fds", _fd.get("pct") is None or _fd["pct"] < 90, _fd,
+        "文件描述符接近上限：EMFILE 会让一批请求报「Too many open files」。"
+        "加 --ulimit nofile=65535 / 降 MAX_WORKERS")
+
+    _ps = persist_stats()
+    add("persist", _ps.get("persistent") is not False, _ps,
+        "数据目录不在挂载卷上：重建容器后 keys.json / policy.json / requests.jsonl 全丢。"
+        "compose 用 volumes: ./data:/data，docker run 用 -v $PWD/data:/data")
+
     if probe:
         add(*_diag_key_probe(model))
 
@@ -3961,6 +4416,29 @@ def diag_overview():
     if REQLOG._dropped:
         prob("warn", "reqlog_dropped", f"请求日志丢了 {REQLOG._dropped} 行",
              "落盘队列满了，只影响审计", "")
+    # fd 用量：EMFILE 一旦发生，90 多把 key 的 last_error 会一起变成
+    # "Too many open files"，那时已经晚了。80% 就提醒，还来得及调 nofile / 降并发。
+    fd = fd_stats()
+    if fd.get("pct") is not None and fd["pct"] >= 80:
+        prob("warn", "fd_pressure",
+             f"文件描述符用了 {fd['used']}/{fd['soft_limit']}（{fd['pct']}%）",
+             "接近上限会 EMFILE，然后一堆请求报「Too many open files」。"
+             "Docker 加 --ulimit nofile=65535，并把 MAX_WORKERS 降到 nofile/4 以内",
+             "GET /admin/diag/selftest")
+    # 数据会不会在重建容器时丢：DATA_DIR 落在容器可写层就一定会丢
+    ps2 = persist_stats()
+    if ps2.get("persistent") is False:
+        prob("error", "data_ephemeral",
+             f"数据目录 {ps2['data_dir']} 不在挂载卷上（重建容器即丢失）",
+             "docker compose 里的 volumes: ./data:/data；用 docker run 时别忘了 "
+             "-v $PWD/data:/data。这是「每次重建容器记录就没了」的唯一原因，"
+             "代码侧全在 DATA_DIR 里，不会自己删",
+             "GET /admin/diag")
+    if pool.get("dead"):
+        prob("info", "keys_blacklisted",
+             f"{pool['dead']} 把 key 因出口 IP 被反复拒签已拉黑（不再进可用集）",
+             "换代理节点后 POST /admin/cooldown {\"all\":true,\"revive\":true} 一次放回",
+             "GET /admin/pool")
     # 上游副本的准入拒收：网关内部重试消化掉，下游看不到错，所以它在 failures 里
     # 一条都不出现（线上 2 万多次 rate_limited 里绝大多数是这个）。不给它一个位置
     # 的话，只能从 pool_offenders 的 last_error 里一行行猜。
@@ -4003,7 +4481,11 @@ def diag_overview():
             "keepalive": UPSTREAM_KEEPALIVE,
             "max_workers": MAX_WORKERS, "diag_scan_lines": DIAG_SCAN_LINES,
             "cache_ratio": cache_ratio(), "cache_mode": cache_mode(),
+            "block_paths": BLOCK_PATHS, "context_precheck": CONTEXT_PRECHECK,
+            "dead_blacklist": DEAD_BLACKLIST,
+            "model_limits": dict(MODEL_LIMITS),
         },
+        "resources": {"fd": fd, "persist": ps2},
         "conn_pool": CONNS.stats(),
         "next": [p["call"] for p in problems if p.get("call")] or [
             "GET /admin/diag/stats?window=1h",
@@ -4037,7 +4519,8 @@ DIAG_HELP = {
          "what": "报错调试：按 kind 分类、按消息归并（次数/首末时间/样本 rid）、原始行",
          "params": {"window": "默认 24h",
                     "kind": "downstream_auth|client_gone|policy|pool|quota|timeout|"
-                            "upstream_auth|rate_limit|network|shape|server|unknown（逗号分隔）",
+                            "upstream|upstream_auth|rate_limit|network|shape|fd|"
+                            "unsupported|server|unknown（逗号分隔）",
                     "status": "HTTP 状态码", "model": "模型", "rid": "精确到一条",
                     "limit": "原始行数 1..500，默认 50",
                     "scope": "v1（默认，只统计 /v1/*）| all（含 /admin 的鉴权失败）"}},
@@ -4103,7 +4586,10 @@ def connect_md(base=""):
     free_only = bool(pol.get("free_only"))
     pattern = "/".join(pol.get("pattern") or ["free"])
     ratio = pol.get("cache_ratio", 1.0)
-    mode = pol.get("cache_mode", "pass")
+    # 每个对外 key 自己的比例：没单独设的跟 ratio（全局默认）走
+    own = [(_own_ratio(t), t) for t in TOKENS]
+    per_key = [(r, t) for r, t in own if r is not None]
+    ratemap = {t["token"]: r for r, t in own}
     # 只要两个数：POOL.stats() 会给 432 把 key 各生成一份快照，/ai.md 是公开路径，
     # 没必要为了一行摘要每请求都造 432 个 dict。
     _now = time.time()
@@ -4135,10 +4621,11 @@ def connect_md(base=""):
         A("| 密钥 | 未配置（此时 `/v1/*` 不校验，任何 token 都能调） |")
     A("")
     if len(keys) > 1:
-        A("其它可用的密钥（同一套权限）：")
+        A("其它可用的密钥（同一套权限；标了比例的是这条 key 自己的缓存比例）：")
         A("")
         for k in keys[1:]:
-            A(f"- `{k}`")
+            r = ratemap.get(k)
+            A(f"- `{k}`" + (f" — 缓存比例 {r:g}" if r is not None else ""))
         A("")
     A("两行验证：")
     A("")
@@ -4169,8 +4656,13 @@ def connect_md(base=""):
         A(f"⚠️ 模型白名单开着：只放行名字里带 `{pattern}` 的模型，"
           f"其它一律 403 `model_not_allowed`。")
         A("")
-    A(f"缓存字段下发口径：`cache_mode={mode}` `cache_ratio={ratio}`。")
-    A("（`rate` = 下游固定看到这个命中率；`scale` = 按上游真实命中缩放；`pass` = 原样透传。）")
+    A("缓存字段下发口径（固定）："
+      f"`cached_tokens = round(上游真实命中 × {ratio:g})`。")
+    A("上游没命中就是 0 —— 只在真命中上打折，不会凭空造命中；`prompt_tokens` 永远不动。")
+    A(f"每条对外 key 还能单独设比例（当前有 {len(per_key)} 个设了）——"
+      "没单独设的用上面这个默认值；接口："
+      '`POST /admin/tokens {"action":"ratio","token":"<key>","cache_ratio":0.5}`，'
+      "传 `null`/`inherit` 就退回默认。")
     A("网关自己的统计永远记**上游真实命中**，不跟下发给客户端的数混。")
     A("")
     A("---")
@@ -4430,7 +4922,9 @@ def connect_md(base=""):
     A("")
     A("报错 kind 对照：downstream_auth=密钥错 / policy=模型不在白名单 / pool=号池没可用 key /")
     A("upstream_auth=上游不认 key / timeout=上游慢 / network=到上游的网络故障 /")
-    A("rate_limit=上游限流 / shape=请求体形状不对 / client_gone=客户端自己断开")
+    A("rate_limit=上游限流 / shape=请求体形状不对 / client_gone=客户端自己断开 /")
+    A("upstream=上游自身 5xx（转换失败/端点不支持，不是网关崩了）/ fd=本进程文件描述符用尽 /")
+    A("unsupported=网关在转发前挡下的（这条通道没有 embedding/image/audio 能力）")
     A("")
     A("诊断接口都是只读的，可以随便调；参数用 GET 查询串或 POST JSON body 都行。")
     A("```")
@@ -4551,7 +5045,11 @@ class Handler(BaseHTTPRequestHandler):
         tok = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
         if not tok:
             tok = (self.headers.get("x-api-key") or "").strip()
-        return token_ok(tok)
+        ok, rec = token_match(tok)
+        # 缓存比例按 key 走：命中了就记下这条 key 自己的覆盖值，没命中/没配 key 落回
+        # 全局默认。线程会复用，所以每个请求都要覆盖写一次（见 _CACHE_CTX 的说明）。
+        set_request_cache_ratio(rec if ok else None)
+        return ok
 
     def _is_loopback(self):
         try:
@@ -4635,6 +5133,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "upstream": UPSTREAM, "keys": st["keys"],
                 "limit_per_key": st["limit_per_key"], "cooldown_seconds": st["cooldown_seconds"],
                 "available": st["available"], "cooling": st["cooling"], "inflight": st["inflight"],
+                "dead": st.get("dead", 0),
                 "total_requests": st["total_requests"], "ok_requests": st["ok"],
                 "rate_limited": st["rate_limited"], "admission": st["admission"],
                 "failed": st["failed"],
@@ -4847,6 +5346,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False,
                                     "error": "要冷却整个号池请显式传 all:true，或指定 key"})
         targets = [hit] if hit else POOL.states
+        if d.get("revive"):
+            # 解除拉黑（换代理节点之后用）：{} + all:true 一次放回全部
+            n = sum(1 for s in targets if s.dead or s.dead_hits)
+            for s in targets:
+                POOL.revive(s)
+            POOL._save_state()
+            log(f"[pool] 放回 {n} 把被拉黑的 key")
+            return self._json(200, {"ok": True, "revived": n,
+                                    "applied": [s.masked for s in targets][:50]})
         for s in targets:
             if secs > 0:
                 POOL.cooldown(s, "manual", secs)
@@ -4863,7 +5371,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "keys": n})
 
     def _admin_policy(self, body):
-        """切换模型白名单（free_only + pattern）、缓存下发口径（cache_ratio / cache_mode）。"""
+        """切换模型白名单（free_only + pattern）、缓存下发比例（cache_ratio）。
+
+        缓存口径固定为「按上游命中缩放」，所以这里只收一个默认比例；
+        body 里带 cache_mode 也不再改口径（老客户端还在传，忽略并记一行日志）。
+        """
         try:
             d = json.loads(body.decode() or "{}")
         except Exception:
@@ -4880,11 +5392,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"ok": False, "error": str(e),
                                     "policy_file": POLICY_FILE, "policy": e.applied})
         log(f"[policy] free_only={p['free_only']} pattern={'/'.join(p['pattern'])} "
-            f"cache_ratio={p['cache_ratio']} cache_mode={p['cache_mode']}")
+            f"cache_ratio={p['cache_ratio']}（口径固定 scale）")
         return self._json(200, {"ok": True, **p})
 
     def _admin_tokens(self, body):
-        """add / remove / clear 下游调用的 key。"""
+        """add / remove / clear / ratio：下游调用的 key，以及每条 key 自己的缓存比例。"""
         try:
             d = json.loads(body.decode() or "{}")
         except Exception:
@@ -4892,8 +5404,19 @@ class Handler(BaseHTTPRequestHandler):
         action = (d.get("action") or "add").strip().lower()
         try:
             if action == "add":
-                rec = add_token(note=d.get("note") or "", token=d.get("token") or "")
-                log(f"[key] 新增对外 key {mask_token(rec['token'])}（共 {len(TOKENS)} 个）")
+                rec = add_token(note=d.get("note") or "", token=d.get("token") or "",
+                                cache_ratio=d.get("cache_ratio"))
+                log(f"[key] 新增对外 key {mask_token(rec['token'])}（共 {len(TOKENS)} 个"
+                    + (f"，比例 {rec['cache_ratio']:g}" if rec["cache_ratio"] is not None
+                       else "，比例跟全局") + "）")
+            elif action in ("ratio", "set-ratio", "cache_ratio"):
+                rec = set_token_ratio((d.get("token") or "").strip(),
+                                      d.get("cache_ratio", d.get("ratio")))
+                if rec is None:
+                    return self._json(404, {"ok": False, "error": "key not found"})
+                log(f"[key] {mask_token(rec['token'])} 缓存比例 → "
+                    + (f"{rec['cache_ratio']:g}" if rec["cache_ratio"] is not None
+                       else "跟全局"))
             elif action == "remove":
                 n = remove_token((d.get("token") or "").strip())
                 if not n:
@@ -4914,7 +5437,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = "".join(
             f"<tr><td><code>{p['key']}</code></td>"
             f"<td>{p['inflight']}/{p['limit']}</td>"
-            f"<td>{'<span class=bad>冷却 %ds</span>' % p['cooldown_left'] if p['cooling'] else '<span class=ok>可用</span>'}</td>"
+            f"<td>{'<span class=bad>已拉黑</span>' if p.get('dead') else ('<span class=bad>冷却 %ds</span>' % p['cooldown_left'] if p['cooling'] else '<span class=ok>可用</span>')}</td>"
             f"<td>{p['requests']}</td><td>{p['errors']}</td>"
             f"<td class=dim>{p['last_error'] or '-'}</td></tr>"
             for p in st["pool"])
@@ -4983,6 +5506,13 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             model = str(parsed_body.get("model") or "")
             stream_req = bool(parsed_body.get("stream"))
         t0 = time.time()
+        # 预检一：上游没有这个能力（embeddings / images / audio…）→ 400，不打上游
+        unsupported = blocked_endpoint(path)
+        if unsupported:
+            POOL.bump("failed")
+            self._log_req(path, model, t0, 400, False,
+                          err=f"unsupported_endpoint {path}")
+            return self._json(400, unsupported)
         # free 白名单：先挡掉，别浪费号池和并发
         if _policy["free_only"]:
             deny = ""
@@ -4996,6 +5526,16 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self._log_req(path, deny, t0, 403, False,
                               err="model_not_allowed (free only)")
                 return self._json(403, model_denied(deny))
+        # 预检二：上下文明显超上限 → 400，别先花十几秒打到上游再被拒
+        ctx = context_guard(model, parsed_body)
+        if ctx:
+            est = ctx.pop("_estimated_tokens", 0)
+            lim = ctx.pop("_model_limit", 0)
+            POOL.bump("failed")
+            self._log_req(path, model, t0, 400, False,
+                          err=f"context_length_exceeded（预检 ~{est} > {lim}）")
+            return self._json(400, ctx, extra={"X-Estimated-Tokens": str(est),
+                                               "X-Model-Limit": str(lim)})
         POOL.bump("total")
         max_try = max(2, len(POOL.states))
         last_err = ""
@@ -5096,6 +5636,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         # 「HTTP 403」谁也不知道是哪一层拒的。err_message 会把
                         # title / 纯文本 / message 字段捞出来，救回可辨认的原因。
                         reason = err_message(raw) or reason
+                    # 上游把「上限是多少」写在 400 里，记下来下次就能预检
+                    if resp.status == 400:
+                        note_model_limit(model, reason)
                     if resp.status == 429 and admission_rejected(reason):
                         # 准入被拒 ≠ 这把 key 被限流。以前它跟真 429 共用一条路：
                         # 每撞一次就把 key 冷却 90 秒。线上后果是 offenders 里每个 key
@@ -5138,10 +5681,13 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             f"冷却 {secs}s 换下一把 · 本次第 {dead_tries} 把")
                     elif _is_ip_blocked(code, reason):
                         # 出口 IP 不在这把 key 的白名单：换一把试，短冷却
-                        # （换代理节点后 probe 会把它放回来）
+                        # （换代理节点后 probe 会把它放回来）。累计撞够 DEAD_BLACKLIST
+                        # 次就拉黑，不再每 10 分钟回池撞一次 —— 池子里正是这 10 把
+                        # key 各被拒了 229 次，白耗重试预算。
                         should_cool = True
                         secs = SHORT_COOLDOWN
                         dead_tries += 1
+                        POOL.note_reject(st, reason)
                         log(f"key {st.masked} 出口 IP 被拒（{reason[:50]}），"
                             f"换下一把 · 本次第 {dead_tries} 把")
                     else:
@@ -5255,6 +5801,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 写得清清楚楚（top_p 越界 / context 超长 / convert_request_failed），
                 # 传给了客户端却没进日志，事后只能对着 rid 瞎猜。
                 uperr = "" if resp.status < 400 else err_message(raw)
+                if resp.status == 400 and uperr:
+                    note_model_limit(model, uperr)
                 self._pipe_raw(resp, raw)
                 POOL.bump("ok" if resp.status < 400 else "failed")
                 self._log_req(path, model, t0, resp.status, resp.status < 400, usage=usage,
@@ -5266,6 +5814,19 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                               stream=stream_req, key=st.key)
                 return
             except Exception as e:
+                # 本进程 fd 用尽（EMFILE / ENFILE）：这是我的问题，不是这把 key 的。
+                # 以前它被写成 "upstream error: [Errno 24] Too many open files" 记到 key
+                # 头上，于是 93 把 key 的 last_error 全是这句，看板把人引向「上游」。
+                if getattr(e, "errno", None) in (errno.EMFILE, errno.ENFILE):
+                    POOL.bump("failed")
+                    log(f"[!] 文件描述符用尽（{e}）：调大容器 nofile（--ulimit nofile=65535）"
+                        f"或把 MAX_WORKERS 降到 nofile/4 以内")
+                    self._log_req(path, model, t0, 503, False,
+                                  err=f"gateway fd exhausted: {e}", stream=stream_req)
+                    return self._err(503,
+                                     "gateway out of file descriptors (EMFILE) — "
+                                     "raise --ulimit nofile=65535 and lower MAX_WORKERS",
+                                     "server_error", {"Retry-After": "5"})
                 POOL.mark_error(st, f"upstream error: {e}")
                 POOL.bump("failed")
                 last_err = f"{type(e).__name__}: {e}"

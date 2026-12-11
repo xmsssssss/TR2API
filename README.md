@@ -128,8 +128,11 @@ data/
 | `RENEW_BEFORE` / `RENEW_DAYS` | `6` / `30` | ck 只有 7 天，所以 6 天换一把 30 天的新 key |
 | `CLASH_API` | 空 | mihomo 控制端口；不设就不做换 IP |
 | `CLASH_SECRET` | `set-your-secret` | mihomo 的 secret |
-| `CACHE_RATIO` | 空（按 `1`） | 下游能看到的缓存命中比例 `0~1`；留空用 `policy.json` 里的值 |
-| `CACHE_MODE` | 空（按 `rate`） | 缓存下发口径：`rate` 下游命中率固定为你设的比例 / `scale` 按上游命中缩放 / `pass` 原值透传 |
+| `CACHE_RATIO` | 空（按 `1`） | 默认的缓存下发比例 `0~1`（下游 = 上游真实命中 × 比例）；留空用 `policy.json` 里的值。每条对外 key 可单独覆盖 |
+| `CACHE_MODE` | — | **已废弃**：口径固定「按上游命中缩放」，传了也不生效 |
+| `BLOCK_PATHS` | `embeddings,images,audio,moderations,files,fine_tuning,batches` | 上游没有的能力直接回 400，不打上游（以前是打过去换一个 `500 convert_request_failed`）。置空 = 关闭 |
+| `CONTEXT_PRECHECK` | `1` | 转发前粗估 prompt，超模型上限直接 400。上限从上游那句 `maximum context length is N tokens` 学来，存 `model_limits.json`；`0` = 关闭 |
+| `DEAD_BLACKLIST` | `3` | 同一把 key 因出口 IP 被上游 403 累计次数达到它就拉黑，不再回池空转；`0` = 不拉黑 |
 | `EFFORT_FIX` | `1` | 转发前把三处 `reasoning_effort` / `reasoning.effort` 投到上游认的取值；`0` = 原样透传 |
 | `SHAPE_FIX` | `1` | 把 `content` 块、`/v1/responses` 的 `input` 条目、`role` 捏成上游认的形状；`0` = 原样透传 |
 | `SAFE_RETRY` | `1` | 万一还是撞上 serde 形状 400，压成纯文本最小请求重发一次（会打 `[retry]` 日志）；`0` = 不兜底 |
@@ -173,7 +176,7 @@ curl -s http://127.0.0.1:8090/health | jq '{policy_file, policy_writable, policy
 ```json
 {"ok": false,
  "error": "写 /data/gateway/policy.json 失败：PermissionError: [Errno 13] Permission denied: '/data/gateway/policy.json.7.124106053781184.tmp'；目录属主 0:0 权限 0o755，当前进程 uid=10001 gid=10001。容器里跑的是 uid 10001，宿主机执行 `sudo chown -R 10001:10001 ./data`（或 `docker compose exec -u root tokenrouter chown -R tr:tr /data`）后重试（本次改动已在本进程生效，重启后会丢）",
- "policy_file": "/data/gateway/policy.json", "policy": {"cache_ratio": 0.1, "cache_mode": "rate"}}
+ "policy_file": "/data/gateway/policy.json", "policy": {"cache_ratio": 0.1, "cache_mode": "scale"}}
 ```
 
 页面「模型策略」卡片也会把目录和那句 `chown` 直接显示出来，不用去翻日志。
@@ -206,6 +209,94 @@ curl -s http://127.0.0.1:8090/health | jq '{policy_file, policy_writable, policy
 ```json
 {"ok": false, "error": "PermissionError: ... —— 数据目录写不了。检查 /data 的挂载和权限（容器内 uid 10001 要有写权限）", "path": "/api/password"}
 ```
+
+### 「每次重建容器，数据就没了」怎么查
+
+代码侧不会自己删任何东西：`keys.json`、`policy.json`、`gateway_tokens.json`、
+`requests.jsonl`、`pool_state.json` 全在 `DATA_DIR`（容器里是 `/data`）下，只追加/原子替换。
+**重建容器丢数据只有一个原因：`/data` 没挂出来，数据在容器的可写层里，`docker rm` 一次就归零。**
+
+现在这件事是可自证的，两个口子都会直接告诉你是哪一种：
+
+```bash
+# 1) 一条命令：是不是落在挂载卷上
+curl -s -H "Authorization: Bearer <ADMIN_TOKEN>" http://127.0.0.1:8090/admin/diag | jq '.resources.persist'
+```
+
+```json
+// 挂出来了（正常）
+{"data_dir": "/data", "mount_point": "/data", "device": 271, "root_device": 264,
+ "persistent": true, "reason": ""}
+
+// 没挂出来（重建容器必然丢）
+{"data_dir": "/data", "mount_point": "/", "device": 264, "root_device": 264,
+ "persistent": false,
+ "reason": "/data 落在容器可写层（挂载点 /，device=264 与 / 相同）—— docker rm / 重建容器时这里的数据会一起消失"}
+```
+
+2. 同一个结论也会进 `/admin/diag` 的 `problems`（`code=data_ephemeral`，level=error）和
+   `/admin/diag/selftest` 的 `persist` 一项，容器一起来就能看见，不用等哪天丢数据才发现。
+
+修法（任选其一，都是把 `/data` 变成真卷）：
+
+```bash
+# compose（本仓库默认就这么写，注意在 docker-compose.yml 所在目录执行）
+docker compose up -d --build
+
+# 裸 docker run：别漏 -v
+docker run -d --name tokenrouter -p 8090:8090 -v $PWD/data:/data tokenrouter:latest
+```
+
+> 用 `docker compose` 还丢：先确认你在**同一个目录**执行的（`./data` 是相对 compose 文件的），
+> 再 `docker inspect tokenrouter | jq '.[].Mounts'` 看 `/data` 那一条的 `Source` 是不是你以为的路径。
+> 数据卷里已经有 `keys.json` 时，`docker compose up` 不会覆盖它 —— 覆盖只会发生在你新挂了一个空目录进去。
+
+### 请求日志会按小时轮转
+
+`requests.jsonl` 到整点就改名成 `requests-YYYYMMDD-HH.jsonl`，新文件从空开始写。
+`/admin/diag/stats` 和 `/admin/diag/errors` 会把「活动文件 + 已轮转文件」按时间倒序拼起来读
+（上限仍是 `DIAG_SCAN_LINES` 行，默认 20000）。以前只有一个文件 + 20000 行上限，
+`window=24h` 永远停在 20000 行 —— 现在窗口多长就能覆盖多长。
+
+### fd 上限与并发（EMFILE 是「一批 key 突然全是 Too many open files」的真凶）
+
+线上出现过：93 把 key 的 `last_error` 一起变成 `[Errno 24] Too many open files`。
+那不是上游的问题 —— 是本进程 fd 用尽，而我们当时根本没显示 fd 数，只能靠猜。
+每个在飞请求占 2 个 fd（下游 socket + 上游 socket），所以：
+
+* 容器 `nofile` 要远大于 `2 × MAX_WORKERS`（compose 里已经给到 65535）；
+* `MAX_WORKERS` 建议不超过 `nofile / 4`；
+* 现在 EMFILE **不再记到某把 key 头上**，也不再冷却它，而是直接回
+  `503 gateway out of file descriptors` 并在日志里说清修法。
+
+看用量：
+
+```bash
+curl -s -H "Authorization: Bearer <ADMIN_TOKEN>" http://127.0.0.1:8090/admin/diag \
+  | jq '.resources.fd'      # {"used":192,"soft_limit":65535,"hard_limit":65535,"pct":0.3,"source":"/proc/self/fd"}
+```
+
+`pct >= 80` 进 `problems`（`code=fd_pressure`），`/admin/diag/selftest` 的 `fds` 一项也会变红。
+没有 `/proc` 的开发机上 `used` 是 `null`（装 `psutil` 才读得到），不会被编造成 0。
+
+### 死号拉黑（出口 IP 被上游 403 的 key）
+
+同一把 key 被上游以 `Forbidden / ip_not_allowed` 拒签累计 `DEAD_BLACKLIST`（默认 3）次，
+就标记成 `dead`：不再进可用集、不再每 10 分钟回池撞一次、`/pool` 页面显示「已拉黑」。
+线上那 10 把 key 各自被拒了 229 次，就是这一条没做。
+
+换代理节点后放回：
+
+```bash
+# 全部放回
+curl -s -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" -d '{"all":true,"revive":true}' \
+  http://127.0.0.1:8090/admin/cooldown
+# 只放一把
+curl -s -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  -d '{"key":"sk-XXXX…xxxx","revive":true}' http://127.0.0.1:8090/admin/cooldown
+```
+
+健康体检（`HEALTH_INTERVAL`）探到某把 key 能通时，也会自动解除拉黑 —— 代理换对了不用手动放。
 
 ### 订阅 + 自动选优（推荐：让 mihomo 挑最优质节点）
 
@@ -444,7 +535,8 @@ curl -b cookie.txt -H 'Content-Type: application/json' \
   "counts": {"keys": 310, "attempts": 412},
   "keys": [{"email": "...", "api_key": "...", "ck": {...}, "disabled": false, ...}],
   "stats": {"attempts": [...], "renew": {...}, "since": "..."},
-  "gateway": {"tokens": [...], "policy": {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1, "cache_mode": "rate"}},
+  "gateway": {"tokens": [{"token": "sk-tr-…", "cache_ratio": 0.5, ...}],
+              "policy": {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1, "cache_mode": "scale"}},
   "ip_state": {"ips": {"183.87.152.0/24": {"until": 1795900000}}, "dead": {}},
   "egress_map": {"183.87.152.0/24": ["🇭🇰 香港-优质节点"]}
 }
@@ -613,55 +705,64 @@ free 模型    -> 200（正常返回，usage 照常记账）
 配置在 `gateway/policy.json`，改完立即生效，不用重启：
 
 ```json
-{"free_only": true, "pattern": ["free"], "cache_ratio": 0.1, "cache_mode": "rate"}
+{"free_only": true, "pattern": ["free"], "cache_ratio": 0.1}
 ```
 
 - `free_only`：`true` 开白名单，`false` 全放开
 - `pattern`：关键词数组（子串匹配，不区分大小写），比如加 `["free","flash"]` 连 flash 一起放
-- `cache_ratio`：下游能看到的缓存命中比例，`0~1`（见下一节）
-- `cache_mode`：`rate`（默认，下游命中率固定为你设的 `cache_ratio`）/ `scale`（按上游真实命中缩放）/ `pass`（原值透传）
+- `cache_ratio`：**默认**缓存下发比例，`0~1`（见下一节）；某条对外 key 可以单独设自己的比例
+- `cache_mode`：**已废弃**。口径固定「按上游命中缩放」；文件里残留的 `rate`/`pass` 只在启动日志里提示一句，不参与计算
 - 环境变量 `FREE_ONLY=0` 可在没有配置文件时默认放开
-- 环境变量 `CACHE_RATIO` / `CACHE_MODE` 可作为兜底（配置文件里没写才生效）
-- 接口：`GET/POST /api/gateway/policy {free_only, pattern, cache_ratio, cache_mode}`（UI 上就是「模型策略」卡片）、`/admin/policy`
+- 环境变量 `CACHE_RATIO` 可作为兜底（配置文件里没写才生效）
+- 接口：`GET/POST /api/gateway/policy {free_only, pattern, cache_ratio}`（UI 上就是「模型策略」卡片）、`/admin/policy`
 
-### 缓存下发口径 `cache_ratio` + `cache_mode`
+### 缓存下发：固定「按上游命中缩放」+ 每条 key 一个比例
 
-下游（买你接口的人）看到的 `cached_tokens` **由你这边定，不是照抄上游**：
+下游（买你接口的人）看到的 `cached_tokens` **由你这边定，不照抄上游**，但只有一种算法：
 
-| `cache_mode` | 下游拿到的 `cached_tokens` |
-|---|---|
-| `rate`（默认） | `round(prompt_tokens × cache_ratio)`，跟上游命中多少完全无关 |
-| `scale` | `round(上游真实命中 × cache_ratio)`，上游没命中就还是 `0` |
-| `pass` | 上游给多少发多少（老版本行为） |
+```
+下游 cached_tokens = round(上游真实命中 × 比例)
+```
 
-`cache_ratio = 0` 时前两种口径都是「下游一律看不到缓存」。
+- 比例 = 这条**对外 key 自己的** `cache_ratio`（设了就用）
+- 否则用 `policy.json` 里的 `cache_ratio`（全局默认）
+- 上游没命中 → 下游恒 `0`：**永远只在真命中上打折，不按 `prompt_tokens` 伪造命中**
+- 比例 `1` = 原值透传，`0` = 下游一律看不到缓存
 
 举例：上游固定 `prompt_tokens=1000`、`cached_tokens=800`
 
 | 配置 | 下游 `cached_tokens` | `prompt_cache_miss_tokens` |
 |---|---|---|
-| `rate` + `0.1` | `100` | `900` |
-| `scale` + `0.1` | `80` | `920` |
-| `rate` + `0.1`，上游命中 `0` | `100` | `900` |
-| `scale` + `0.1`，上游命中 `0` | `0` | `1000` |
-| `pass` | `800` | `200` |
+| 全局 `0.1` | `80` | `920` |
+| 全局 `0.1`，该 key 设 `0.5` | `400` | `600` |
+| 全局 `0.1`，该 key 设 `1` | `800` | `200` |
+| 全局 `0.1`，上游命中 `0` | `0` | `1000` |
+| 全局 `0` 或该 key 设 `0` | `0` | `1000` |
+
+同一个网关、同一条上游响应，三把 key 可以分别拿到 `80` / `400` / `800`。
 
 `prompt_tokens` 永远不动，只改这一组互相咬合的字段，下游自己减得回来：
 
 ```json
 // 上游: {"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":800}}
-// rate + 0.5 时下游收到:
+// 比例 0.5 时下游收到:
 {"prompt_tokens":1000,
- "prompt_tokens_details":{"cached_tokens":500},
- "prompt_cache_hit_tokens":500,
- "prompt_cache_miss_tokens":500}
+ "prompt_tokens_details":{"cached_tokens":400},
+ "prompt_cache_hit_tokens":400,
+ "prompt_cache_miss_tokens":600}
 ```
 
 - 四处同步改：`prompt_tokens_details.cached_tokens`、`prompt_cache_hit_tokens`、`cache_read_input_tokens`、`input_tokens_details.cached_tokens`
 - 流式和非流式都生效（流式改的是 `data:` 里最后那条带 `usage` 的事件）
 - 网关自己的统计（`requests.jsonl` / 页面「缓存命中」）记的是**上游真实值**，不跟下发给客户端的数混淆
-- UI「模型策略」卡片里先选口径、再拖滑块，点保存即生效；也可以直接改 `policy.json` 或设 `CACHE_RATIO` / `CACHE_MODE`
+- 每条 key 的比例存在 `gateway/gateway_tokens.json` 的 `cache_ratio` 字段里（`null` = 跟全局走），重启不丢
+  - 接口：`POST /admin/tokens {"action":"ratio","token":"<key>","cache_ratio":0.5}`；传 `null`/`"inherit"` 退回跟全局
+  - 建 key 时也能直接带：`{"action":"add","token":"...","cache_ratio":0.5}`
+  - `GET /admin/tokens` 里看 `cache_ratio`（自己的）/ `cache_ratio_effective`（实际生效）/ `cache_ratio_source`（`key` 还是 `global`）
+  - UI：页面「对外 key」表里每行有「缓存比例」输入框，留空 = 跟全局，填 `0~1` 保存即生效
+- UI「模型策略」卡片里那个滑块是**全局默认比例**（卡片上写着「口径固定：按上游命中缩放」），点保存即生效；也可以直接改 `policy.json` 或设 `CACHE_RATIO`
 - 保存要能落盘才算成功：`/health` 里 `policy_writable=false`（或 `policy_problem` 非空）表示 `policy.json` 写不进去——目录不存在、只读挂载、权限不够。这种情况下改策略会直接返回 **500 + 原因**，而不是像以前那样回 `200 ok:true` 却把磁盘上的旧值当结果发回来
+- 回归测试：`python gateway/test_cache_ratio.py`（mock 上游命中 800，覆盖全局各档 / 上游 0 命中 / 流式 / 三把 key 各自比例 / 覆盖优先于全局 / inherit 退回 / 落盘 / 越界与非法值 / 老配置 `cache_mode=rate` 的迁移）
 
 ### 请求体归一化（上游 400 的自愈）
 
@@ -757,7 +858,13 @@ PY
 代价要清楚：resp 的 `reasoning.effort` 只认 `low`/`high`，所以 `max`/`xhigh`/`medium` 会变成 `high`、`minimal` 会变成 `low`——不这么投就是 400；resp 的图片/文件块会被丢掉（这个上游的多模态只支持 chat 那条路径）；`item_reference`/`reasoning` 条目会被丢掉（上游解析不了，留着整条 400）。
 
 回归测试：`python gateway/test_body_fix.py` —— mock 上游按上面这张表校验，对照组直连 mock 必须真 400，走网关必须 200，同时用 mock 的 `/last` 断言网关到底把值改成了什么。
-- 升级提示：旧版本里 `cache_ratio=0.5` 指的是「上游命中 × 0.5」，等于现在的 `cache_mode=scale`。配置文件里没写 `cache_mode` 时：`cache_ratio` 缺省或 `1.0` → 按 `pass` 走（老行为不变），其它中间值 → 按 `rate` 走
+- 升级提示：口径现在**固定**是「下游 = 上游真实命中 × 比例」，`cache_mode` 这个开关已经拆掉：
+  - `cache_ratio=0.5` → 下游拿到上游命中 × 0.5（和旧版 `scale` 一致）
+  - 旧配置里 `cache_mode=rate`（下游固定看到 `prompt_tokens × 比例`，会凭空造命中）**语义变了**：
+    现在上游没命中就是 `0`。启动日志会打一行 `[!] … cache_mode='rate' 已废弃` 提醒一次，
+    想恢复旧观感请用「按上游命中缩放 + 比例 1」
+  - 旧配置里 `cache_mode=pass` → 等价于现在的比例 `1`
+  - 传 `cache_mode` 给 `/admin/policy` 或 `/api/gateway/policy` 不再 400，会被忽略（老页面/老脚本不至于整次保存失败）
 
 ## 请求记录（用量 / 缓存 / 成败）
 

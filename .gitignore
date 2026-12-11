@@ -48,6 +48,7 @@
 !/gateway/test_err_log.py
 !/gateway/test_admission.py
 !/gateway/test_import_sheet.py
+!/gateway/test_ops.py
 
 # --- 注册机 UI ---
 !/webui/

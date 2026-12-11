@@ -880,12 +880,15 @@ def openai_info(handler):
         "pool": [{"key": s.get("key"), "inflight": s.get("inflight") or 0,
                   "limit": s.get("limit") or 0,
                   "cooling": bool(s.get("cooling")),
+                  "dead": bool(s.get("dead")),          # 出口 IP 被拒签太多，已拉黑
+                  "dead_hits": s.get("dead_hits") or 0,
                   "cooldown_left": s.get("cooldown_left") or 0,
                   "cooldown_count": s.get("cooldown_count") or 0,
                   "requests": s.get("requests") or 0,
                   "errors": s.get("errors") or 0,
                   "last_error": (s.get("last_error") or "")[:160]}
                  for s in (st.get("pool") or [])],
+        "dead_keys": st.get("dead") or 0,
     })
     out["models"] = probe_models(_loopback_base(handler))
     return out
@@ -1286,7 +1289,13 @@ class Handler(BaseHTTPRequestHandler):
             action = (body.get("action") or "add").strip().lower()
             try:
                 if action == "add":
-                    gw.add_token(note=body.get("note") or "", token=body.get("token") or "")
+                    gw.add_token(note=body.get("note") or "", token=body.get("token") or "",
+                                 cache_ratio=body.get("cache_ratio"))
+                elif action in ("ratio", "set-ratio", "cache_ratio"):
+                    rec = gw.set_token_ratio((body.get("token") or "").strip(),
+                                             body.get("cache_ratio", body.get("ratio")))
+                    if rec is None:
+                        return self._json({"ok": False, "error": "key 不存在"}, 404)
                 elif action == "remove":
                     if not gw.remove_token((body.get("token") or "").strip()):
                         return self._json({"ok": False, "error": "key 不存在"}, 404)
@@ -1315,16 +1324,38 @@ class Handler(BaseHTTPRequestHandler):
             # 出口换了，模型探测结果也可能变
             MODELS_CACHE.update({"at": 0.0})
             return self._json(info)
+        if path == "/api/gateway/revive":
+            # 死号放回：出口 IP 换了之后，页面上一键把被拉黑的 key 重新放回池子
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            target = (body.get("key") or "").strip()
+            hit = None
+            if target:
+                for s in gw.POOL.states:
+                    if target in (s.key, s.masked):
+                        hit = s
+                        break
+                if hit is None:
+                    return self._json({"ok": False, "error": "key 不存在"}, 404)
+            targets = [hit] if hit else gw.POOL.states
+            n = sum(1 for s in targets if s.dead or s.dead_hits)
+            for s in targets:
+                gw.POOL.revive(s)
+            gw.POOL._save_state()
+            return self._json({"ok": True, "revived": n,
+                               "dead_keys": gw.POOL.stats().get("dead", 0)})
         if path == "/api/gateway/policy":
             gw = _gw()
             if not gw:
                 return self._json({"ok": False, "error": "网关未加载"}, 500)
             fo = body.get("free_only")
             try:
+                # 缓存口径固定「按上游命中缩放」，这里只传默认比例；
+                # 每条对外 key 的比例走 /api/gateway/token 的 ratio 动作。
                 p = gw.save_policy(free_only=(None if fo is None else bool(fo)),
                                    pattern=body.get("pattern"),
-                                   cache_ratio=body.get("cache_ratio"),
-                                   cache_mode=body.get("cache_mode"))
+                                   cache_ratio=body.get("cache_ratio"))
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             except gw.PolicyWriteError as e:

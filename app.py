@@ -158,17 +158,16 @@ def main():
     # 启动时把当前策略打出来：想核对「缓存比例是不是又被谁改回 1」就看这行
     pol = gw.policy()
     cr = pol["cache_ratio"]
-    cm = pol["cache_mode"]
-    if cm == "pass":
-        cd = "原值透传（上游给多少发多少）"
-    elif cr <= 0.0:
+    if cr <= 0.0:
         cd = "下游一律 cached_tokens=0"
-    elif cm == "scale":
-        cd = f"下游 = round(上游真实命中 × {cr:g})"
     else:
-        cd = f"下游命中率固定 {cr * 100:g}%（prompt × {cr:g}，与上游命中无关）"
+        cd = f"下游 = round(上游真实命中 × {cr:g})，上游没命中就是 0"
+    # 有多少条对外 key 单独设了比例（跟全局默认不同的才提一句，免得看着像没生效）
+    per_key = sum(1 for t in gw.TOKENS if gw._own_ratio(t) is not None)
     print(f"[*] 模型策略 {'只放行 ' + '/'.join(pol['pattern']) + ' 模型' if pol['free_only'] else '不限制'}"
-          f" · 缓存下发 mode={cm} ratio={cr:g} → {cd}", flush=True)
+          f" · 缓存下发固定按上游命中缩放 · 默认比例 {cr:g} → {cd}", flush=True)
+    if per_key:
+        print(f"    （另有 {per_key} 条对外 key 单独设了自己的比例，不走这个默认值）", flush=True)
     # 请求体归一化：三个开关的状态直接打出来，免得下游报 400 时猜是没开还是没捏对
     print(f"[*] 请求体归一化 effort={gw.EFFORT_FIX} shape={gw.SHAPE_FIX} "
           f"safe_retry={gw.SAFE_RETRY}"
