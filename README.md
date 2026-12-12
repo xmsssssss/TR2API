@@ -878,6 +878,9 @@ PY
 | `cached_tokens` | 缓存命中量，兼容三种写法：`prompt_tokens_details.cached_tokens`（OpenAI）、`prompt_cache_hit_tokens`（DeepSeek）、`cache_read_input_tokens`（Anthropic） |
 | `key` | 这次用的号池 key（掩码） |
 | `err` | 失败原因（`pool exhausted` / `invalid gateway token` / 上游报错） |
+| `ttft` | 首字延迟：流式=第一个带 `choices` 的增量帧，非流式=响应头到达（老日志没有这个字段） |
+| `finish` | 我们替上游补的收尾帧；带 `budget` = 撞了总预算被截断，带 `cut` = 上游中途断气 |
+| `usage_missing` | 拿不到 `usage` 时的原因（`stream_no_usage` / `stream_cut_before_usage` / `agg_no_usage` / `body_no_usage` / `not_applicable`） |
 | `rid` | 请求 id，和响应头 `X-Request-Id` 一致 —— 用它调 `/admin/diag/request?rid=` 查单条 |
 
 **缓存命中率** = `cached_tokens / prompt_tokens`，按总量和按模型各算一份。
@@ -887,6 +890,17 @@ PY
 被对外 key 挡掉的 401 也会记录，方便查客户端配错。
 
 接口：`GET /api/gateway/requests?n=300`、`/admin/requests`；统计 / 报错调试走 `/admin/diag/*`（见下节）。UI 上分 KPI（请求/成功失败/输入/输出/缓存率）、按模型、按状态码、最近请求（可翻页）。
+
+### 趋势图（请求量 / 失败 / p50 / 首字）
+
+「OpenAI 接口」tab 的请求记录卡上面那条曲线，是 UI 直接调 `/api/gateway/stats`（同进程调 `diag_stats`）拿的 `timeline`：
+
+- **柱**：每桶请求量（蓝）+ 失败（红叠在上面）；**实线** p50；**虚线** 首字 `ttft`（右轴秒）；
+- 鼠标划过出读数：`时间 · 请求 N（失败 M）· p50 Xs · 首字 Ys`；
+- 右上角切窗口（1h / 6h / 24h / 7d），标题栏实时显示这组数字的来源 —— `分钟级 rollup（分位为直方图近似）` 还是 `原始日志`。**24h / 7d 之所以画得出来**，就是靠上一节那份 rollup；以前只有两万行原始日志，切到 24h 只会看到最后一根柱子；窗口超出 rollup 覆盖范围时会自动退回原始日志并在标题里写明，不会假装有数据；
+- 纯 canvas 手绘，零依赖（页面本来不带任何第三方脚本）。
+
+数据来自网关，所以「网关未加载」的独立 webui 进程里这张图会显示读取失败 —— 用一体化入口（`app.py`，即 Docker 里跑的那个）就有。
 
 ### 缓存字段归一化（下游显示缓存为 0 的原因）
 

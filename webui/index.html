@@ -454,6 +454,22 @@
         <button id="refreshReq" class="ghost mini">刷新</button>
       </div>
       <div class="kpis" id="kpiReq"></div>
+      <div style="margin-top:16px">
+        <div class="flexhead" style="margin-bottom:8px">
+          <div class="hint" style="margin:0">趋势 · 请求量 / 失败 / p50 / 首字（ttft）</div>
+          <div class="actions" style="display:flex;gap:8px;align-items:center">
+            <span id="trendNote" class="muted" style="font-size:12px"></span>
+            <select id="trendWin" style="width:auto;padding:5px 9px;font-size:12.5px">
+              <option value="1h">近 1 小时</option>
+              <option value="6h">近 6 小时</option>
+              <option value="24h" selected>近 24 小时</option>
+              <option value="7d">近 7 天</option>
+            </select>
+          </div>
+        </div>
+        <div id="trendTip" class="muted" style="font-size:12px;height:16px;margin-bottom:4px">&nbsp;</div>
+        <canvas id="trendCv" height="150" style="width:100%;height:150px"></canvas>
+      </div>
       <div class="grid" style="margin-top:16px">
         <div>
           <div class="hint" style="margin:0 0 8px">按模型</div>
@@ -574,14 +590,14 @@ function setPage(key, page) {
   PAGER[key].page = page;
   if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
   else if (key === "keys") renderKeys();
-  else if (key === "req") { if (REQ_CACHE) renderReqs(REQ_CACHE); }
+  else if (key === "req") { if (REQ_CACHE) { renderReqs(REQ_CACHE); if (TREND_CACHE) drawTrend(TREND_CACHE); } }
 }
 function setPageSize(key, size) {
   PAGER[key].size = Math.max(1, parseInt(size, 10) || 10);
   PAGER[key].page = 1;
   if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
   else if (key === "keys") renderKeys();
-  else if (key === "req") { if (REQ_CACHE) renderReqs(REQ_CACHE); }
+  else if (key === "req") { if (REQ_CACHE) { renderReqs(REQ_CACHE); if (TREND_CACHE) drawTrend(TREND_CACHE); } }
 }
 function fmtNum(n) {
   const v = Number(n || 0);
@@ -1564,8 +1580,181 @@ async function loadReqs() {
     if (!d.ok) throw new Error(d.error || "读取失败");
     REQ_CACHE = d;
     renderReqs(d);
+    loadTrend();
   } catch (e) {
     $("#kpiReq").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
+/* ------------------------------------------------------------ 趋势图 */
+/* 一条 canvas 画四件事：请求量（柱，失败叠红）、p50（线）、首字 ttft（虚线）。
+   不引第三方库 —— 这个页面现在零依赖，为一张图拉个 chart.js 不值。
+   数据来自 /api/gateway/stats（网关的 diag_stats），长窗口它会自动读分钟级 rollup，
+   所以 24h / 7d 也能画（以前只 tail 两万行日志，画出来是残的）。 */
+let TREND_CACHE = null;
+let TREND_HOVER = -1;
+
+function trendColor(name, fb) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fb;
+}
+
+async function loadTrend() {
+  const el = $("#trendWin");
+  const win = (el && el.value) || "24h";
+  const cv = $("#trendCv");
+  if (!cv || !cv.getContext) return;
+  try {
+    const r = await fetch(`/api/gateway/stats?window=${encodeURIComponent(win)}&buckets=24`);
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "读取失败");
+    TREND_CACHE = d;
+    TREND_HOVER = -1;
+    drawTrend(d);
+  } catch (e) {
+    $("#trendNote").textContent = "读取失败：" + e.message;
+    TREND_CACHE = null;
+    const g = cv.getContext("2d");
+    g.clearRect(0, 0, cv.width, cv.height);
+  }
+}
+
+function drawTrend(d) {
+  const cv = $("#trendCv");
+  if (!cv || !cv.getContext) return;
+  const tl = d.timeline || [];
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 600;
+  const h = 150;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const accent = trendColor("--accent", "#4f8cff");
+  const accent2 = trendColor("--accent2", "#22c55e");
+  const err = trendColor("--err", "#ef4444");
+  const dim = trendColor("--dim", "#8b97a8");
+  const line = trendColor("--line", "#e5e9f0");
+  const txt = trendColor("--txt", "#e6edf6");
+
+  const src = (d.stats_source === "rollup") ? "分钟级 rollup（分位为直方图近似）" : "原始日志";
+  $("#trendNote").textContent = `${d.window || ""} · ${src} · ${(d.totals || {}).requests || 0} 次`;
+
+  const padL = 34, padR = 34, padT = 22, padB = 18;
+  const plotW = Math.max(10, w - padL - padR);
+  const plotH = Math.max(10, h - padT - padB);
+  const n = tl.length;
+  const maxReq = Math.max(1, ...tl.map((b) => b.requests || 0));
+  const maxMs = Math.max(1, ...tl.map((b) => Math.max(b.p50 || 0, b.ttft_p50 || 0)));
+
+  // 网格 + 左右轴刻度（左=请求数，右=秒）
+  g.font = "10px ui-monospace, monospace";
+  g.textBaseline = "middle";
+  for (let k = 0; k <= 3; k++) {
+    const y = padT + (plotH * k) / 3;
+    g.strokeStyle = line;
+    g.globalAlpha = 0.5;
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(padL + plotW, y); g.stroke();
+    g.globalAlpha = 1;
+    g.fillStyle = dim;
+    g.textAlign = "right";
+    g.fillText(String(Math.round(maxReq * (1 - k / 3))), padL - 6, y);
+    g.textAlign = "left";
+    g.fillText(maxMs * (1 - k / 3) >= 10 ? Math.round(maxMs * (1 - k / 3))
+                                         : (maxMs * (1 - k / 3)).toFixed(1),
+               padL + plotW + 6, y);
+  }
+
+  if (!n || !tl.some((b) => b.requests)) {
+    g.fillStyle = dim;
+    g.textAlign = "center";
+    g.fillText("这段时间没有请求", padL + plotW / 2, padT + plotH / 2);
+    return;
+  }
+
+  const step = plotW / n;
+  const bw = Math.max(2, Math.min(18, step * 0.6));
+  tl.forEach((b, i) => {
+    const okN = b.ok || 0;
+    const badN = b.failed || 0;
+    const x = padL + step * i + (step - bw) / 2;
+    const hOk = (plotH * okN) / maxReq;
+    const hBad = (plotH * badN) / maxReq;
+    const base = padT + plotH;
+    g.fillStyle = accent;
+    if (hOk > 0) g.fillRect(x, base - hOk, bw, hOk);
+    if (hBad > 0) {
+      g.fillStyle = err;
+      g.fillRect(x, base - hOk - hBad, bw, hBad);
+    }
+    if (i === TREND_HOVER) {
+      g.strokeStyle = txt;
+      g.lineWidth = 1;
+      g.strokeRect(x - 1, padT, bw + 2, plotH);
+      g.lineWidth = 1;
+    }
+  });
+
+  const yOf = (v) => padT + plotH - (plotH * (v || 0)) / maxMs;
+  const series = [["p50", accent2, false], ["ttft_p50", txt, true]];
+  series.forEach(([key, color, dashed]) => {
+    g.strokeStyle = color;
+    g.lineWidth = 1.5;
+    g.setLineDash(dashed ? [4, 3] : []);
+    g.beginPath();
+    let started = false;
+    tl.forEach((b, i) => {
+      const v = b[key];
+      if (v == null) { started = false; return; }
+      const x = padL + step * i + step / 2;
+      const y = yOf(v);
+      if (!started) { g.moveTo(x, y); started = true; } else { g.lineTo(x, y); }
+    });
+    g.stroke();
+    g.setLineDash([]);
+  });
+
+  // 图例
+  g.textAlign = "left";
+  g.font = "11px ui-monospace, monospace";
+  let lx = padL;
+  [["请求成功", accent], ["失败", err], ["p50", accent2], ["首字 ttft", txt]].forEach(([t, c]) => {
+    g.fillStyle = c;
+    g.fillRect(lx, padT - 14, 8, 8);
+    g.fillStyle = dim;
+    g.fillText(t, lx + 12, padT - 10);
+    lx += 12 + g.measureText(t).width + 14;
+  });
+
+  // 横轴首尾时间
+  g.fillStyle = dim;
+  g.textAlign = "left";
+  g.fillText(tl[0].at || "", padL, h - 8);
+  g.textAlign = "right";
+  g.fillText(tl[n - 1].at || "", padL + plotW, h - 8);
+}
+
+function trendHover(ev) {
+  const cv = $("#trendCv");
+  if (!cv || !TREND_CACHE) return;
+  const tl = TREND_CACHE.timeline || [];
+  if (!tl.length) return;
+  const rect = cv.getBoundingClientRect();
+  const padL = 34, padR = 34;
+  const plotW = Math.max(10, rect.width - padL - padR);
+  const x = ev.clientX - rect.left - padL;
+  const idx = Math.max(0, Math.min(tl.length - 1, Math.floor((x / plotW) * tl.length)));
+  const b = tl[idx] || {};
+  $("#trendTip").textContent =
+    `${b.at || ""} · 请求 ${b.requests || 0}（失败 ${b.failed || 0}）· ` +
+    `p50 ${b.p50 == null ? "—" : b.p50 + "s"} · 首字 ${b.ttft_p50 == null ? "—" : b.ttft_p50 + "s"}`;
+  if (idx !== TREND_HOVER) {
+    TREND_HOVER = idx;
+    drawTrend(TREND_CACHE);
   }
 }
 
@@ -1806,6 +1995,17 @@ $("#refreshStats").addEventListener("click", loadStats);
 $("#refreshKeys").addEventListener("click", loadKeys);
 $("#refreshApi").addEventListener("click", loadApi);
 $("#refreshReq").addEventListener("click", loadReqs);
+$("#trendWin").addEventListener("change", loadTrend);
+$("#trendCv").addEventListener("mousemove", trendHover);
+$("#trendCv").addEventListener("mouseleave", () => {
+  $("#trendTip").innerHTML = "&nbsp;";
+  if (TREND_HOVER !== -1 && TREND_CACHE) { TREND_HOVER = -1; drawTrend(TREND_CACHE); }
+});
+// 窗口尺寸变了要重画：canvas 是按 clientWidth 现算的，不重画会被拉伸成模糊的
+window.addEventListener("resize", () => {
+  const cv = $("#trendCv");
+  if (TREND_CACHE && cv && cv.offsetParent) drawTrend(TREND_CACHE);
+});
 $("#genToken").addEventListener("click", genToken);
 $("#savePolicy").addEventListener("click", applyPolicy);
 $("#saveProxy").addEventListener("click", () => saveProxy(true));

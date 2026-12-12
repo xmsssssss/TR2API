@@ -1093,6 +1093,24 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             return self._json(gw.REQLOG.summary(recent=n))
+        if path == "/api/gateway/stats":
+            # 趋势图用：直接调网关模块的 diag_stats（同一进程，不用绕 HTTP）。
+            # 长窗口（>=1h）它会自动读分钟级 rollup，不受回读行数上限影响。
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            q = urllib.parse.parse_qs(qs)
+            win = (q.get("window") or ["1h"])[0]
+            try:
+                buckets = max(1, min(60, int((q.get("buckets") or ["24"])[0])))
+            except Exception:
+                buckets = 24
+            try:
+                return self._json(gw.diag_stats(window=win, buckets=buckets))
+            except Exception as e:
+                return self._json({"ok": False,
+                                   "error": f"{type(e).__name__}: {e}"}, 500)
         if path == "/api/keys":
             d = load_keys()
             return self._json({"ok": True, "keys": d.get("keys", [])})
