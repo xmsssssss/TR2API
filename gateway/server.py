@@ -849,16 +849,46 @@ def to_stream_body(body):
     return inject_usage(json.dumps({**j, "stream": True}, ensure_ascii=False).encode("utf-8"))
 
 
-def _sse_lines(resp, sink):
-    """逐行读上游 SSE，把 data: 后面的 JSON 交给 sink；返回读到的字节数。
+def _read_some(resp, n):
+    """读「至少一片」，而不是「凑满 n 字节」。
+
+    http.client 的 read(n) 会一直攒到凑满 n 字节或 EOF：上游每 1.2s 只吐 60 字节
+    时，它攒到整条流结束才返回 —— socket 超时和总预算在流中间都判不出来
+    （实测：预算设 3s，实际照样跑满 6.28s，因为那 3s 内读一直在「成功地攒」）。
+    read1 见到一片就返回，回到循环顶上的预算检查才有意义。
+    """
+    r1 = getattr(resp, "read1", None)
+    if r1 is not None:
+        return r1(n)
+    return resp.read(n)
+
+
+def _sse_lines(resp, sink, deadline=None, sock=None):
+    """逐行读上游 SSE，把 data: 后面的 JSON 交给 sink；返回 (字节数, 是否超预算)。
 
     这里刻意不缓冲整段响应：聚合本身就是逐块累加，没必要把几 MB 的
     原始 SSE 全留在内存里。读超时照常往上抛，由调用方决定重试。
+
+    deadline 是**整条流**的墙钟上限（秒，绝对时间戳）。只靠 socket 读超时
+    限不住它：那个是「单次读空闲」，上游每 119 秒吐一个字节就能一直拖着。
+    超预算返回 over=True，调用方必须按「内容不完整」处理 —— 非流式请求
+    尤其不能把截断的内容当成品回给下游。
     """
     buf = b""
     n = 0
+    over = False
     while True:
-        chunk = resp.read(4096)
+        if deadline is not None:
+            left = deadline - time.time()
+            if left <= 0:
+                over = True
+                break
+            if sock is not None:
+                try:
+                    sock.settimeout(max(0.2, min(UPSTREAM_TIMEOUT, left)))
+                except Exception:
+                    pass
+        chunk = _read_some(resp, 4096)
         if not chunk:
             break
         n += len(chunk)
@@ -877,10 +907,10 @@ def _sse_lines(resp, sink):
                 continue
             if isinstance(j, dict):
                 sink(j)
-    return n
+    return n, over
 
 
-def collect_chat_stream(resp):
+def collect_chat_stream(resp, deadline=None, sock=None):
     """把上游 chat.completion.chunk 流拼回一个非流式 chat.completion 对象。
 
     返回 (obj, usage, err)。obj 为 None 表示没拼出可用结果（调用方退回非流式重发）。
@@ -944,7 +974,12 @@ def collect_chat_stream(resp):
             if ch.get("finish_reason"):
                 s["finish"] = ch["finish_reason"]
 
-    _sse_lines(resp, sink)
+    _n, over = _sse_lines(resp, sink, deadline, sock)
+    if over:
+        # 超总预算：已经收到的内容确实是一段合法前缀，但它是**截断**的。
+        # 非流式请求把截断内容当完整结果回给下游，等于让客户端把半截回答
+        # 当真（甚至把半截 tool_calls 拿去执行）。这里明确判失败。
+        return None, usage, "上游超出总预算，流被截断"
 
     if not any(s["content"] or s["reasoning"] or s["tools"] or s["finish"]
                for s in slots.values()):
@@ -985,7 +1020,7 @@ def collect_chat_stream(resp):
     return obj, usage, ""
 
 
-def collect_responses_stream(resp):
+def collect_responses_stream(resp, deadline=None, sock=None):
     """上游 /v1/responses 的 SSE 里 response.completed 事件带的就是完整成品对象，
     直接拿它当非流式结果 —— 不用自己拼 output 数组，形状天然一致。"""
     final, err = None, ""
@@ -999,7 +1034,9 @@ def collect_responses_stream(resp):
             e = j.get("error") or (j.get("response") or {}).get("error")
             err = str(e or t)[:200]
 
-    _sse_lines(resp, sink)
+    _n, over = _sse_lines(resp, sink, deadline, sock)
+    if over:
+        return None, "上游超出总预算，流被截断（没收到 response.completed）"
     if final is None:
         return None, err or "上游流式里没有 response.completed 事件"
     return final, ""
@@ -3010,6 +3047,22 @@ def _is_ip_blocked(code, reason):
                                    "ip_not_in_whitelist"))
 
 
+def _is_net_error(e):
+    """连不上 / 连接被重置 / SSL 中断 / 超时：出口链路的问题，不是这把 key 的问题。
+
+    判定只用于「错误该记到谁头上」：以前这些异常跟真正的上游 5xx 一起走
+    mark_error，号池页上就出现一大批 last_error 写着 [SSL: UNEXPECTED_EOF] 的 key。
+    """
+    if isinstance(e, (TimeoutError, ConnectionResetError, ConnectionRefusedError,
+                      ConnectionAbortedError, BrokenPipeError)):
+        return True
+    if isinstance(e, ssl.SSLError):
+        return True
+    return getattr(e, "errno", None) in (
+        errno.ECONNRESET, errno.ECONNREFUSED, errno.ECONNABORTED,
+        errno.EPIPE, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH)
+
+
 def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
     """定期体检：不可用的 key 冷却一段时间，出口恢复后自动放回池子。
 
@@ -3147,6 +3200,11 @@ class KeyState:
         self.requests = 0
         self.errors = 0
         self.last_error = ""
+        # 网络层 / 超时类的失败单独记：那不是这把 key 的问题（全都走同一个出口），
+        # 但以前它们被写进 last_error，线上 1395 把 key 的 last_error 全是
+        # "The read operation timed out"，看板把人引向「这批 key 坏了」。
+        self.neterr = 0
+        self.last_net_error = ""
         self.last_used = 0.0
         # 死号：出口 IP 被上游反复 403 的 key。拉黑后不再进可用集，
         # 想放回来用 POST /admin/cooldown {"key":..., "revive":true}。
@@ -3175,6 +3233,9 @@ class KeyState:
             "requests": self.requests,
             "errors": self.errors,
             "last_error": self.last_error,
+            # 网络/超时失败：跟 errors 分开，号池页不必再把它当成「这把 key 坏了」
+            "neterr": self.neterr,
+            "last_net_error": self.last_net_error,
             "last_used": int(self.last_used) if self.last_used else 0,
         }
 
@@ -3194,6 +3255,13 @@ class Pool:
         # 跟 rate_limited 分开记：它不代表 key 被限流，也不该冷却 key。
         self.admission = 0
         self.failed = 0
+        # 流式被我们主动收掉的次数（上游断气 / 超总预算）。跟 failed 分开记：
+        # 下游拿到的是 200 + 截断内容，不是一次失败，但它必须能被看见 ——
+        # 以前这条路上唯一的痕迹是一行日志。
+        self.stream_cut = 0
+        # 其中因为「超过 UPSTREAM_DEADLINE 总预算」被收掉的：上游每片都在吐，
+        # 但整条流就是不给完，p99 能拖到 1000s 以上。
+        self.stream_over_budget = 0
         self._load_state()
 
     def bump(self, name, n=1):
@@ -3321,6 +3389,18 @@ class Pool:
             s.errors += 1
             s.last_error = reason
 
+    def note_neterr(self, s, reason):
+        """网络层 / 超时类失败：不计入这把 key 的 errors，也不写 last_error。
+
+        连不上上游、SSL EOF、读超时，全都是「同一个出口在抖」，换 key 重发
+        不会更好。以前这类失败走 mark_error，结果是号池里 1395 把 key 的
+        last_error 都写着 "The read operation timed out" —— 看着像坏了一批 key，
+        实际一条出口链路的问题。
+        """
+        with s.lock:
+            s.neterr += 1
+            s.last_net_error = reason[:200]
+
     def note_reject(self, s, reason):
         """出口 IP 类拒签的累计；够数就拉黑，不再回池空转。"""
         if DEAD_BLACKLIST <= 0:
@@ -3345,6 +3425,7 @@ class Pool:
             s.dead_hits = 0
             s.cool_until = 0.0
             s.last_error = ""
+            s.last_net_error = ""
         with self.cond:
             self.cond.notify_all()
         return True
@@ -3364,6 +3445,8 @@ class Pool:
             "rate_limited": self.rate_limited,
             "admission": self.admission,
             "failed": self.failed,
+            "stream_cut": self.stream_cut,
+            "stream_over_budget": self.stream_over_budget,
             "pool": [s.snapshot() for s in self.states],
         }
 
@@ -3935,9 +4018,9 @@ def _diag_norm_msg(s):
 
 def _diag_row(r):
     d = {k: r.get(k) for k in ("rid", "at", "ts", "path", "model", "status", "ok",
-                               "stream", "seconds", "prompt_tokens", "completion_tokens",
-                               "total_tokens", "cached_tokens", "has_usage", "finish",
-                               "key", "err")}
+                               "stream", "seconds", "ttft", "prompt_tokens",
+                               "completion_tokens", "total_tokens", "cached_tokens",
+                               "has_usage", "finish", "key", "err")}
     d["kind"] = _diag_kind(r)
     return d
 
@@ -3955,7 +4038,8 @@ def _diag_bucket(rows, since, until, buckets):
     width = span / buckets
     out = [{"t": int(since + i * width),
             "at": time.strftime("%m-%d %H:%M", time.localtime(since + i * width)),
-            "requests": 0, "ok": 0, "failed": 0, "_secs": []} for i in range(buckets)]
+            "requests": 0, "ok": 0, "failed": 0, "_secs": [], "_ttft": []}
+           for i in range(buckets)]
     for r in rows:
         try:
             ts = float(r.get("ts") or 0)
@@ -3966,8 +4050,11 @@ def _diag_bucket(rows, since, until, buckets):
         b["requests"] += 1
         b["ok" if r.get("ok") else "failed"] += 1
         b["_secs"].append(float(r.get("seconds") or 0))
+        if r.get("ttft") is not None:
+            b["_ttft"].append(float(r["ttft"]))
     for b in out:
         b["p50"] = _pct(b.pop("_secs"), 0.5)
+        b["ttft_p50"] = _pct(b.pop("_ttft"), 0.5)
     return out
 
 
@@ -3985,6 +4072,9 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
     n = len(rows)
     ok = sum(1 for r in rows if r.get("ok"))
     sl = [float(r.get("seconds") or 0) for r in rows]
+    # 首字延迟：只统计真测到的行（老日志没有这个字段）。它和总时长是两件事：
+    # 总时长 143s + ttft 0.4s = 上游吐字慢；总时长 143s + ttft 120s = 上游不开口。
+    tt = [float(r["ttft"]) for r in rows if r.get("ttft") is not None]
     toks = {f: sum(int(r.get(f) or 0) for r in rows) for f in USAGE_FIELDS}
     totals = {
         "requests": n, "ok": ok, "failed": n - ok,
@@ -3993,11 +4083,28 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
         # 有多少条流是上游没给 finish_reason、由我们补的帧（= 下游本来会报
         # "Stream ended without finish_reason" 的那批请求）
         "stream_padded": sum(1 for r in rows if r.get("finish")),
+        # 我们主动把流掐掉的条数，以及其中「撞了总预算」的条数。下游拿到的是
+        # 200 + 截断内容，不算 failed，但它比任何失败都更该被看见。
+        "stream_cut": sum(1 for r in rows
+                          if ("cut" in str(r.get("finish") or "")
+                              or "budget" in str(r.get("finish") or ""))),
+        "stream_over_budget": sum(1 for r in rows
+                                  if "budget" in str(r.get("finish") or "")),
         "no_usage": sum(1 for r in rows if not r.get("has_usage")),
+        # 没 usage 的原因分开数：以前只有一个总数，四种完全不同的成因混在一起，
+        # 「下游看不到 token」到底是上游不给、还是我们拼丢了、还是本来就该没有，
+        # 事后一条都查不出来。
+        "no_usage_by": _diag_count(
+            [r for r in rows if not r.get("has_usage")],
+            lambda r: str(r.get("usage_missing") or "unknown"), top=8),
         "seconds": round(sum(sl), 2),
         "avg_seconds": round(sum(sl) / n, 3) if n else 0.0,
         "p50": _pct(sl, 0.5), "p90": _pct(sl, 0.9), "p95": _pct(sl, 0.95),
         "p99": _pct(sl, 0.99), "max": round(max(sl), 3) if sl else 0.0,
+        # 首字（流式）/ 响应头（非流式）延迟。sample=0 说明这批日志没测到。
+        "ttft_sample": len(tt),
+        "ttft_p50": _pct(tt, 0.5), "ttft_p95": _pct(tt, 0.95),
+        "ttft_max": round(max(tt), 3) if tt else 0.0,
     }
     tokens = dict(toks)
     tokens["cache_rate"] = (round(tokens["cached_tokens"] * 100.0 / tokens["prompt_tokens"], 1)
@@ -4005,6 +4112,7 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
 
     gk = str(group or "model").lower()
     groups = []
+    grows = rows          # 分组用的样本（no_usage 要筛子集，别动 rows 本身）
     if gk != "none":
         if gk == "hour":
             keyfn = lambda r: time.strftime("%Y-%m-%d %H:00",
@@ -4015,11 +4123,15 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
             keyfn = lambda r: r.get("path") or "-"
         elif gk == "key":
             keyfn = lambda r: r.get("key") or "-"
+        elif gk == "no_usage":
+            # 只列「没有 usage」的那批，按原因分组 —— 修 token 统计时就看这个
+            grows = [r for r in rows if not r.get("has_usage")]
+            keyfn = lambda r: str(r.get("usage_missing") or "unknown")
         else:
             gk = "model"
             keyfn = lambda r: r.get("model") or "-"
         acc = {}
-        for r in rows:
+        for r in grows:
             k = keyfn(r)
             a = acc.setdefault(k, {"group": k, "requests": 0, "ok": 0, "failed": 0,
                                    "_secs": [], "prompt_tokens": 0, "completion_tokens": 0,
@@ -4051,8 +4163,19 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
         hints.append(f"成功率 {totals['success_rate']}%：先看 "
                      f"/admin/diag/errors?window={wlabel} 里的 by_kind")
     if totals["p99"] >= 60:
-        hints.append(f"p99={totals['p99']}s 偏慢：流式正常 1~3s；非流式是"
-                     f"「上游流式 + 本地拼回」，慢通常来自上游生成长或代理抖动")
+        ttft_p95 = totals.get("ttft_p95") or 0
+        if totals["ttft_sample"] and ttft_p95 < 10:
+            # 总时长很长但首字很快：不是排队/连不上，是上游在慢慢吐字
+            hints.append(f"p99={totals['p99']}s 但首字 p95 只有 {ttft_p95}s："
+                         f"上游接得快、吐得慢（生成长 / 上游限速），"
+                         f"不是通道问题；要卡上界就调小 UPSTREAM_DEADLINE")
+        else:
+            hints.append(f"p99={totals['p99']}s 偏慢（首字 p95={ttft_p95}s）：流式正常 1~3s；"
+                         f"非流式是「上游流式 + 本地拼回」")
+    if totals["stream_over_budget"]:
+        hints.append(f"有 {totals['stream_over_budget']} 条流撞了总预算 "
+                     f"（UPSTREAM_DEADLINE={UPSTREAM_DEADLINE}s）被截断："
+                     f"下游拿到的是 200 + 半截内容，日志里 finish 带 budget")
     if n and tokens["prompt_tokens"] >= 1000 and tokens["cache_rate"] < 1.0:
         hints.append("缓存命中率接近 0：统计里的 cached_tokens 是上游真实命中"
                      "（故意不跟下发给客户端的数混），短 prompt / 首次请求本来就命中不了；"
@@ -4360,8 +4483,16 @@ def diag_overview():
     """一次调用拿全貌：verdict + problems + 15m/1h 流量 + 号池 + 下一步。"""
     st = POOL.stats()
     pool = {k: v for k, v in st.items() if k != "pool"}
-    ranked = sorted(st["pool"], key=lambda x: (-x["errors"], -x["cooldown_count"]))[:10]
-    offenders = [k for k in ranked if k["errors"] or k["cooling"]]
+    # 网络层失败的合计：这些不计入任何 key 的 errors，但它们的量级同样是
+    # 「下游为什么慢/为什么失败」的答案，给个总数免得只能逐 key 数。
+    pool["neterr_total"] = sum(int(s.get("neterr") or 0) for s in st["pool"])
+    ranked = sorted(st["pool"],
+                    key=lambda x: (-(x["errors"] + x.get("neterr", 0)),
+                                   -x["cooldown_count"]))[:10]
+    # neterr 也要算「有问题」：超时/连不上已经从 last_error 里摘出去了，
+    # 只按 errors 筛的话，一把被出口链路坑了 300 次的 key 会从这块消失。
+    offenders = [k for k in ranked
+                 if k["errors"] or k.get("neterr") or k["cooling"]]
     src = diag_records()
     now = time.time()
     r15, _, _ = _diag_window_rows(src["rows"], 900, now)
@@ -4450,6 +4581,19 @@ def diag_overview():
              "跟 key 无关：那一刻没有副本愿意收（冷缓存 / 下线 / 正忙）。"
              "连续拒收达到上限才会 429 给下游",
              "GET /admin/pool")
+    if pool.get("neterr_total"):
+        prob("info", "network_errors",
+             f"{pool['neterr_total']} 次上游网络层失败（超时 / 连不上 / SSL 中断），"
+             f"已单独计入 neterr，不算任何 key 的错",
+             "同一个出口在抖：看 p95 / ttft 判断是抖动还是上游慢；"
+             "持续出现就换代理节点或把 UPSTREAM_DEADLINE 调小一点早失败",
+             "GET /admin/diag/stats?window=1h")
+    if pool.get("stream_over_budget"):
+        prob("info", "stream_over_budget",
+             f"{pool['stream_over_budget']} 条流式请求撞了总预算被截断",
+             "下游拿到的是 200 + 半截内容（finish_reason=length）。"
+             "要么上游确实太慢，要么 UPSTREAM_DEADLINE 设得太小",
+             "GET /admin/diag/stats?window=1h")
     if not problems:
         prob("info", "none", "没有发现异常", "", "")
 
@@ -4738,7 +4882,7 @@ def connect_md(base=""):
     A("| 参数 | 值 |")
     A("|---|---|")
     A("| `window` | `5m` `15m` `1h` `6h` `24h` `7d` `all`，默认 `1h` |")
-    A("| `group` | `model` `status` `path` `key` `hour` `none`，默认 `model` |")
+    A("| `group` | `model` `status` `path` `key` `hour` `no_usage` `none`，默认 `model` |")
     A("| `buckets` | 时间分桶数 1..60，默认 12 |")
     A("| `top` | 分组返回前几名 1..100，默认 20 |")
     A("| `model` / `path` | 只看某个模型 / 某个路径前缀 |")
@@ -4751,16 +4895,32 @@ def connect_md(base=""):
     A("")
     A("```json")
     A('{"totals": {"requests": 34, "ok": 33, "failed": 1, "success_rate": 97.1,')
-    A('            "p50": 2.24, "p90": 6.75, "p95": 6.80, "p99": 8.42, "max": 8.42},')
+    A('            "p50": 2.24, "p90": 6.75, "p95": 6.80, "p99": 8.42, "max": 8.42,')
+    A('            "ttft_p50": 0.4, "ttft_p95": 1.2, "ttft_max": 3.0, "ttft_sample": 34,')
+    A('            "stream": 20, "stream_padded": 2, "stream_cut": 1,')
+    A('            "stream_over_budget": 1},')
     A(' "tokens": {"prompt_tokens": 731, "completion_tokens": 468,')
     A('            "cached_tokens": 0, "cache_rate": 0.0},')
     A(' "by_status": {"200": 33, "401": 1},')
     A(' "by_kind":   {"ok": 33, "downstream_auth": 1},')
     A(' "by_group":  [{"group": "deepseek/...", "requests": 21, "ok": 21, "failed": 0, "p50": 3.39}],')
-    A(' "timeline":  [{"at": "14:00", "requests": 5, "ok": 1, "failed": 4, "p50": 0.2}],')
+    A(' "timeline":  [{"at": "14:00", "requests": 5, "ok": 1, "failed": 4, "p50": 0.2,')
+    A('                 "ttft_p50": 0.3}],')
     A(' "slowest":   [{"rid": "r...", "seconds": 62.0, "model": "..."}],')
     A(' "hints": ["..."], "next": [...]}')
     A("```")
+    A("")
+    A("`ttft` = 首字延迟：流式是「第一个带 choices 的增量帧」，非流式是「响应头到达」。")
+    A("**总时长长、ttft 短** = 上游吐字慢；**ttft 就长** = 上游不开口（排队 / 通道 / 大 prompt 的 prefill）。")
+    A("`ttft_sample=0` 说明这批日志是旧版本写的，没测到这个字段。")
+    A("")
+    A("`stream_cut` / `stream_over_budget`：我们主动把流掐掉的条数，以及其中撞了总预算")
+    A("（`UPSTREAM_DEADLINE`）的条数。下游拿到的是 `200 + 半截内容`，日志里 `finish` 带 `budget`。")
+    A("")
+    A("`group=no_usage` 只列「没拿到 usage」的请求，按原因分组：")
+    A("`stream_no_usage`（上游流里没 usage 帧）/ `stream_cut_before_usage`（流在 usage 帧之前被掐掉）")
+    A("/ `agg_no_usage`（本地拼回非流式时上游没给）/ `body_no_usage`（响应体里本来就没有）")
+    A("/ `not_applicable`（`/v1/models` 这类本来就没有 usage 的端点）。")
     A("")
     A("### `/admin/diag/errors` —— 报错调试")
     A("")
@@ -5470,9 +5630,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 
     # --- 请求记录
     def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key="",
-                 finish=""):
+                 finish="", ttft=None, usage_missing=""):
         try:
-            REQLOG.add({
+            rec = {
                 "path": path, "model": model or "", "status": status, "ok": bool(ok),
                 "stream": bool(stream), "seconds": round(time.time() - t0, 3),
                 "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0),
@@ -5486,7 +5646,16 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 "key": mask_token(key), "err": (err or "")[:200],
                 # 下游拿到的 X-Request-Id：靠它把「下游看到的错误」和「这一行日志」对上
                 "rid": getattr(self, "_rid", ""),
-            })
+            }
+            # 首字延迟：不记录它，「p95 143s」到底是上游迟迟不开口、还是吐字慢，
+            # 事后完全分不出来（只能靠猜）。只在真测到的时候写这个字段。
+            if ttft is not None:
+                rec["ttft"] = round(float(ttft), 3)
+            # 没有 usage 时记下「为什么没有」（见 /admin/diag/stats?group=no_usage）。
+            # 只有确实拿不到的情况下才写，免得给正常行加噪声。
+            if usage_missing and not usage:
+                rec["usage_missing"] = str(usage_missing)[:40]
+            REQLOG.add(rec)
         except Exception:
             pass
 
@@ -5611,6 +5780,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     conn.request(method, target, body=send_body or None, headers=headers)
                 resp = conn.getresponse()
                 phase = "body"
+                # 响应头到了 = 上游「接了这个请求」。非流式请求的体是憋完才发，
+                # 所以这一刻等价于「首字节」；流式请求真正的首字在 _pipe_stream
+                # 里另测（ttft）。两个都记，才能区分「排队慢」和「生成慢」。
+                ttfb = round(time.time() - t0, 3)
                 try:
                     # 头到了：正文按「空闲超时」算，且不超总预算
                     conn.sock.settimeout(max(1.0, min(UPSTREAM_TIMEOUT,
@@ -5723,7 +5896,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     if stream_req:
-                        usage, complete, sfix = self._pipe_stream(resp, path, parsed_body)
+                        usage, complete, sfix, s_ttft = self._pipe_stream(
+                            resp, path, parsed_body,
+                            deadline=deadline, sock=conn.sock, t0=t0)
                         if complete:
                             lease.keep(resp)
                             conn = None
@@ -5731,16 +5906,23 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             lease.drop()
                         POOL.bump("ok")
                         self._log_req(path, model, t0, resp.status, True, usage=usage,
-                                      stream=True, key=st.key, finish=sfix)
+                                      stream=True, key=st.key, finish=sfix,
+                                      ttft=s_ttft,
+                                      usage_missing=("" if usage else
+                                                     ("stream_cut_before_usage"
+                                                      if not complete else
+                                                      "stream_no_usage")))
                         return
                     # 下游要的是非流式：这段 SSE 要么是我们为了躲读超时自己改出来的，
                     # 要么上游压根不认 stream 标志硬回了流 —— 两种都本地拼回一个 JSON。
                     ak = kind or agg_kind(path) or "chat"
                     if ak == "responses":
-                        obj, aerr = collect_responses_stream(resp)
+                        obj, aerr = collect_responses_stream(
+                            resp, deadline, conn.sock)
                         a_usage = parse_usage(obj) if obj else None
                     else:
-                        obj, a_usage, aerr = collect_chat_stream(resp)
+                        obj, a_usage, aerr = collect_chat_stream(
+                            resp, deadline, conn.sock)
                     if obj is None:
                         agg_failed = True
                         agg_tries += 1
@@ -5763,7 +5945,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             usage = a_usage
                     POOL.bump("ok")
                     self._log_req(path, model, t0, 200, True, usage=usage,
-                                  stream=False, key=st.key)
+                                  stream=False, key=st.key, ttft=ttfb,
+                                  usage_missing=("" if usage else "agg_no_usage"))
                     self._pipe_json(raw)
                     return
                 raw = resp.read()
@@ -5806,10 +5989,15 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self._pipe_raw(resp, raw)
                 POOL.bump("ok" if resp.status < 400 else "failed")
                 self._log_req(path, model, t0, resp.status, resp.status < 400, usage=usage,
-                              stream=stream_req, key=st.key, err=uperr)
+                              stream=stream_req, key=st.key, err=uperr, ttft=ttfb,
+                              usage_missing=("" if usage else
+                                             ("not_applicable"
+                                              if path.rstrip("/").startswith("/v1/models")
+                                              else "body_no_usage")))
                 return
             except (BrokenPipeError, ConnectionResetError):
-                POOL.mark_error(st, "client disconnected")
+                # 下游把连接关了 —— 跟这把 key 没关系，别记到它头上
+                POOL.note_neterr(st, "client disconnected")
                 self._log_req(path, model, t0, 499, False, err="client disconnected",
                               stream=stream_req, key=st.key)
                 return
@@ -5827,10 +6015,18 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                      "gateway out of file descriptors (EMFILE) — "
                                      "raise --ulimit nofile=65535 and lower MAX_WORKERS",
                                      "server_error", {"Retry-After": "5"})
-                POOL.mark_error(st, f"upstream error: {e}")
                 POOL.bump("failed")
                 last_err = f"{type(e).__name__}: {e}"
                 is_timeout = isinstance(e, TimeoutError) or "timed out" in str(e).lower()
+                # —— 归因：先判断是谁的问题，再决定记到哪 ——
+                # 以前这里无条件 mark_error，把「出口链路在抖」也记成这把 key 的
+                # last_error，线上 1395 把 key 全写着 "The read operation timed out"，
+                # 号池页看上去像坏了一整批。超时 / 连不上 / SSL 中断都走 note_neterr：
+                # 只累计 neterr，不污染 last_error，也不影响冷却（本来就不冷却）。
+                if is_timeout or _is_net_error(e):
+                    POOL.note_neterr(st, last_err)
+                else:
+                    POOL.mark_error(st, f"upstream error: {e}")
                 if is_timeout and phase == "header":
                     # 头都没等到：这把 key 的通道不通 / 排队排死。换一把只花一个短超时，
                     # 比对着同一把死等 UPSTREAM_TIMEOUT 划算得多。
@@ -5965,11 +6161,18 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         except Exception:
             pass
 
-    def _pipe_stream(self, resp, path="", req=None):
+    def _pipe_stream(self, resp, path="", req=None, deadline=None, sock=None, t0=None):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
 
-        返回 (usage, complete, fix)。complete=False 表示上游中途断气（下游拿到的是截断内容），
-        那种连接不能还回池子。
+        返回 (usage, complete, fix, ttft)。complete=False 表示上游中途断气（下游拿到的是截断内容），
+        那种连接不能还回池子。ttft 是「首个真实增量帧到达下游」的耗时（秒），
+        用来把「上游迟迟不开口」和「上游吐字慢」分开 —— 光看总时长分不出来。
+
+        `deadline`（绝对时间戳）是**整条流**的墙钟上限，必须在这里判：
+        `_proxy` 里那个预算只在两次尝试之间检查，而流一旦开始，socket 读超时
+        只是「单次读空闲」—— 上游每 119 秒吐一个字节就能一直拖着，线上 p99
+        max 1215s 就是这么来的。超预算时按「截断」收尾（finish_reason=length），
+        绝不当成正常结束。
 
         顺带兜两件事（STREAM_FINISH_FIX，默认开）：
 
@@ -5996,6 +6199,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.end_headers()
         usage, buf = None, b""
         complete, ended = False, False
+        over = False            # 是不是被总预算掐掉的（区别于上游自己断气）
+        gone = False            # 下游跑掉了（写失败），这种不算上游的问题
+        ttft = None             # 首个真实增量帧到达的时间（相对 t0）
+        t_start = t0 or time.time()
         saw_finish, saw_done = False, False
         seen_idx, has_tools = set(), False
         tc_args = {}            # (choice_idx, tool_idx) -> 拼接中的 arguments
@@ -6028,7 +6235,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             id / model / created。meta 只在第一行解析一次，之后仅当这行真的提到
             finish_reason 才再解析 —— 不给每条增量帧加额外开销。
             """
-            nonlocal usage, saw_finish, saw_done, meta, has_tools, dropped, badjson
+            nonlocal usage, saw_finish, saw_done, meta, has_tools, dropped, badjson, ttft
             out = b""
             while b"\n" in raw:
                 line, raw = raw.split(b"\n", 1)
@@ -6057,6 +6264,11 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             if meta is None:
                                 meta = {"id": j.get("id"), "model": j.get("model"),
                                         "created": j.get("created")}
+                            # 第一个能解析的 data 帧就是「开口」的时刻。usage 帧
+                            # 不算内容（choices 为空），它也可能先到，所以只在
+                            # 真带了 choices 时记 ttft。
+                            if ttft is None and (j.get("choices") or []):
+                                ttft = round(time.time() - t_start, 3)
                             for ch in (j.get("choices") or []):
                                 if not isinstance(ch, dict):
                                     continue
@@ -6106,7 +6318,23 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 
         try:
             while True:
-                chunk = resp.read(1024)
+                # 每次读之前都重算剩余预算，并把 socket 超时压到「剩余预算」以内：
+                # 只设一次的话，读超时永远是 UPSTREAM_TIMEOUT（120s）这个空闲阈值，
+                # 一条不停吐字但永远不给完的流能跑满几千秒。
+                if deadline is not None:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        over = True
+                        log(f"[!] {path or '/'} 流式超过总预算 {UPSTREAM_DEADLINE}s，"
+                            f"按截断收尾（下游会拿到 finish_reason="
+                            f"{STREAM_FINISH_ON_CUT} 的半截内容）")
+                        break
+                    if sock is not None:
+                        try:
+                            sock.settimeout(max(0.2, min(UPSTREAM_TIMEOUT, left)))
+                        except Exception:
+                            pass
+                chunk = _read_some(resp, 1024)
                 if not chunk:
                     ended = True
                     break
@@ -6115,18 +6343,26 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     out += buf
                     buf = b""
                 if out and not _emit(out):
+                    gone = True
                     break                          # 下游跑了，再读上游也没意义
             complete = ended
             if buf:
                 _emit(buf)
                 buf = b""
         except (TimeoutError, OSError, http.client.HTTPException) as e:
+            # 这次超时是不是「我们自己把 socket 超时压到剩余预算」造成的？
+            # 如果是，那就是撞了总预算，不是上游断气 —— 日志里必须分开，
+            # 否则「下游 p99 一千秒」和「上游 worker 死掉」又是一模一样的记录。
+            if isinstance(e, TimeoutError) and deadline is not None \
+                    and time.time() >= deadline - 0.05:
+                over = True
             # 上游流到一半断气：下游拿到的是被截断的流，这里至少留一行线索，
             # 别让它看起来像「模型就生成了这么多」。
             # IncompleteRead 也要接住 —— 那是 chunked 流没收到 0 长度块就 EOF
             # （上游 worker 死掉就是这样），它是 HTTPException 而不是 OSError，
             # 漏了就只能被下一行静默吞掉，日志里什么线索都没有。
-            log(f"[!] 流式转发中断（{type(e).__name__}: {e}），下游收到的是截断内容")
+            log(f"[!] 流式转发中断（{type(e).__name__}: {e}），下游收到的是截断内容"
+                + (f"｜原因：撞了总预算 {UPSTREAM_DEADLINE}s" if over else ""))
             # 断流前已经收到的内容要照常转给下游 —— IncompleteRead.partial 里就是
             # 那部分，直接扔掉等于下游白发一次请求，只拿到一句「被截断了」。
             partial = getattr(e, "partial", None)
@@ -6154,7 +6390,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             #   其余                        → stop（内容完整，只是格式缺）
             if not ended:
                 fr = STREAM_FINISH_ON_CUT
-                padded.append("cut")
+                # 区分两种「没读完」：我们把上游掐了（超总预算）还是上游自己断气。
+                # 以前日志里都写 cut，于是「下游 p99 一千秒」和「上游 worker 死掉」
+                # 在统计里长得一模一样。
+                padded.append("budget" if over else "cut")
             elif has_tools and not _tools_complete(tc_args):
                 fr = "length"
                 padded.append("tools-truncated")
@@ -6181,6 +6420,12 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             if not saw_done:
                 padded.append("[DONE]")
         fix = ",".join(padded)
+        if not complete and not gone and over:
+            # 只有「我们主动掐掉」的才算预算命中；下游自己跑掉的不算（那是 499）
+            POOL.bump("stream_cut")
+            POOL.bump("stream_over_budget")
+        elif not complete and not gone:
+            POOL.bump("stream_cut")
         if tail:
             _emit(tail)
         if padded:
@@ -6191,7 +6436,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             self.wfile.flush()
         except OSError:
             pass
-        return usage, complete, fix
+        return usage, complete, fix, ttft
 
 
 class BoundedThreadingServer(ThreadingHTTPServer):

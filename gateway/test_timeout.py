@@ -190,7 +190,16 @@ def main():
         ej = json.loads(txt).get("error") or {}
     except Exception:
         ej = {}
-    row = [r for r in req_rows() if str(r.get("err", "")).startswith("all keys failed")]
+    # 落盘是后台线程（请求线程只入队），这里必须等**这一条**真的写下去：
+    # 直接读会拿到上一轮的旧行（row[-1] 是别的请求），断言 504 时就成了假失败。
+    before = len(req_rows())
+    end = time.time() + 3.0
+    while True:
+        rows_now = req_rows()
+        if len(rows_now) > before or time.time() >= end:
+            break
+        time.sleep(0.1)
+    row = [r for r in rows_now if str(r.get("err", "")).startswith("all keys failed")]
     row_status = row[-1].get("status") if row else None
     msg = str(ej.get("message") or "").lower()
     ok = st == 504 and 4 <= el <= 14 and "timed out" in msg

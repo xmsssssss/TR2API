@@ -50,6 +50,7 @@ gateway/test_scale.py
 gateway/test_diag.py
 gateway/test_proxy.py
 gateway/test_stream_finish.py
+gateway/test_budget.py
 gateway/start_gateway.cmd
 gateway/README.md
 _start_gw.bat

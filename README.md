@@ -1052,6 +1052,81 @@ cache-only admission rejected a cold, unavailable, or overloaded request (reques
 
 对应的测试是 `gateway/test_timeout.py`（mock 用模型名带 `stall` 模拟「收了请求一个字节都不吐」）。
 
+### 流式能挂多久：总预算、首字（ttft）、以及超时算谁的
+
+前面那条 `UPSTREAM_DEADLINE` 只管「两次尝试之间」。**流一旦开始，它就没人管了** ——
+线上出现过 `max 1215s` 的流式请求，就是这个洞：
+
+- `UPSTREAM_DEADLINE` 只在重试循环入口检查（`_proxy`）；
+- 响应头到了之后只 `settimeout` **一次**，那是「单次读空闲」，不是总时长；
+- 更隐蔽的一层：`HTTPResponse.read(n)` 会**攒满 n 字节或 EOF 才返回**。上游每 1.2 秒吐 60 字节时，
+  它一路「成功地攒」下去，socket 超时永远不触发、预算检查也永远轮不到 —— 实测预算设 3s，
+  请求照样跑满 6.28s。
+
+现在三层一起改：
+
+1. **读改用 `read1`**（`_read_some()`）。见到一片就返回，循环回到顶上就有机会判预算。
+2. **每次读之前重算剩余预算**，并把 socket 超时压到 `min(UPSTREAM_TIMEOUT, 剩余预算)` 以内。
+3. **到点按截断收尾**：补 `finish_reason=length`，日志 `finish=...budget`，`stream_over_budget` 计数 +1。
+   下游拿到的是 `200 + 半截内容`（HTTP 上没法反悔），但至少语义上标明「这是截断」，
+   而且 `/admin/diag` 里能看见有几条、`problems` 里有一条 `stream_over_budget`。
+   非流式的聚合路径（`NONSTREAM_VIA_STREAM`）撞预算时直接判失败 —— 截断的 JSON 不能当成品交出去。
+
+**首字延迟（`ttft`）**：以前日志里只有 `seconds`，于是「p95 143s」到底是上游不开口、还是吐得慢，
+事后只能猜。现在每行日志多一个 `ttft`：
+
+| 场景 | 记的是什么 |
+|---|---|
+| 流式 | 第一个**带 `choices` 的**增量帧到达的时间（usage 帧、注释行不算） |
+| 非流式 | 响应头到达的时间（上游是憋完才发头，所以这就是首字节） |
+
+`/admin/diag/stats` 的 `totals` 多了 `ttft_p50` / `ttft_p95` / `ttft_max` / `ttft_sample`
+（`sample=0` 表示这批日志是旧版本写的、没测到），`timeline` 每个桶也带 `ttft_p50`。
+判读方法很直接：
+
+```
+总时长 143s + ttft 0.4s   → 上游接得快、吐得慢（生成长 / 上游限速），不是你这边的问题
+总时长 143s + ttft 120s   → 上游迟迟不开口（排队 / 通道不通 / 大 prompt 的 prefill）
+```
+
+**超时算谁的**：以前所有异常都走 `mark_error`，于是线上 1395 把 key 的 `last_error` 全是
+`The read operation timed out` —— 看着像坏了一整批，实际是一条出口链路在抖。现在分开记：
+
+| 失败类型 | 记到哪 | 会不会冷却 key |
+|---|---|---|
+| 超时 / 连不上 / SSL 中断 / 客户端断开 | `neterr` + `last_net_error` | 不会 |
+| 上游真回错（5xx、参数错…） | `errors` + `last_error` | 按 `COOLDOWN_CODES` |
+| key 失效 / 出口 IP 被拒 | 冷却 + 拉黑计数 | 会（这个才是 key 的问题） |
+
+`pool_offenders` 现在也按 `neterr` 排（不然一把被出口坑了 300 次的 key 会从列表里消失），
+`/admin/diag` 的 `pool.neterr_total` 给出总数，`problems` 里有一条 `network_errors`。
+
+对应测试：`gateway/test_budget.py`（预算 3s 掐掉 6s 的流、ttft 落盘、超时不进 `errors`）。
+
+### 「没 usage」到底是谁没给
+
+`/admin/diag/stats` 里的 `no_usage` 以前只是一个总数，四种完全不同的成因混在一起：
+上游压根没给 / 流在 usage 帧之前被掐断 / 本地拼非流式时拼丢了 / 端点本来就没有。
+现在每次请求都会带上一个原因（只在真拿不到 usage 时写，不污染正常行）：
+
+| `usage_missing` | 意思 |
+|---|---|
+| `stream_no_usage` | 流正常结束，整条流里就没有 usage 帧（不少聚合渠道这样） |
+| `stream_cut_before_usage` | 流被掐断（上游断气 / 撞总预算），usage 帧还没到 |
+| `agg_no_usage` | 下游要非流式、本地拼回时上游流里没 usage |
+| `body_no_usage` | 非流式响应体里本来就没有 `usage` 字段 |
+| `not_applicable` | `/v1/models` 这类端点，本来就没有 usage |
+
+查法：
+
+```bash
+curl -s "$BASE/admin/diag/stats?window=24h&group=no_usage" -H "Authorization: Bearer $KEY"
+# by_group 里就是 {原因: 条数}；totals.no_usage_by 是同一份数
+```
+
+只看到 `body_no_usage` 占绝大多数 = 上游确实不给，别在自己的代码里找；
+大量 `stream_cut_before_usage` = 流被掐断，去 `/admin/diag/errors` 和 `stream_over_budget` 看。
+
 ## 对外协议与并发：这一轮补的六件事
 
 `gateway/test_scale.py` 逐条验证，跑一遍就全绿。

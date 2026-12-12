@@ -186,11 +186,20 @@ def rows():
     return out
 
 
-def by_rid(rid):
-    for r in rows():
-        if r.get("rid") == rid:
-            return r
-    return {}
+def by_rid(rid, timeout=6.0):
+    """等这一行真的落盘（请求线程只入队，落盘是后台线程）。
+
+    以前固定 sleep(2.0) 再读文件：I/O 一抖就直接读到空（线上偶发一次
+    「err 记到了上游原文 ('')」），这种失败跟被测逻辑无关。
+    """
+    end = time.time() + timeout
+    while True:
+        for r in rows():
+            if r.get("rid") == rid:
+                return r
+        if time.time() >= end:
+            return {}
+        time.sleep(0.1)
 
 
 def diag_row(rid):
