@@ -1198,8 +1198,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int((self.headers.get("Content-Length") or "0").strip() or "0")
         except ValueError:
+            self.close_connection = True      # 体没读完，留着这条连接会错位
             return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
         if length < 0 or length > 64 * 1024 * 1024:
+            self.close_connection = True
             return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
         try:
             raw = self.rfile.read(length) if length else b"{}"

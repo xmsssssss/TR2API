@@ -509,6 +509,7 @@ class ReqLog:
         a["seconds"] += float(rec.get("seconds") or 0)
 
     def add(self, rec):
+        global _ROLLUP_ERR_LOGGED
         rec.setdefault("ts", time.time())
         if not rec.get("at"):
             rec["at"] = time.strftime("%H:%M:%S", time.localtime(rec["ts"]))
@@ -526,7 +527,9 @@ class ReqLog:
             if ROLLUP is not None:
                 ROLLUP.bump(rec)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            if not _ROLLUP_ERR_LOGGED:      # 请求热路径：坏了也只报一次
+                _ROLLUP_ERR_LOGGED = True
+                log(f"[!] rollup 汇总失败（不影响这次请求，只报第一次）：{type(e).__name__}: {e}")
         # 落盘交给后台线程，请求线程不做文件 I/O
         try:
             self._q.put_nowait(json.dumps(rec, ensure_ascii=False))
@@ -578,7 +581,7 @@ class ReqLog:
         try:
             self._writer.join(timeout=2)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 请求日志写线程没在 2s 内退出，最后几条可能没落盘：{type(e).__name__}: {e}")
 
     def load_history(self, max_lines=5000):
         """重启后把落盘的记录读回来重建聚合（活动文件 + 已轮转的，只读最后 max_lines 行）。"""
@@ -620,6 +623,7 @@ class ReqLog:
                 "dropped": self._dropped}
 
 
+_ROLLUP_ERR_LOGGED = False
 REQLOG = ReqLog()
 
 
@@ -631,7 +635,12 @@ REQLOG = ReqLog()
 # 这里把每一分钟压成一行（计数 + 固定桶的延迟直方图 + 按模型的小计），
 # 一天 1440 行、几 MB，可以长期留着。分位数从直方图算，粒度对诊断够用；
 # 换来的是 24h/7d 的统计不再有行数上限。
-ROLLUP_FILE = os.environ.get("ROLLUP_FILE") or os.path.join(GW_DATA, "stats-rollup.jsonl")
+# 默认放在「请求日志同一个目录」里：数据目录跟着 REQ_FILE 走，rollup 就该跟着它，
+# 不然只改 REQ_FILE 的用法（测试、离线回放、多实例）会把所有进程的 rollup
+# 挤到同一个文件里，互相污染统计。
+ROLLUP_FILE = (os.environ.get("ROLLUP_FILE")
+               or os.path.join(os.path.dirname(os.path.abspath(REQ_FILE)) or GW_DATA,
+                               "stats-rollup.jsonl"))
 # 秒。上界是 3600（一小时），再长的请求本来就被 UPSTREAM_DEADLINE 掐了。
 ROLLUP_EDGES = (0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 13, 20, 30, 45, 60,
                 90, 120, 180, 300, 600, 1200, 3600)
@@ -2650,7 +2659,7 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
             if os.path.exists(tmp):
                 os.remove(tmp)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 清理策略临时文件失败（不影响这次写入）：{type(e).__name__}: {e}")
         d = os.path.dirname(POLICY_FILE) or "."
         raise PolicyWriteError(f"{type(e).__name__}: {e}；{_perm_hint(d)}", dict(_policy))
     return load_policy()
@@ -3049,7 +3058,7 @@ def _socks_open(cfg, host, port, timeout):
         try:
             sock.close()
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 关闭 socks socket 失败：{type(e).__name__}: {e}")
         raise
 
 
@@ -3165,7 +3174,7 @@ class _ConnLease:
         try:
             self.conn.close()
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 关闭上游连接失败（连接池会自己丢弃它）：{type(e).__name__}: {e}")
 
 
 class ConnPool:
@@ -3731,7 +3740,7 @@ class Pool:
         try:
             s.sem.release()
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] key 信号量释放异常（这把 key 的并发计数可能失真）：{type(e).__name__}: {e}")
         with self.cond:
             with s.lock:
                 s.inflight = max(0, s.inflight - 1)
@@ -4531,7 +4540,11 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
     # DIAG_SCAN_LINES，`window=24h` 的数字一直停在 2 万行那一刻。
     # 能走 rollup 的前提：没有 path 过滤（rollup 没这个维度）、
     # scope 是默认的 v1（rollup 只收 /v1/*）、分组维度 rollup 支持。
-    if ((secs is not None and secs >= ROLLUP_MIN_WINDOW) and not path
+    # 门槛用**严格大于**：`window=1h` 是日常最常看的那个窗口，必须精确 ——
+    # 原始行两万条足够覆盖一小时，而 rollup 那边分位数只是桶上界、by_path /
+    # by_kind 根本没有维度。>= 会让 1h 悄悄变成近似值（而且随着 rollup 文件
+    # 攒够一小时就突然改变口径，同一份数据两次查询给出不同数字）。
+    if ((secs is not None and secs > ROLLUP_MIN_WINDOW) and not path
             and str(scope or "v1") != "all"
             and gk_req in ("model", "hour", "none", "")
             and ROLLUP is not None):
@@ -5663,7 +5676,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写响应失败（客户端主动取消，不算网关故障）：{type(e).__name__}: {e}")
 
     def _md(self, code, text):
         """直接吐 Markdown（/ai.md）。给 agent 拉连接说明用，不走 JSON。"""
@@ -5678,7 +5691,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写 Markdown 失败（客户端主动取消）：{type(e).__name__}: {e}")
 
     def _err(self, code, message, etype="invalid_request_error", extra=None):
         """错误体里带 request_id：AI 读完错误就能直接查那一条的完整记录。"""
@@ -5801,7 +5814,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._err(500, f"{type(e).__name__}: {e}", "internal_error")
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 500 兜底响应也没能发出去：{type(e).__name__}: {e}")
 
     def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path
@@ -5891,6 +5904,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
         except ValueError as e:
+            # 体没读完（或被判超长直接拒收），这条 keep-alive 连接上剩下的字节
+            # 会被当成下一个请求的请求行 —— 必须明确关掉，别拿脏连接继续服务。
+            self.close_connection = True
             return self._err(400, f"invalid request body: {e}")
         # 先读完 body 再判权限：不读完 keep-alive 连接会残留字节，下一个请求错乱
         if path.startswith("/admin/"):
@@ -5923,7 +5939,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(j, dict):
                 model = str(j.get("model") or "")
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 记鉴权失败时解析请求体出错：{type(e).__name__}: {e}")
         REQLOG.add({"path": path, "model": model, "status": 401, "ok": False,
                     "stream": False, "seconds": 0, "has_usage": False,
                     "err": "invalid gateway token", "key": "",
@@ -6155,7 +6171,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写页面失败（客户端主动取消）：{type(e).__name__}: {e}")
 
     # --- 请求记录
     def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key="",
@@ -6186,7 +6202,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 rec["usage_missing"] = str(usage_missing)[:40]
             REQLOG.add(rec)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 记请求日志失败（这条不会出现在 /admin/diag 里）：{type(e).__name__}: {e}")
 
     # --- 核心代理
     def _proxy(self, method, path, body):
@@ -6637,7 +6653,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写缓存命中响应失败：{type(e).__name__}: {e}")
 
     @staticmethod
     def _is_stream(resp):
@@ -6665,7 +6681,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写上游原文失败：{type(e).__name__}: {e}")
 
     def _pipe_json(self, raw, status=200):
         """本地聚合出来的非流式结果：自己发头。
@@ -6683,7 +6699,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         try:
             self.wfile.write(raw)
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 下游已断开，写聚合结果失败：{type(e).__name__}: {e}")
 
     def _pipe_stream(self, resp, path="", req=None, deadline=None, sock=None, t0=None):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
@@ -7093,7 +7109,7 @@ def main():
         try:
             REQLOG.stop()
         except Exception as e:
-            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
+            log(f"[!] 退出收尾：请求日志落盘失败：{type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":
