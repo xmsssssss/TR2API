@@ -383,12 +383,12 @@ def token_match(tok):
     这回事，缓存比例一切按全局策略来。
     """
     global _tok_dirty
-    if not TOKENS:
-        return True, None
     tok = (tok or "").strip()
-    if not tok:
-        return False, None
     with _tok_lock:
+        if not TOKENS:
+            return True, None
+        if not tok:
+            return False, None
         for t in TOKENS:
             if secrets.compare_digest(t["token"], tok):
                 t["uses"] = int(t.get("uses") or 0) + 1
@@ -525,8 +525,8 @@ class ReqLog:
         try:
             if ROLLUP is not None:
                 ROLLUP.bump(rec)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
         # 落盘交给后台线程，请求线程不做文件 I/O
         try:
             self._q.put_nowait(json.dumps(rec, ensure_ascii=False))
@@ -577,8 +577,8 @@ class ReqLog:
         self._stop.set()
         try:
             self._writer.join(timeout=2)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def load_history(self, max_lines=5000):
         """重启后把落盘的记录读回来重建聚合（活动文件 + 已轮转的，只读最后 max_lines 行）。"""
@@ -1262,6 +1262,17 @@ def _sse_lines(resp, sink, deadline=None, sock=None):
                 continue
             if isinstance(j, dict):
                 sink(j)
+    if buf.strip():
+        s = buf.strip()
+        if s.startswith(b"data:"):
+            p = s[5:].strip()
+            if p and p != b"[DONE]":
+                try:
+                    j = json.loads(p.decode("utf-8", "replace"))
+                    if isinstance(j, dict):
+                        sink(j)
+                except Exception:
+                    pass
     return n, over
 
 
@@ -2638,8 +2649,8 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
         d = os.path.dirname(POLICY_FILE) or "."
         raise PolicyWriteError(f"{type(e).__name__}: {e}；{_perm_hint(d)}", dict(_policy))
     return load_policy()
@@ -3037,8 +3048,8 @@ def _socks_open(cfg, host, port, timeout):
     except Exception:
         try:
             sock.close()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
         raise
 
 
@@ -3153,8 +3164,8 @@ class _ConnLease:
     def _close(self):
         try:
             self.conn.close()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
 
 class ConnPool:
@@ -3475,9 +3486,9 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
 def reload_pool(pool=None):
     """按 keys.json 重建池子，保留已有 key 的冷却/统计状态。"""
     pool = pool or POOL
-    keys = load_keys(KEYS_FILE)
-    if not keys:
-        return 0
+    keys = _load_keys_checked(KEYS_FILE)
+    if keys is None:
+        return len(pool.states)
     with pool.cond:
         old = {s.key: s for s in pool.states}
         new = []
@@ -3719,8 +3730,8 @@ class Pool:
     def release(self, s):
         try:
             s.sem.release()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
         with self.cond:
             with s.lock:
                 s.inflight = max(0, s.inflight - 1)
@@ -3806,13 +3817,14 @@ class Pool:
         }
 
 
-def load_keys(path):
+def _load_keys_checked(path):
+    """读取 keys.json；文件读/解析失败返回 None，合法但无可用 key 返回 []。"""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
     except Exception as e:
         log("读取 key 文件失败:", e)
-        return []
+        return None
     items = d.get("keys") if isinstance(d, dict) else d
     out = []
     for it in items or []:
@@ -3825,6 +3837,11 @@ def load_keys(path):
             if k:
                 out.append(k)
     return out
+
+
+def load_keys(path):
+    res = _load_keys_checked(path)
+    return [] if res is None else res
 
 
 def _pool_file_overlap():
@@ -5645,8 +5662,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def _md(self, code, text):
         """直接吐 Markdown（/ai.md）。给 agent 拉连接说明用，不走 JSON。"""
@@ -5660,8 +5677,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def _err(self, code, message, etype="invalid_request_error", extra=None):
         """错误体里带 request_id：AI 读完错误就能直接查那一条的完整记录。"""
@@ -5705,10 +5722,12 @@ class Handler(BaseHTTPRequestHandler):
             got = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
         if ADMIN_TOKEN:
             return bool(got) and secrets.compare_digest(ADMIN_TOKEN, got)
-        if TOKENS:
+        with _tok_lock:
+            toks = [t["token"] for t in TOKENS]
+        if toks:
             if not got:
                 return False
-            return any(secrets.compare_digest(t["token"], got) for t in TOKENS)
+            return any(secrets.compare_digest(t, got) for t in toks)
         return self._is_loopback()
 
     def _admin_denied(self, path):
@@ -5721,7 +5740,39 @@ class Handler(BaseHTTPRequestHandler):
                          "authentication_error")
 
     def _read_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    raise ValueError("unexpected EOF in chunked body")
+                size_str = line.split(b";", 1)[0].strip()
+                size = int(size_str, 16)
+                if size < 0 or total + size > 64 * 1024 * 1024:
+                    raise ValueError("chunked body too large or invalid")
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    raise ValueError("incomplete chunked data")
+                chunks.append(data)
+                total += size
+                crlf = self.rfile.readline(4)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("malformed chunk terminator")
+            return b"".join(chunks)
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return b""
+        n = int(raw_len)
+        if n < 0 or n > 64 * 1024 * 1024:
+            raise ValueError(f"invalid Content-Length: {n}")
         return self.rfile.read(n) if n else b""
 
     # --- 路由
@@ -5749,8 +5800,8 @@ class Handler(BaseHTTPRequestHandler):
         print(traceback.format_exc().strip(), flush=True)
         try:
             self._err(500, f"{type(e).__name__}: {e}", "internal_error")
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path
@@ -5837,7 +5888,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        body = self._read_body()
+        try:
+            body = self._read_body()
+        except ValueError as e:
+            return self._err(400, f"invalid request body: {e}")
         # 先读完 body 再判权限：不读完 keep-alive 连接会残留字节，下一个请求错乱
         if path.startswith("/admin/"):
             if not self._admin_ok():
@@ -5868,8 +5922,8 @@ class Handler(BaseHTTPRequestHandler):
             j = json.loads(body.decode("utf-8")) if body else {}
             if isinstance(j, dict):
                 model = str(j.get("model") or "")
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
         REQLOG.add({"path": path, "model": model, "status": 401, "ok": False,
                     "stream": False, "seconds": 0, "has_usage": False,
                     "err": "invalid gateway token", "key": "",
@@ -5964,7 +6018,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             d = {}
         target = (d.get("key") or "").strip()
-        secs = int(d.get("seconds", 0))
+        try:
+            secs = int(d.get("seconds", 0))
+        except (TypeError, ValueError):
+            return self._json(400, {"ok": False, "error": "seconds 必须是整数"})
         hit = None
         for s in POOL.states:
             if target and (target == s.key or target == s.masked):
@@ -6097,8 +6154,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     # --- 请求记录
     def _log_req(self, path, model, t0, status, ok, usage=None, err="", stream=False, key="",
@@ -6128,8 +6185,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             if usage_missing and not usage:
                 rec["usage_missing"] = str(usage_missing)[:40]
             REQLOG.add(rec)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     # --- 核心代理
     def _proxy(self, method, path, body):
@@ -6220,8 +6277,6 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 非流式上游是憋完才发头，那种情况只能给足 UPSTREAM_TIMEOUT。
                 hdr_to = (header_timeout(len(send_body)) if (via_stream or stream_req)
                           else UPSTREAM_TIMEOUT)
-                conn = make_conn(parsed.scheme, host, port,
-                                 timeout=max(1.0, min(hdr_to, left)))
                 headers = {"Authorization": f"Bearer {st.key}",
                            "Accept": "text/event-stream" if via_stream
                            else (self.headers.get("Accept") or "application/json"),
@@ -6281,9 +6336,6 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         # 「HTTP 403」谁也不知道是哪一层拒的。err_message 会把
                         # title / 纯文本 / message 字段捞出来，救回可辨认的原因。
                         reason = err_message(raw) or reason
-                    # 上游把「上限是多少」写在 400 里，记下来下次就能预检
-                    if resp.status == 400:
-                        note_model_limit(model, reason)
                     if resp.status == 429 and admission_rejected(reason):
                         # 准入被拒 ≠ 这把 key 被限流。以前它跟真 429 共用一条路：
                         # 每撞一次就把 key 冷却 90 秒。线上后果是 offenders 里每个 key
@@ -6584,8 +6636,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     @staticmethod
     def _is_stream(resp):
@@ -6612,8 +6664,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def _pipe_json(self, raw, status=200):
         """本地聚合出来的非流式结果：自己发头。
@@ -6630,8 +6682,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
     def _pipe_stream(self, resp, path="", req=None, deadline=None, sock=None, t0=None):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
@@ -6707,7 +6759,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             id / model / created。meta 只在第一行解析一次，之后仅当这行真的提到
             finish_reason 才再解析 —— 不给每条增量帧加额外开销。
             """
-            nonlocal usage, saw_finish, saw_done, meta, has_tools, dropped, badjson, ttft
+            nonlocal usage, saw_finish, saw_done, meta, has_tools, prev_blank, dropped, badjson, ttft
             out = b""
             while b"\n" in raw:
                 line, raw = raw.split(b"\n", 1)
@@ -6819,7 +6871,11 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     break                          # 下游跑了，再读上游也没意义
             complete = ended
             if buf:
-                _emit(buf)
+                out, rem = _scan(buf + b"\n")
+                if out:
+                    _emit(out)
+                if rem:
+                    _emit(rem)
                 buf = b""
         except (TimeoutError, OSError, http.client.HTTPException) as e:
             # 这次超时是不是「我们自己把 socket 超时压到剩余预算」造成的？
@@ -6846,8 +6902,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 if tail_buf:
                     _emit(tail_buf)
                     buf = b""
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
         # —— 收尾：补帧 + 保证 chunked 正常结束 ——
         tail, padded = b"", []
@@ -7036,8 +7092,8 @@ def main():
         # 把请求日志队列里剩的写完再退出，别丢最后几条
         try:
             REQLOG.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
 
 if __name__ == "__main__":

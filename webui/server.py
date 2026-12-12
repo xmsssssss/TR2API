@@ -103,9 +103,10 @@ def now_ts():
 
 
 def log(task, text, level="info"):
-    task["logs"].append({"ts": now_ts(), "level": level, "text": str(text)})
-    if len(task["logs"]) > 3000:
-        del task["logs"][:1000]
+    with QLOCK:
+        task["logs"].append({"ts": now_ts(), "level": level, "text": str(text)})
+        if len(task["logs"]) > 3000:
+            del task["logs"][:1000]
 
 
 def step(task, sid, state, detail=None):
@@ -564,6 +565,7 @@ def do_one(task, opts, ctx=None):
 
 # ------------------------------------------------------------------ 续期
 RENEW_STATE = {"running": False, "last_at": None, "renewed": 0, "failed": []}
+RENEW_LOCK = threading.Lock()
 
 
 def renew_once(before_days=None, days=None, dry=False):
@@ -583,12 +585,13 @@ def renew_once(before_days=None, days=None, dry=False):
                         "renewed": renewed, "failed": failed})
     if not dry:
         try:
-            d = load_stats()
-            r = d.setdefault("renew", {"total": 0, "failed": 0})
-            r["total"] = int(r.get("total") or 0) + int(renewed)
-            r["failed"] = int(r.get("failed") or 0) + len(failed)
-            r["last_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            save_stats(d)
+            with STATS_LOCK:
+                d = load_stats()
+                r = d.setdefault("renew", {"total": 0, "failed": 0})
+                r["total"] = int(r.get("total") or 0) + int(renewed)
+                r["failed"] = int(r.get("failed") or 0) + len(failed)
+                r["last_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                save_stats(d)
         except Exception:
             pass
     if renewed and not dry:
@@ -605,14 +608,19 @@ def renew_loop():
     time.sleep(20)
     while True:
         try:
-            if not RENEW_STATE["running"]:
-                RENEW_STATE["running"] = True
+            should_run = False
+            with RENEW_LOCK:
+                if not RENEW_STATE["running"]:
+                    RENEW_STATE["running"] = True
+                    should_run = True
+            if should_run:
                 try:
                     renewed, failed = renew_once()
                     if renewed or failed:
                         print(f"[renew] 续期 {renewed} 个 · 失败 {len(failed)}", flush=True)
                 finally:
-                    RENEW_STATE["running"] = False
+                    with RENEW_LOCK:
+                        RENEW_STATE["running"] = False
         except Exception as e:
             print(f"[renew] 出错: {e}", flush=True)
         time.sleep(RENEW_INTERVAL)
@@ -750,6 +758,7 @@ def worker():
 
 # ------------------------------------------------------------------ OpenAI 接口信息
 MODELS_CACHE = {"at": 0.0, "ok": False, "count": 0, "error": ""}
+MODELS_LOCK = threading.Lock()
 
 
 def _gw():
@@ -834,10 +843,11 @@ def _loopback_base(handler):
 
 
 def probe_models(base, force=False):
-    """走一遍自己的 /v1/models，拿到真实可用模型数（缓存 5 分钟）。"""
+    """走一遍自己的 /v1/models，拿到真实可用模型数（缓存 5 分钟，失败只缓存 15 秒）。"""
     now = time.time()
-    if not force and MODELS_CACHE["at"] and now - MODELS_CACHE["at"] < 300:
-        return dict(MODELS_CACHE)
+    with MODELS_LOCK:
+        if not force and MODELS_CACHE["at"] and now - MODELS_CACHE["at"] < 300:
+            return dict(MODELS_CACHE)
     gw = _gw()
     tok = ""
     if gw and getattr(gw, "TOKENS", None):
@@ -849,11 +859,15 @@ def probe_models(base, force=False):
     try:
         with opener.open(req, timeout=25) as r:
             d = json.loads(r.read().decode("utf-8") or "{}")
-        MODELS_CACHE.update({"at": now, "ok": True,
-                             "count": len(d.get("data") or []), "error": ""})
+        with MODELS_LOCK:
+            MODELS_CACHE.update({"at": now, "ok": True,
+                                 "count": len(d.get("data") or []), "error": ""})
+            return dict(MODELS_CACHE)
     except Exception as e:
-        MODELS_CACHE.update({"at": now, "ok": False, "error": str(e)[:200]})
-    return dict(MODELS_CACHE)
+        with MODELS_LOCK:
+            MODELS_CACHE.update({"at": now - 285, "ok": False, "count": 0,
+                                 "error": str(e)[:200]})
+            return dict(MODELS_CACHE)
 
 
 def openai_info(handler):
@@ -944,11 +958,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
     def _snap(self, t, consume=False):
+        with QLOCK:
+            logs = list(t["logs"])
+            if consume:
+                t["logs"] = []
         snap = {
             "id": t["id"],
             "status": t["status"],
             "steps": list(t["steps"].values()),
-            "logs": list(t["logs"]),
+            "logs": logs,
             "result": t["result"],
             "error": t["error"],
             "waiting": t.get("waiting") or 0,
@@ -957,8 +975,6 @@ class Handler(BaseHTTPRequestHandler):
             "email": t.get("email") or "",
             "cancel": bool(t.get("cancel")),
         }
-        if consume:
-            t["logs"] = []
         return snap
 
     # --- 登录
@@ -1179,7 +1195,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_POST(self):
         path = self.path.split("?")[0]
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int((self.headers.get("Content-Length") or "0").strip() or "0")
+        except ValueError:
+            return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
+        if length < 0 or length > 64 * 1024 * 1024:
+            return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
         try:
             raw = self.rfile.read(length) if length else b"{}"
         except Exception:      # 客户端提前断开（例如页面被刷掉），不用记 traceback
@@ -1205,8 +1226,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/password":
             old = body.get("old")
+            enabled = auth.enabled()
             ok, msg = auth.set_password(body.get("new") or "",
-                                        old if auth.enabled() else None)
+                                        (old or "") if enabled else None,
+                                        require_old=enabled)
             if not ok:
                 return self._json({"ok": False, "error": msg}, 400)
             self._set_session()
@@ -1392,18 +1415,20 @@ class Handler(BaseHTTPRequestHandler):
                                "policy_dir_writable": ps.get("dir_writable"),
                                "policy_file_note": ps.get("note")})
         if path == "/api/renew":
-            if RENEW_STATE["running"]:
-                return self._json({"ok": True, "started": False, "reason": "已在运行"})
             before = body.get("before", RENEW_BEFORE)
             days = body.get("days", RENEW_DAYS)
             dry = bool(body.get("dry"))
+            with RENEW_LOCK:
+                if RENEW_STATE["running"]:
+                    return self._json({"ok": True, "started": False, "reason": "已在运行"})
+                RENEW_STATE["running"] = True
 
             def run():
-                RENEW_STATE["running"] = True
                 try:
                     renew_once(before, days, dry)
                 finally:
-                    RENEW_STATE["running"] = False
+                    with RENEW_LOCK:
+                        RENEW_STATE["running"] = False
 
             threading.Thread(target=run, daemon=True).start()
             return self._json({"ok": True, "started": True, "before": before, "days": days})
@@ -1440,8 +1465,16 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("dry_run"):
                 return self._json({"ok": True, "preview": preview})
             try:
-                res = trans.apply(bundle, mode=mode, what=what, dedupe=dedupe,
-                                  **_data_paths())
+                lock = getattr(acc, "KEYS_LOCK", None)
+                if lock is not None:
+                    lock.acquire()
+                try:
+                    with STATS_LOCK:
+                        res = trans.apply(bundle, mode=mode, what=what, dedupe=dedupe,
+                                          **_data_paths())
+                finally:
+                    if lock is not None:
+                        lock.release()
             except Exception as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             _after_import()

@@ -98,10 +98,10 @@ def updated_at():
     return _load().get("updated_at")
 
 
-def set_password(new, old=None):
+def set_password(new, old=None, require_old=True):
     """设置或修改密码。返回 (ok, msg)。没有旧密码时 old 传 None 即可。"""
     d = _load()
-    if d.get("hash") and old is not None and not _verify(old, d["hash"]):
+    if d.get("hash") and require_old and not _verify(old or "", d["hash"]):
         return False, "原密码不对"
     new = (new or "").strip()
     if len(new) < MIN_LEN:

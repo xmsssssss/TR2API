@@ -16,6 +16,7 @@
 """
 import json
 import os
+import threading
 import time
 
 FORMAT = "tokenrouter-export"
@@ -35,10 +36,17 @@ def _read_json(path, default=None):
 
 def _write_json(path, obj):
     """先写临时文件再 rename，导入中途崩掉不会留下半个 keys.json。"""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
 
 
 def _key_identity(r):
