@@ -53,8 +53,12 @@ def start(args, env=None):
     e = dict(os.environ)
     e.update(env or {})
     e["NO_PROXY"] = "127.0.0.1,localhost"
-    p = subprocess.Popen([PY] + args, env=e, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
+    # 输出写文件，不用 PIPE：没人读的 PIPE 四五千字节就满，子进程会卡在 write 上，
+    # 表现是「网关活着但不回请求」。文件随便长。
+    lf = open(os.path.join(TMP, "sub_%d.log" % len(PROCS)), "wb")
+    p = subprocess.Popen([PY] + args, env=e, stdout=lf,
+                         stderr=subprocess.STDOUT)
+    p._lf = lf
     PROCS.append(p)
     return p
 

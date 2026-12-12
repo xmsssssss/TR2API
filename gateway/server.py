@@ -24,6 +24,7 @@ import collections
 import errno
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -442,6 +443,10 @@ def _blank_agg():
             "cached_tokens": 0, "seconds": 0.0}
 
 
+# 先占位：ReqLog 的后台线程一开始跑就会用到它（真实例在下面 Rollup 定义后绑定）。
+ROLLUP = None
+
+
 class ReqLog:
     """每次 /v1 调用的记录：模型、状态、耗时、prompt/completion token、缓存命中。
 
@@ -515,6 +520,13 @@ class ReqLog:
             self._acc(bm, rec)
             s = str(rec.get("status") or "-")
             self.by_status[s] = self.by_status.get(s, 0) + 1
+        # 分钟级汇总：长窗口统计（24h/7d）用它，不吃 DIAG_SCAN_LINES 的上限。
+        # 这里只是几个 dict 自增，不碰磁盘；落盘交给同一个后台线程。
+        try:
+            if ROLLUP is not None:
+                ROLLUP.bump(rec)
+        except Exception:
+            pass
         # 落盘交给后台线程，请求线程不做文件 I/O
         try:
             self._q.put_nowait(json.dumps(rec, ensure_ascii=False))
@@ -544,6 +556,12 @@ class ReqLog:
                 except Exception:
                     pass
                 buf = []
+            # 分钟级汇总也在这一条线程上刷（当前分钟还在变，只刷已经过完的）
+            try:
+                if ROLLUP is not None:
+                    ROLLUP.flush_ready()
+            except Exception:
+                pass
             if stopping and self._q.empty():
                 return
 
@@ -603,6 +621,343 @@ class ReqLog:
 
 
 REQLOG = ReqLog()
+
+
+# ---------------------------------------------------------------- 分钟级 rollup
+# 长窗口统计的地基。原始请求日志是按行 tail 的（DIAG_SCAN_LINES，默认 2 万行），
+# 线上 24h 早就超过这个量，于是 `window=24h` 永远显示 `cut: true`、数字停在
+# 2 万行那一刻 —— 也就是说「24h 里到底失败了多少」这个数一直是不准的。
+#
+# 这里把每一分钟压成一行（计数 + 固定桶的延迟直方图 + 按模型的小计），
+# 一天 1440 行、几 MB，可以长期留着。分位数从直方图算，粒度对诊断够用；
+# 换来的是 24h/7d 的统计不再有行数上限。
+ROLLUP_FILE = os.environ.get("ROLLUP_FILE") or os.path.join(GW_DATA, "stats-rollup.jsonl")
+# 秒。上界是 3600（一小时），再长的请求本来就被 UPSTREAM_DEADLINE 掐了。
+ROLLUP_EDGES = (0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 13, 20, 30, 45, 60,
+                90, 120, 180, 300, 600, 1200, 3600)
+ROLLUP_BINS = len(ROLLUP_EDGES) + 1        # 最后一桶 = 超过 3600s（几乎不会出现）
+ROLLUP_KEEP_MIN = int(os.environ.get("ROLLUP_KEEP_MIN", str(7 * 24 * 60)))
+# 窗口超过这个秒数才走 rollup；短窗口仍用原始行（精确，且能看到每一条）。
+ROLLUP_MIN_WINDOW = float(os.environ.get("ROLLUP_MIN_WINDOW", "3600"))
+
+
+def _hist_bin(v):
+    for i, e in enumerate(ROLLUP_EDGES):
+        if v <= e:
+            return i
+    return ROLLUP_BINS - 1
+
+
+def _hist_pct(hist, q):
+    """从直方图取分位数：返回桶的上界（最后一桶返回 None）。"""
+    n = sum(hist)
+    if not n:
+        return None
+    target = max(1, int(math.ceil(q * n)))
+    seen = 0
+    for i, c in enumerate(hist):
+        seen += c
+        if seen >= target:
+            return float(ROLLUP_EDGES[i]) if i < len(ROLLUP_EDGES) else None
+    return None
+
+
+def _hist_max(hist):
+    for i in range(len(hist) - 1, -1, -1):
+        if hist[i]:
+            return float(ROLLUP_EDGES[i]) if i < len(ROLLUP_EDGES) else None
+    return None
+
+
+class Rollup:
+    """每分钟一行的统计汇总（见上面的说明）。
+
+    写：由 ReqLog 的落盘线程顺带 flush（请求线程只做几次 dict 自增）。
+    读：diag_stats 在长窗口下直接读它，不再 tail 原始日志。
+    """
+
+    def __init__(self, path=None):
+        self.path = path or ROLLUP_FILE
+        # RLock：stats() 持锁时会再调 earliest()（也拿同一把锁）。
+        # 用普通 Lock 会在启动那一行日志里自死锁 —— 进程起得来但永不监听。
+        self.lock = threading.RLock()
+        self.minutes = {}          # minute(epoch, 60 的倍数) -> bucket
+        self.flushed_upto = 0      # 已经写进文件的最后一分钟（不含）
+        self.loaded = 0
+        self.written = 0
+        self.dropped = 0
+        self._load()
+
+    # --- 桶
+    @staticmethod
+    def _blank(minute=0):
+        return {"m": int(minute), "n": 0, "ok": 0, "fail": 0, "stream": 0,
+                "cut": 0, "budget": 0, "padded": 0, "no_usage": 0,
+                "sum": 0.0, "mx": 0.0,
+                "tok": [0, 0, 0, 0], "lat": [0] * ROLLUP_BINS,
+                "ttft": [0] * ROLLUP_BINS, "ttft_n": 0,
+                "st": {}, "nu": {}, "models": {}}
+
+    @staticmethod
+    def _model_bucket():
+        return {"n": 0, "ok": 0, "fail": 0, "sum": 0.0, "mx": 0.0,
+                "tok": [0, 0, 0, 0], "lat": [0] * ROLLUP_BINS,
+                "ttft": [0] * ROLLUP_BINS, "ttft_n": 0}
+
+    def bump(self, rec):
+        # rollup 只统计 /v1/*（跟 diag 的默认 scope=v1 一致）。/admin/* 的鉴权失败
+        # 留在原始行里，长窗口本来也不关心它们。
+        if not str(rec.get("path") or "").startswith("/v1"):
+            return
+        try:
+            ts = float(rec.get("ts") or time.time())
+        except Exception:
+            ts = time.time()
+        minute = int(ts // 60 * 60)
+        segs = float(rec.get("seconds") or 0)
+        ok = bool(rec.get("ok"))
+        fin = str(rec.get("finish") or "")
+        model = rec.get("model") or "-"
+        with self.lock:
+            b = self.minutes.get(minute)
+            if b is None:
+                b = self.minutes[minute] = self._blank(minute)
+                # 只留 KEEP 范围内的桶，内存和文件都不会无限长
+                cutoff = minute - ROLLUP_KEEP_MIN * 60
+                if cutoff > 0:
+                    for m in [m for m in self.minutes if m < cutoff]:
+                        self.minutes.pop(m, None)
+            mb = b["models"].get(model)
+            if mb is None:
+                mb = b["models"][model] = self._model_bucket()
+            st = str(rec.get("status") or "-")
+            b["st"][st] = b["st"].get(st, 0) + 1
+            for tgt in (b, mb):
+                tgt["n"] += 1
+                if ok:
+                    tgt["ok"] += 1
+                else:
+                    tgt["fail"] += 1
+                tgt["sum"] += segs
+                tgt["mx"] = max(tgt["mx"], segs)
+                tgt["lat"][_hist_bin(segs)] += 1
+                for i, f in enumerate(USAGE_FIELDS):
+                    tgt["tok"][i] += int(rec.get(f) or 0)
+                if rec.get("ttft") is not None:
+                    tgt["ttft"][_hist_bin(float(rec["ttft"]))] += 1
+                    tgt["ttft_n"] += 1
+            if rec.get("stream"):
+                b["stream"] += 1
+            if fin:
+                b["padded"] += 1
+            if "budget" in fin:
+                b["budget"] += 1
+            elif "cut" in fin:
+                b["cut"] += 1
+            if not rec.get("has_usage"):
+                b["no_usage"] += 1
+                why = str(rec.get("usage_missing") or "unknown")
+                b["nu"][why] = b["nu"].get(why, 0) + 1
+
+    # --- 落盘 / 载入
+    def flush_ready(self, now=None):
+        """把「已经过去的分钟」写进文件（当前分钟还在变，先留着）。"""
+        now = now or time.time()
+        cur = int(now // 60 * 60)
+        with self.lock:
+            # 只写「还没写过」的分钟。启动时 _load 把最近 N 分钟读回内存，
+            # 那些已经在文件里了 —— 不设这道闸，每次重启都会把整份历史重写一遍
+            # （实测一次重启就给 60 分钟各多写了一份）。
+            floor = self.flushed_upto
+            ready = sorted(m for m in self.minutes if m < cur and m >= floor)
+            if not ready:
+                return 0
+            lines = []
+            for m in ready:
+                b = self.minutes.get(m)
+                if b:
+                    lines.append(json.dumps(b, ensure_ascii=False, separators=(",", ":")))
+            for m in ready:
+                self.minutes.pop(m, None)
+        if not lines:
+            return 0
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception as e:
+            self.dropped += len(lines)
+            log("[rollup] 写文件失败:", e)
+            return 0
+        self.written += len(lines)
+        self.flushed_upto = ready[-1] + 60
+        return len(lines)
+
+    def _load(self):
+        """开机载入最近 KEEP 分钟：只读文件尾部，按分钟覆盖（同一分钟取后写的那份）。
+
+        这里不用 _tail_text_lines_multi：那个函数定义在本类之后，模块导入时
+        还没绑定（ROLLUP 是模块级实例，__init__ 里就会跑）。
+        """
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 2 * 1024 * 1024))     # 尾部 2MB ≈ 十几天
+                data = f.read()
+        except FileNotFoundError:
+            return
+        except Exception:
+            return
+        got = {}
+        for ln in data.split(b"\n"):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                b = json.loads(ln.decode("utf-8", "replace"))
+            except Exception:
+                continue                     # 进程被强杀时可能写了半行
+            m = int(b.get("m") or 0)
+            if m:
+                got[m] = b
+        if not got:
+            return
+        cutoff = int(time.time() // 60 * 60) - ROLLUP_KEEP_MIN * 60
+        with self.lock:
+            for m, b in got.items():
+                if m >= cutoff:
+                    self.minutes[m] = b
+            self.loaded = len(self.minutes)
+            self.flushed_upto = max(self.minutes) + 60 if self.minutes else 0
+
+    # --- 查询
+    def earliest(self):
+        with self.lock:
+            return min(self.minutes) if self.minutes else 0
+
+    def covers(self, since, until=None):
+        """这个窗口能不能用 rollup 代表：最早一分钟 <= since。"""
+        with self.lock:
+            if not self.minutes:
+                return False
+            return min(self.minutes) <= int(since)
+
+    def _sel(self, since, until):
+        with self.lock:
+            return [(m, dict(self.minutes[m])) for m in sorted(self.minutes)
+                    if since - 1 < m < until]
+
+    def totals(self, since, until, model=""):
+        """按分钟汇总成 diag_stats 的 totals 形状（分位数来自直方图，近似）。"""
+        sel = self._sel(since, until)
+        n = ok = stream = cut = budget = no_usage = padded = 0
+        total_s = 0.0
+        mx = 0.0
+        tok = [0, 0, 0, 0]
+        lat = [0] * ROLLUP_BINS
+        ttft = [0] * ROLLUP_BINS
+        ttft_n = 0
+        by_status = {}
+        no_usage_by = {}
+        models = {}
+        for _m, b in sel:
+            src = b if not model else (b.get("models") or {}).get(model)
+            if not src:
+                continue
+            n += int(src.get("n") or 0)
+            ok += int(src.get("ok") or 0)
+            total_s += float(src.get("sum") or 0)
+            mx = max(mx, float(src.get("mx") or 0))
+            for i in range(4):
+                tok[i] += int((src.get("tok") or [0, 0, 0, 0])[i])
+            sl = src.get("lat") or []
+            for i, c in enumerate(sl[:ROLLUP_BINS]):
+                lat[i] += c
+            stf = src.get("ttft") or []
+            for i, c in enumerate(stf[:ROLLUP_BINS]):
+                ttft[i] += c
+            ttft_n += int(src.get("ttft_n") or 0)
+            if not model:
+                stream += int(b.get("stream") or 0)
+                cut += int(b.get("cut") or 0)
+                budget += int(b.get("budget") or 0)
+                no_usage += int(b.get("no_usage") or 0)
+                padded += int(b.get("padded") or 0)
+                for why, c in (b.get("nu") or {}).items():
+                    no_usage_by[why] = no_usage_by.get(why, 0) + int(c)
+                for st, c in (b.get("st") or {}).items():
+                    by_status[st] = by_status.get(st, 0) + int(c)
+                for name, mb in (b.get("models") or {}).items():
+                    a = models.setdefault(name, {"n": 0, "ok": 0, "sum": 0.0,
+                                                 "tok": [0, 0, 0, 0]})
+                    a["n"] += int(mb.get("n") or 0)
+                    a["ok"] += int(mb.get("ok") or 0)
+                    a["sum"] += float(mb.get("sum") or 0)
+                    for i in range(4):
+                        a["tok"][i] += int((mb.get("tok") or [0, 0, 0, 0])[i])
+        failed = n - ok
+        return {
+            "requests": n, "ok": ok, "failed": failed,
+            "success_rate": round(ok * 100.0 / n, 1) if n else 0.0,
+            "stream": stream, "stream_cut": cut, "stream_over_budget": budget,
+            "stream_padded": padded,
+            "no_usage": no_usage, "no_usage_by": no_usage_by,
+            "seconds": round(total_s, 2),
+            "avg_seconds": round(total_s / n, 3) if n else 0.0,
+            "p50": _hist_pct(lat, 0.5), "p90": _hist_pct(lat, 0.9),
+            "p95": _hist_pct(lat, 0.95), "p99": _hist_pct(lat, 0.99),
+            "max": round(mx, 3),
+            "ttft_sample": ttft_n,
+            "ttft_p50": _hist_pct(ttft, 0.5), "ttft_p95": _hist_pct(ttft, 0.95),
+            "ttft_max": round(_hist_max(ttft) or 0.0, 3),
+            "tokens": {"prompt_tokens": tok[0], "completion_tokens": tok[1],
+                       "total_tokens": tok[2], "cached_tokens": tok[3]},
+            "by_status": by_status,
+            "by_model": {k: {"requests": v["n"], "ok": v["ok"],
+                             "avg_seconds": round(v["sum"] / v["n"], 3) if v["n"] else 0.0,
+                             "prompt_tokens": v["tok"][0],
+                             "completion_tokens": v["tok"][1],
+                             "cached_tokens": v["tok"][3]} for k, v in models.items()},
+        }
+
+    def timeline(self, since, until, buckets=12):
+        """按分钟桶给时间线（分布均匀，不依赖原始行）。"""
+        buckets = _as_int(buckets, 12, 1, 60)
+        span = max(1e-6, until - since)
+        width = span / buckets
+        out = [{"t": int(since + i * width),
+                "at": time.strftime("%m-%d %H:%M", time.localtime(since + i * width)),
+                "requests": 0, "ok": 0, "failed": 0, "p50": None, "ttft_p50": None,
+                "_lat": [0] * ROLLUP_BINS, "_ttft": [0] * ROLLUP_BINS}
+               for i in range(buckets)]
+        for m, b in self._sel(since, until):
+            i = max(0, min(buckets - 1, int((m - since) / width)))
+            t = out[i]
+            t["requests"] += int(b.get("n") or 0)
+            t["ok"] += int(b.get("ok") or 0)
+            t["failed"] += int(b.get("fail") or 0)
+            for j, c in enumerate((b.get("lat") or [])[:ROLLUP_BINS]):
+                t["_lat"][j] += c
+            for j, c in enumerate((b.get("ttft") or [])[:ROLLUP_BINS]):
+                t["_ttft"][j] += c
+        for t in out:
+            t["p50"] = _hist_pct(t.pop("_lat"), 0.5)
+            t["ttft_p50"] = _hist_pct(t.pop("_ttft"), 0.5)
+        return out
+
+    def stats(self):
+        with self.lock:
+            return {"file": self.path, "minutes": len(self.minutes),
+                    "loaded": self.loaded, "written": self.written,
+                    "dropped": self.dropped,
+                    "earliest": _fmt(self.earliest()) if self.minutes else "",
+                    "keep_minutes": ROLLUP_KEEP_MIN,
+                    "min_window": ROLLUP_MIN_WINDOW,
+                    "bins": ROLLUP_BINS}
+
+
+ROLLUP = Rollup()
 
 
 def parse_usage(j):
@@ -4058,10 +4413,119 @@ def _diag_bucket(rows, since, until, buckets):
     return out
 
 
+def _diag_stats_rollup(wlabel, since, until, buckets, top, model, gk, scope):
+    """长窗口统计：从分钟级 rollup 出，不再受 DIAG_SCAN_LINES 上限影响。
+
+    代价（写清楚，免得被当成精确值）：分位数来自固定桶直方图（上界即分位值），
+    `by_path` / `by_kind` 在 rollup 里没有维度，只能留空；时间线按分钟折成桶。
+    """
+    rt = ROLLUP.totals(since, until, model)
+    tokens = dict(rt["tokens"])
+    tokens["cache_rate"] = (round(tokens["cached_tokens"] * 100.0 / tokens["prompt_tokens"], 1)
+                            if tokens["prompt_tokens"] else 0.0)
+    totals = {
+        "requests": rt["requests"], "ok": rt["ok"], "failed": rt["failed"],
+        "success_rate": rt["success_rate"],
+        "stream": rt["stream"], "stream_padded": rt["stream_padded"],
+        "stream_cut": rt["stream_cut"], "stream_over_budget": rt["stream_over_budget"],
+        "no_usage": rt["no_usage"], "no_usage_by": rt["no_usage_by"],
+        "seconds": rt["seconds"], "avg_seconds": rt["avg_seconds"],
+        "p50": rt["p50"], "p90": rt["p90"], "p95": rt["p95"], "p99": rt["p99"],
+        "max": rt["max"],
+        "ttft_sample": rt["ttft_sample"], "ttft_p50": rt["ttft_p50"],
+        "ttft_p95": rt["ttft_p95"], "ttft_max": rt["ttft_max"],
+    }
+    groups = []
+    if gk == "hour":
+        per = {}
+        for m, b in ROLLUP._sel(since, until):
+            k = time.strftime("%Y-%m-%d %H:00", time.localtime(m))
+            a = per.setdefault(k, {"group": k, "requests": 0, "ok": 0,
+                                   "failed": 0, "_sum": 0.0})
+            a["requests"] += int(b.get("n") or 0)
+            a["ok"] += int(b.get("ok") or 0)
+            a["failed"] += int(b.get("fail") or 0)
+            a["_sum"] += float(b.get("sum") or 0)
+        for a in per.values():
+            a["success_rate"] = (round(a["ok"] * 100.0 / a["requests"], 1)
+                                 if a["requests"] else 0.0)
+            a["avg_seconds"] = round(a.pop("_sum") / a["requests"], 3) if a["requests"] else 0.0
+        groups = sorted(per.values(), key=lambda x: -x["requests"])[:_as_int(top, 20, 1, 100)]
+    elif gk != "none":
+        gk = "model"
+        for name, v in rt["by_model"].items():
+            groups.append({
+                "group": name, "requests": v["requests"], "ok": v["ok"],
+                "failed": v["requests"] - v["ok"],
+                "success_rate": (round(v["ok"] * 100.0 / v["requests"], 1)
+                                 if v["requests"] else 0.0),
+                "avg_seconds": v["avg_seconds"], "p50": None,
+                "prompt_tokens": v["prompt_tokens"],
+                "completion_tokens": v["completion_tokens"],
+                "cached_tokens": v["cached_tokens"],
+            })
+        groups.sort(key=lambda x: -x["requests"])
+        groups = groups[:_as_int(top, 20, 1, 100)]
+
+    hints = []
+    if not rt["requests"]:
+        hints.append(f"{wlabel} 内 rollup 里没有请求：确认请求确实打到了这个网关")
+    if rt["requests"] and rt["success_rate"] < 90:
+        hints.append(f"成功率 {rt['success_rate']}%：长窗口用 "
+                     f"/admin/diag/errors?window={wlabel}（它仍走原始行，可能被截断）"
+                     f"或先看 ?window=1h")
+    if rt["stream_over_budget"]:
+        hints.append(f"有 {rt['stream_over_budget']} 条流撞了总预算被截断"
+                     f"（UPSTREAM_DEADLINE={UPSTREAM_DEADLINE}s）")
+    hints.append("这组数字来自分钟级 rollup：分位数是固定桶直方图的上界（±1 分钟边界），"
+                 "by_path / by_kind 在 rollup 里没有维度；要看每一条就用 window<=1h")
+
+    return {
+        "ok": True, "window": wlabel, "since": int(since), "until": int(until),
+        "since_at": _fmt(since), "until_at": _fmt(until),
+        "filters": {"model": model or None, "path": None, "scope": scope},
+        "stats_source": "rollup",
+        "approx": {"percentiles": "histogram", "bucket_edges": list(ROLLUP_EDGES),
+                   "minutes": ROLLUP.stats().get("minutes"), "keep_minutes": ROLLUP_KEEP_MIN},
+        "totals": totals, "tokens": tokens,
+        "by_status": rt["by_status"], "by_path": {}, "by_kind": {},
+        "group": gk, "by_group": groups,
+        "timeline": ROLLUP.timeline(since, until, buckets),
+        "slowest": [],
+        "log": {"file": REQ_FILE, "scanned": None, "cut": False,
+                "cached": None, "cache_ttl": DIAG_CACHE_TTL,
+                "scan_lines": DIAG_SCAN_LINES},
+        "hints": hints,
+        "next": [
+            {"call": f"GET /admin/diag/stats?window={wlabel}&group=model",
+             "why": "换维度看谁在拖后腿（长窗口支持 model / hour / none）"},
+            {"call": "GET /admin/diag/stats?window=1h",
+             "why": "短窗口走原始行：有 by_path / by_kind 和每一条的明细"},
+        ],
+    }
+
+
 def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path="",
                scope="v1"):
     """按时间窗口统计：请求量、成功率、延迟分位、token、缓存率、分组、时间线。"""
     secs, wlabel = _parse_window(window, "1h")
+    gk_req = str(group or "model").lower()
+    # 长窗口走分钟级 rollup：原始行 tail 有行数上限，线上 24h 早就命中
+    # DIAG_SCAN_LINES，`window=24h` 的数字一直停在 2 万行那一刻。
+    # 能走 rollup 的前提：没有 path 过滤（rollup 没这个维度）、
+    # scope 是默认的 v1（rollup 只收 /v1/*）、分组维度 rollup 支持。
+    if ((secs is not None and secs >= ROLLUP_MIN_WINDOW) and not path
+            and str(scope or "v1") != "all"
+            and gk_req in ("model", "hour", "none", "")
+            and ROLLUP is not None):
+        # 这里不算原始行：正是不想为了一个 24h 的数字去 tail 两万行。
+        # window=all 不走这条路：它的语义是「原始日志里最早那条至今」，
+        # rollup 只覆盖它自己记下的那些分钟，用它会看不见更早的历史。
+        _until = time.time()
+        _since = _until - float(secs)
+        if ROLLUP.covers(_since, _until):
+            return _diag_stats_rollup(wlabel, _since, _until, buckets, top, model,
+                                      gk_req, "v1")
     src = diag_records()
     rows, since, until = _diag_window_rows(src["rows"], secs)
     rows, scope_used = _diag_scope(rows, scope)
@@ -4191,6 +4655,7 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
         "ok": True, "window": wlabel, "since": int(since), "until": int(until),
         "since_at": _fmt(since), "until_at": _fmt(until),
         "filters": {"model": model or None, "path": path or None, "scope": scope_used},
+        "stats_source": "raw",
         "totals": totals, "tokens": tokens,
         "by_status": _diag_count(rows, lambda r: str(r.get("status") or "-")),
         "by_path": _diag_count(rows, lambda r: r.get("path") or "-"),
@@ -4630,6 +5095,7 @@ def diag_overview():
             "model_limits": dict(MODEL_LIMITS),
         },
         "resources": {"fd": fd, "persist": ps2},
+        "rollup": ROLLUP.stats() if ROLLUP is not None else None,
         "conn_pool": CONNS.stats(),
         "next": [p["call"] for p in problems if p.get("call")] or [
             "GET /admin/diag/stats?window=1h",
@@ -4921,6 +5387,12 @@ def connect_md(base=""):
     A("`stream_no_usage`（上游流里没 usage 帧）/ `stream_cut_before_usage`（流在 usage 帧之前被掐掉）")
     A("/ `agg_no_usage`（本地拼回非流式时上游没给）/ `body_no_usage`（响应体里本来就没有）")
     A("/ `not_applicable`（`/v1/models` 这类本来就没有 usage 的端点）。")
+    A("")
+    A("`stats_source` 说明这组数字从哪来：")
+    A("- `raw` = 回读最近 `DIAG_SCAN_LINES` 行原始日志（精确，但忙起来 24h 会被截断，看 `log.cut`）")
+    A("- `rollup` = 分钟级汇总（长窗口用；分位数是固定桶直方图的上界，见 `approx.bucket_edges`）")
+    A("长窗口只支持 `group=model|hour|none`；`window=all`、`path=`、`scope=all`、`group=key|path|status|no_usage`")
+    A("这几种固定走原始行。")
     A("")
     A("### `/admin/diag/errors` —— 报错调试")
     A("")
@@ -6547,7 +7019,9 @@ def main():
             f"{' · 认证已配' if _pc.get('auth') else ''}")
     log(f"AI 诊断面：常开  /admin/diag "
         f"（总览 / stats / errors / request / bad-bodies / selftest / help，"
-        f"只读，统计回看最近 {DIAG_SCAN_LINES} 行请求日志）")
+        f"只读，短窗口回看最近 {DIAG_SCAN_LINES} 行请求日志，"
+        f"长窗口读分钟级 rollup：{ROLLUP.stats()['file']}"
+        f"（{ROLLUP.stats()['minutes']} 分钟））")
     log(f"连接说明：GET http://{HOST}:{PORT}/ai.md "
         f"（Markdown，带密钥和全部接口，实时生成 · 换地址设 PUBLIC_BASE）")
     start_health_loop(POOL)

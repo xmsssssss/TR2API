@@ -44,9 +44,9 @@ def start(args, env=None):
     e.update(env or {})
     e["NO_PROXY"] = "127.0.0.1,localhost"
     e["PYTHONIOENCODING"] = "utf-8"
-    p = subprocess.Popen([PY] + args, env=e, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                         errors="replace")
+    lf = open(os.path.join(TMP, "sub_%d.log" % len(PROCS)), "wb")
+    p = subprocess.Popen([PY] + args, env=e, stdout=lf, stderr=subprocess.STDOUT)
+    p._lf = lf
     PROCS.append(p)
     return p
 

@@ -163,8 +163,9 @@ def start(args, env=None):
     e = dict(os.environ)
     e.update(env or {})
     e["NO_PROXY"] = "127.0.0.1,localhost"
-    p = subprocess.Popen([PY] + args, env=e, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
+    lf = open(os.path.join(TMP, "sub_%d.log" % len(PROCS)), "wb")
+    p = subprocess.Popen([PY] + args, env=e, stdout=lf, stderr=subprocess.STDOUT)
+    p._lf = lf
     PROCS.append(p)
     return p
 

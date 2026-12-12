@@ -51,6 +51,8 @@ gateway/test_diag.py
 gateway/test_proxy.py
 gateway/test_stream_finish.py
 gateway/test_budget.py
+gateway/test_rollup.py
+gateway/stats-rollup.jsonl
 gateway/start_gateway.cmd
 gateway/README.md
 _start_gw.bat

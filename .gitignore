@@ -50,6 +50,7 @@
 !/gateway/test_import_sheet.py
 !/gateway/test_ops.py
 !/gateway/test_budget.py
+!/gateway/test_rollup.py
 
 # --- 注册机 UI ---
 !/webui/

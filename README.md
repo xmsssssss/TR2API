@@ -1404,7 +1404,8 @@ $ curl -s "http://127.0.0.1:8090/admin/diag/request?rid=r6f3a1b2c9d4e" -H "Autho
 ### 统计口径
 
 - **默认 `scope=v1`，只统计 `/v1/*`**。管理面的失败（`/admin/*` 的 401、`/admin/diag` 自己被拒）也落在同一份 `requests.jsonl` 里，混进成功率会让人以为对外接口挂了 —— 那些是鉴权失败，不是流量失败。`scope=all` 才全看。
-- 大窗口靠**回读日志尾部**（`DIAG_SCAN_LINES`，默认 20000 行），不把 `requests.jsonl` 整个吃进内存；解析结果按 `size+mtime` 缓存 `DIAG_CACHE_TTL` 秒，AI 连点几次不会把磁盘扫穿。响应里的 `log.cut=true` 表示「更早的数据没算进去」。
+- 短窗口（`5m` / `15m` / `1h`）靠**回读日志尾部**（`DIAG_SCAN_LINES`，默认 20000 行），不把 `requests.jsonl` 整个吃进内存；解析结果按 `size+mtime` 缓存 `DIAG_CACHE_TTL` 秒，AI 连点几次不会把磁盘扫穿。响应里的 `log.cut=true` 表示「更早的数据没算进去」。
+- **长窗口（≥ `ROLLUP_MIN_WINDOW`，默认 1h）改读分钟级 rollup**，见下一节 —— 因为 20000 行的上限在真实流量下连 24h 都盖不住。
 
 ```json
 {"totals":{"requests":9,"ok":2,"failed":7,"success_rate":22.2,
@@ -1417,6 +1418,44 @@ $ curl -s "http://127.0.0.1:8090/admin/diag/request?rid=r6f3a1b2c9d4e" -H "Autho
 ```
 
 **常开，没有开关。** 关掉它的唯一结果是「出问题时没人查得到」，而那正是最需要它的时候。回归测试 `gateway/test_diag.py`（25 项）。
+
+### 长窗口统计：分钟级 rollup（为什么 24h 以前永久不准）
+
+线上实测：`GET /admin/diag/stats?window=24h` 永远返回
+
+```
+"requests": 20000, "log": {"cut": true, "scan_lines": 20000}
+```
+
+不是没数据，是**统计只看最近 2 万行**。24h 早就超过这个量，于是那个数字停在「扫描到的 2 万行」上，`p95` / 成功率全是那一段的切片 —— 越忙越不准，而且看不出不准。
+
+现在多一份 `gateway/stats-rollup.jsonl`：**每一分钟一行**
+
+```json
+{"m":1797062700,"n":2,"ok":1,"fail":1,"stream":2,"cut":0,"budget":0,"padded":0,
+ "no_usage":0,"sum":20.5,"mx":20.0,"tok":[200,20,220,0],
+ "lat":[...直方图...],"ttft":[...],"ttft_n":1,"st":{"200":1,"500":1},
+ "nu":{},"models":{"deepseek/...":{"n":2,"ok":1,...}}}
+```
+
+- **写**：请求线程只做几次 dict 自增，落盘由请求日志那条后台线程顺带做（每分钟一次），不额外占线程；
+- **读**：`diag_stats` 在长窗口下直接读它，不再 tail 原始日志；
+- **分位数**：固定桶直方图（`0.1 0.25 0.5 1 2 3 5 8 13 20 30 45 60 90 120 180 300 600 1200 3600` 秒），返回的是**桶的上界**。诊断够用（「p95 落在 3~5s」这种结论不会错），但它不是精确值 —— 响应里 `stats_source: "rollup"` + `approx.bucket_edges` 就是这个意思；
+- **容量**：一天 1440 行、几 MB；默认留 7 天（`ROLLUP_KEEP_MIN`），启动时读文件尾部 2MB 回内存。
+
+几个必须知道的行为：
+
+| 情况 | 行为 |
+|---|---|
+| 窗口起点早于 rollup 里最早的那一分钟 | **回退原始行**（`stats_source: "raw"`）。刚上线的头一天，24h 还是会走原始行并显示 `cut: true` —— rollup 只有它自己记下的那些分钟，不 backfill 历史 |
+| `window=all` | 固定走原始行。它的语义是「日志里最早那条至今」，用 rollup 会看不见更早的历史 |
+| `path=` 过滤 | 固定走原始行（rollup 没有 path 维度） |
+| `group=` | 长窗口只支持 `model` / `hour` / `none`；`key` / `path` / `status` / `no_usage` 走原始行 |
+| `scope=all` | 固定走原始行（rollup 只收 `/v1/*`） |
+
+调参：`ROLLUP_MIN_WINDOW`（多少秒以上的窗口走 rollup，默认 3600）、`ROLLUP_KEEP_MIN`（留多少分钟，默认 10080 = 7 天）、`ROLLUP_FILE`（换路径）。状态看 `/admin/diag` 的 `rollup` 字段（`minutes` / `written` / `earliest` / `keep_minutes`）。
+
+回归测试 `gateway/test_rollup.py`（含端到端：注入 60 分钟历史 → 40m 窗口必须走 rollup 且数字对得上）。
 
 ### 连接说明：`GET /ai.md`
 
