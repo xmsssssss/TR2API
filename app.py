@@ -230,6 +230,10 @@ def main():
         print("\n[*] 已停止", flush=True)
     finally:
         try:
+            gw.POOL.flush_state()
+        except Exception:
+            pass
+        try:
             gw.REQLOG.stop()
         except Exception:
             pass

@@ -21,6 +21,7 @@ TokenRouter 号池网关 —— 对外 OpenAI 兼容协议
 """
 import base64
 import collections
+import email.utils
 import errno
 import http.client
 import json
@@ -307,7 +308,8 @@ def _load_tokens():
             if x:
                 out.append({"token": x, "note": "env", "created_at": _now_str(),
                             "uses": 0, "last_used": None, "cache_ratio": None})
-    TOKENS = out
+    with _tok_lock:
+        TOKENS = out
     return TOKENS
 
 
@@ -2472,6 +2474,29 @@ def prepare_request_body(body, path):
     if not isinstance(parsed, dict):
         return body, parsed, [], None
     notes = []
+    if _is_resp_path(path) and "prompt_cache_key" in parsed:
+        parsed.pop("prompt_cache_key", None)
+        notes.append("移除上游不支持的 prompt_cache_key")
+    # 钳制 max_tokens / max_completion_tokens 到上游允许范围，避免 400 invalid_parameter
+    is_stream_req = bool(parsed.get("stream"))
+    tok_cap = MAX_OUTPUT_TOKENS_LIMIT
+    if not is_stream_req and not NONSTREAM_VIA_STREAM:
+        tok_cap = min(tok_cap, MAX_NONSTREAM_OUTPUT_TOKENS)
+    for tk in ("max_tokens", "max_completion_tokens"):
+        if tk not in parsed or parsed[tk] is None:
+            continue
+        v = parsed[tk]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            parsed.pop(tk, None)
+            notes.append(f"移除非法 {tk}={v!r}")
+            continue
+        iv = int(v)
+        if iv < 1:
+            parsed[tk] = 1
+            notes.append(f"钳制 {tk} {v}→1")
+        elif tok_cap > 0 and iv > tok_cap:
+            parsed[tk] = tok_cap
+            notes.append(f"钳制 {tk} {v}→{tok_cap}")
     if EFFORT_FIX:
         notes += _fix_efforts(parsed, path)
     if SHAPE_FIX:
@@ -2564,6 +2589,56 @@ def load_policy():
     _policy = {"free_only": bool(fo), "pattern": pats or ["free"],
                "cache_ratio": cr, "cache_mode": "scale"}
     return _policy
+
+
+def _clamp_nonstream_tokens(body):
+    """退回真实非流式请求前，把 max_tokens/max_completion_tokens 钳制到 65536 以内。"""
+    if not body or MAX_NONSTREAM_OUTPUT_TOKENS <= 0:
+        return body
+    try:
+        j = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body
+    if not isinstance(j, dict):
+        return body
+    changed = False
+    for tk in ("max_tokens", "max_completion_tokens"):
+        v = j.get(tk)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > MAX_NONSTREAM_OUTPUT_TOKENS:
+            j[tk] = MAX_NONSTREAM_OUTPUT_TOKENS
+            changed = True
+    return json.dumps(j, ensure_ascii=False).encode("utf-8") if changed else body
+
+
+# /v1/models 响应缓存：减少对号池的无效占用，并在全池冷却时兜底返回最近一次成功列表
+_MODELS_RESP_LOCK = threading.Lock()
+_MODELS_RESP_CACHE = {}   # cache_key -> (ts, status, headers, raw)
+
+
+def _models_cache_key(path):
+    return (path.rstrip("/"), bool(_policy.get("free_only")), tuple(_policy.get("pattern") or ()))
+
+
+def _get_cached_models(path, allow_stale=False):
+    if MODELS_CACHE_TTL <= 0 and not allow_stale:
+        return None
+    ck = _models_cache_key(path)
+    with _MODELS_RESP_LOCK:
+        item = _MODELS_RESP_CACHE.get(ck)
+    if not item:
+        return None
+    ts, status, hdrs, raw = item
+    if allow_stale or (MODELS_CACHE_TTL > 0 and time.time() - ts < MODELS_CACHE_TTL):
+        return status, hdrs, raw
+    return None
+
+
+def _put_cached_models(path, status, hdrs, raw):
+    if status != 200 or not raw:
+        return
+    ck = _models_cache_key(path)
+    with _MODELS_RESP_LOCK:
+        _MODELS_RESP_CACHE[ck] = (time.time(), status, hdrs, raw)
 
 
 def policy():
@@ -2662,6 +2737,8 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
             log(f"[!] 清理策略临时文件失败（不影响这次写入）：{type(e).__name__}: {e}")
         d = os.path.dirname(POLICY_FILE) or "."
         raise PolicyWriteError(f"{type(e).__name__}: {e}；{_perm_hint(d)}", dict(_policy))
+    with _MODELS_RESP_LOCK:
+        _MODELS_RESP_CACHE.clear()
     return load_policy()
 
 
@@ -2905,6 +2982,8 @@ def set_proxy(raw, persist=True):
         dropped = CONNS.clear()
     except Exception:
         pass
+    with _MODELS_RESP_LOCK:
+        _MODELS_RESP_CACHE.clear()
     ok, err = (True, "")
     if persist:
         ok, err = _save_proxy_file(raw)
@@ -3405,6 +3484,70 @@ HEALTH_WARMUP = int(os.environ.get("HEALTH_WARMUP", "60"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 
 
+# 429 / 账号失效 / 余额不足：独立分类与配置
+KEY_BALANCE_MARKERS = (
+    "insufficient balance", "insufficient_balance",
+    "insufficient_user_quota", "insufficient quota",
+    "quota exceeded", "credit balance", "balance is insufficient",
+    "余额不足", "额度不足", "额度已用尽",
+)
+KEY_DISABLED_MARKERS = (
+    "account is disabled", "account_disabled", "account disabled",
+    "this account has been disabled", "user is disabled", "account suspended",
+    "账号已被禁用", "账户已被禁用", "账号已停用", "账户已停用", "账号被封",
+)
+# 欠费/余额不足冷却时长（默认沿用 COOLDOWN=24h）
+BALANCE_COOLDOWN = int(os.environ.get("BALANCE_COOLDOWN", str(COOLDOWN)))
+# 429 Retry-After 响应头解析上下限（秒）
+RETRY_AFTER_MAX = int(os.environ.get("RETRY_AFTER_MAX", "600"))
+# 上游临时 5xx（502/503/504，例如 bad_response_status_code）短退避重试
+UPSTREAM_5XX_RETRY = int(os.environ.get("UPSTREAM_5XX_RETRY", "2"))
+UPSTREAM_5XX_BACKOFF = float(os.environ.get("UPSTREAM_5XX_BACKOFF", "0.4"))
+# /v1/models 缓存秒数（0=关闭）；全池冷却时也允许兜底返回过期缓存
+MODELS_CACHE_TTL = int(os.environ.get("MODELS_CACHE_TTL", "300"))
+# 流式等响应头超时前发送 SSE 注释心跳（防止反代 30~60s 无字节断连，0=关闭）
+# 注意：SSE 注释 `: keepalive\n\n` 不会影响模型输出，也不伪造有效 token 的 TTFT
+SSE_KEEPALIVE_INTERVAL = float(os.environ.get("SSE_KEEPALIVE_INTERVAL", "15"))
+# pool_state.json 异步防抖落盘间隔（秒），0=同步立即写
+STATE_SAVE_DEBOUNCE = float(os.environ.get("STATE_SAVE_DEBOUNCE", "1.0"))
+# 非流式生成 max_tokens 上限（upstream 超过 65536 会回 400）
+MAX_NONSTREAM_OUTPUT_TOKENS = int(os.environ.get("MAX_NONSTREAM_OUTPUT_TOKENS", "65536"))
+# 单次响应最大允许的 max_tokens / max_completion_tokens（upstream 硬上限）
+MAX_OUTPUT_TOKENS_LIMIT = int(os.environ.get("MAX_OUTPUT_TOKENS_LIMIT", "393216"))
+
+
+def _is_key_disabled(code, reason):
+    blob = f"{code or ''} {reason or ''}".lower()
+    return any(m in blob for m in KEY_DISABLED_MARKERS)
+
+
+def _is_balance_empty(code, reason):
+    blob = f"{code or ''} {reason or ''}".lower()
+    return any(m in blob for m in KEY_BALANCE_MARKERS)
+
+
+def _parse_retry_after(resp, default=None, cap=None):
+    """解析上游 Retry-After 头（支持秒数和 HTTP-date），返回钳制后的秒数或 default。"""
+    cap = RETRY_AFTER_MAX if cap is None else cap
+    try:
+        raw = (resp.getheader("Retry-After") or "").strip()
+    except Exception:
+        return default
+    if not raw:
+        return default
+    try:
+        secs = float(raw)
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+            secs = dt.timestamp() - time.time()
+        except Exception:
+            return default
+    if secs <= 0:
+        return default
+    return max(1, min(int(cap), int(math.ceil(secs))))
+
+
 def _is_key_dead(code, reason):
     blob = f"{code or ''} {reason or ''}".lower()
     return any(m in blob for m in KEY_DEAD_MARKERS)
@@ -3416,7 +3559,10 @@ def _is_ip_blocked(code, reason):
     这多半是当前出口 IP 不在 key 的白名单里：换一把 key 可能就过了
     （不同 key 的白名单不同），所以也当作「这把不可用，换下一把」，
     但只短冷却 —— 换个代理节点就恢复了。
+    注意：明确是账号被禁用 / 余额不足的不要误判成出口 IP 问题。
     """
+    if _is_key_disabled(code, reason) or _is_balance_empty(code, reason):
+        return False
     blob = f"{code or ''} {reason or ''}".lower()
     return any(m in blob for m in ("forbidden", "ip_not_allowed", "ip not allowed",
                                    "ip_not_in_whitelist"))
@@ -3463,6 +3609,8 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
         else:
             batch = states
         for s in batch:
+            if s.dead and getattr(s, "dead_reason", "") in ("disabled", "balance"):
+                continue
             if s.cooling() and s.cool_until - time.time() > interval:
                 continue
             ok, reason, is_net = probe_key(s)
@@ -3473,11 +3621,16 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
                         s.last_error = ""
                         s.dead = False
                         s.dead_hits = 0
+                        s.dead_reason = ""
                         pool.cond.notify_all()
                     pool._save_state()
                     log(f"key {s.masked} 体检通过，已放回池子")
             elif is_net:
                 log(f"key {s.masked} 体检遇到网络故障（不冷却）：{reason}")
+            elif _is_key_disabled("", reason):
+                pool.mark_dead(s, reason, kind="disabled")
+            elif _is_balance_empty("", reason):
+                pool.cooldown(s, reason, BALANCE_COOLDOWN)
             elif _is_ip_blocked("", reason):
                 # 和转发路径保持一致：403/Forbidden 这类短冷却。
                 # 以前 probe 侧「不冷却」而转发侧「冷却 600s」，于是 probe 刚把 key
@@ -3492,10 +3645,11 @@ def health_loop(pool, interval=HEALTH_INTERVAL, first=True):
         time.sleep(interval)
 
 
-def reload_pool(pool=None):
+def reload_pool(pool=None, keys=None):
     """按 keys.json 重建池子，保留已有 key 的冷却/统计状态。"""
     pool = pool or POOL
-    keys = _load_keys_checked(KEYS_FILE)
+    if keys is None:
+        keys = _load_keys_checked(KEYS_FILE)
     if keys is None:
         return len(pool.states)
     with pool.cond:
@@ -3505,6 +3659,7 @@ def reload_pool(pool=None):
             new.append(old.get(k) or KeyState(k, pool.limit))
         pool.states = new
         pool.cond.notify_all()
+    _MODELS_RESP_CACHE.clear()
     return len(keys)
 
 
@@ -3541,15 +3696,22 @@ def watch_keys(pool, interval=None):
             sig = _keys_signature(KEYS_FILE)
             if not sig or sig == _KEYS_SIG["sig"]:
                 continue
-            _KEYS_SIG["sig"] = sig
             try:
-                n = reload_pool(pool)
+                keys = _load_keys_checked(KEYS_FILE)
             except Exception as e:
                 log(f"[!] 自动重载 keys.json 失败: {e}")
                 continue
-            if n:
-                log(f"[reload] keys.json 有变化，号池已更新为 {n} 把 key"
-                    f"（每 {interval}s 检查一次）")
+            if keys is None:
+                # 读/解析失败时不更新签名，下次轮询会继续重试
+                continue
+            _KEYS_SIG["sig"] = sig
+            try:
+                n = reload_pool(pool, keys=keys)
+            except Exception as e:
+                log(f"[!] 自动重载 keys.json 失败: {e}")
+                continue
+            log(f"[reload] keys.json 有变化，号池已更新为 {n} 把 key"
+                f"（每 {interval}s 检查一次）")
 
     t = threading.Thread(target=_run, daemon=True)
     t.start()
@@ -3581,10 +3743,10 @@ class KeyState:
         self.neterr = 0
         self.last_net_error = ""
         self.last_used = 0.0
-        # 死号：出口 IP 被上游反复 403 的 key。拉黑后不再进可用集，
-        # 想放回来用 POST /admin/cooldown {"key":..., "revive":true}。
+        # 死号：出口 IP 被上游反复 403 或账号被禁用（dead_reason: ip_blocked/disabled/balance）
         self.dead = False
         self.dead_hits = 0
+        self.dead_reason = ""
 
     @property
     def masked(self):
@@ -3603,6 +3765,7 @@ class KeyState:
             "cooling": self.cooling(now),
             "dead": self.dead,
             "dead_hits": self.dead_hits,
+            "dead_reason": self.dead_reason,
             "cooldown_left": max(0, int(self.cool_until - now)),
             "cooldown_count": self.cooldown_count,
             "requests": self.requests,
@@ -3637,6 +3800,9 @@ class Pool:
         # 其中因为「超过 UPSTREAM_DEADLINE 总预算」被收掉的：上游每片都在吐，
         # 但整条流就是不给完，p99 能拖到 1000s 以上。
         self.stream_over_budget = 0
+        self._save_timer = None
+        self._save_lock = threading.Lock()
+        self._save_dirty = False
         self._load_state()
 
     def bump(self, name, n=1):
@@ -3662,13 +3828,21 @@ class Pool:
             s.last_error = rec.get("last_error") or ""
             s.dead = bool(rec.get("dead"))
             s.dead_hits = int(rec.get("dead_hits") or 0)
+            s.dead_reason = rec.get("dead_reason") or ""
+            if s.dead and not s.dead_reason and _is_key_disabled("", s.last_error):
+                s.dead_reason = "disabled"
         dead = sum(1 for s in self.states if s.dead)
         log(f"载入冷却状态：{sum(1 for s in self.states if s.cooling())} 个 key 仍在冷却"
             + (f"，{dead} 个已拉黑" if dead else ""))
 
-    def _save_state(self):
+    def _save_state_now(self):
+        with self._save_lock:
+            self._save_dirty = False
+            self._save_timer = None
+        with self.cond:
+            states = list(self.states)
         d = {"saved_at": int(time.time()), "keys": {}}
-        for s in self.states:
+        for s in states:
             if s.cooldown_count or s.cool_until or s.dead or s.dead_hits:
                 d["keys"][s.key] = {
                     "cool_until": s.cool_until,
@@ -3676,14 +3850,47 @@ class Pool:
                     "last_error": s.last_error,
                     "dead": s.dead,
                     "dead_hits": s.dead_hits,
+                    "dead_reason": s.dead_reason,
                 }
+        tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
             os.replace(tmp, STATE_FILE)
         except Exception as e:
             log("状态落盘失败:", e)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+
+    def _save_state(self, immediate=False):
+        if immediate or STATE_SAVE_DEBOUNCE <= 0:
+            self._save_state_now()
+            return
+        with self._save_lock:
+            self._save_dirty = True
+            if self._save_timer is not None and self._save_timer.is_alive():
+                return
+            t = threading.Timer(STATE_SAVE_DEBOUNCE, self._save_state_now)
+            t.daemon = True
+            self._save_timer = t
+            t.start()
+
+    def flush_state(self):
+        with self._save_lock:
+            t = self._save_timer
+            dirty = self._save_dirty
+            self._save_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        if dirty:
+            self._save_state_now()
 
     # --- 调度
     def acquire(self, timeout=120.0):
@@ -3709,6 +3916,16 @@ class Pool:
                 if not avail:
                     alive = [s for s in self.states if not s.dead]
                     if not alive:
+                        n_dis = sum(1 for s in self.states if s.dead_reason == "disabled")
+                        if n_dis and n_dis == len(self.states):
+                            raise NoKeyAvailable(
+                                f"所有 key 均已被上游禁用（{n_dis} 把，需更换账号）",
+                                retry_after=300)
+                        if n_dis:
+                            raise NoKeyAvailable(
+                                f"所有 key 均不可用（共 {len(self.states)} 把，其中 {n_dis} 把被禁用，"
+                                f"{len(self.states) - n_dis} 把因其他原因拉黑）",
+                                retry_after=300)
                         raise NoKeyAvailable(
                             f"所有 key 都被拉黑（{len(self.states)} 把，出口 IP 被上游拒）："
                             f"换代理节点后 POST /admin/cooldown {{\"all\":true,\"revive\":true}} 放回来",
@@ -3776,6 +3993,21 @@ class Pool:
             s.neterr += 1
             s.last_net_error = reason[:200]
 
+    def mark_dead(self, s, reason, kind="ip_blocked"):
+        """立即拉黑一把 key（如账号已被上游禁用），避免继续回池重试或体检空转。"""
+        with self.cond:
+            changed = (not s.dead) or (s.dead_reason != kind) or (s.last_error != reason)
+            s.dead = True
+            s.dead_reason = kind
+            s.last_error = reason
+            s.errors += 1
+            self.cond.notify_all()
+        if changed:
+            self._save_state()
+            label = "已被上游禁用" if kind == "disabled" else f"已拉黑({kind})"
+            log(f"[!] key {s.masked} {label}（{reason[:80]}）")
+        return changed
+
     def note_reject(self, s, reason):
         """出口 IP 类拒签的累计；够数就拉黑，不再回池空转。"""
         if DEAD_BLACKLIST <= 0:
@@ -3786,18 +4018,20 @@ class Pool:
             if s.dead or hits < DEAD_BLACKLIST:
                 return False
             s.dead = True
+            s.dead_reason = "ip_blocked"
             s.last_error = reason
         log(f"[!] key {s.masked} 被上游连续拒签 {hits} 次（出口 IP 不在白名单），"
             f"已拉黑；换代理后 POST /admin/cooldown {{\"key\":\"{s.masked}\",\"revive\":true}} 放回")
         with self.cond:
             self.cond.notify_all()
-        self._save_state()
+        self._save_state(immediate=True)
         return True
 
     def revive(self, s):
         with s.lock:
             s.dead = False
             s.dead_hits = 0
+            s.dead_reason = ""
             s.cool_until = 0.0
             s.last_error = ""
             s.last_net_error = ""
@@ -3814,6 +4048,8 @@ class Pool:
             "available": sum(1 for s in self.states if not s.dead and not s.cooling(now)),
             "cooling": sum(1 for s in self.states if not s.dead and s.cooling(now)),
             "dead": sum(1 for s in self.states if s.dead),
+            "dead_disabled": sum(1 for s in self.states if s.dead and s.dead_reason == "disabled"),
+            "dead_ip_blocked": sum(1 for s in self.states if s.dead and s.dead_reason != "disabled"),
             "inflight": sum(s.inflight for s in self.states),
             "total_requests": self.total,
             "ok": self.ok,
@@ -4295,9 +4531,13 @@ _KIND_RULES = (
     ("fd",              ("too many open files", "emfile", "errno 24")),
     ("unsupported",     ("unsupported_endpoint", "unsupported endpoint")),
     ("policy",          ("model_not_allowed", "free only")),
-    ("pool",            ("pool exhausted", "号池为空", "均在冷却")),
-    ("quota",           ("insufficient_user_quota", "insufficient quota", "quota",
-                         "balance", "余额")),
+    ("pool",            ("pool exhausted", "号池为空", "均在冷却", "均已被上游禁用", "均不可用")),
+    ("account_disabled", ("account is disabled", "account_disabled", "account disabled",
+                          "account suspended", "user is disabled", "账号已被禁用",
+                          "账户已被禁用", "账号被封")),
+    ("quota",           ("insufficient_user_quota", "insufficient quota",
+                         "insufficient balance", "insufficient_balance",
+                         "quota", "balance", "余额")),
     ("timeout",         ("timed out", "timeout", "超时", "deadline", "time out")),
     # 上游自己 5xx：内部转换/生成失败，跟我们的代码和号池都没关系。
     # 典型就是 /v1/embeddings 打成 500 convert_request_failed —— 以前归 server，
@@ -4331,6 +4571,7 @@ _KIND_HINT = {
     "client_gone":     "下游自己断开了（Ctrl-C / 客户端超时），网关侧无需动作",
     "policy":          "被模型策略挡掉：free_only 只放行 pattern 命中的模型，看 /admin/policy",
     "pool":            "号池没有可用 key：看 /admin/diag/selftest 的 pool / keys_file 两项",
+    "account_disabled": "上游账号已被禁用：换新账号（换代理节点无效）",
     "quota":           "上游账号额度用尽：换 key，或等额度恢复",
     "upstream_auth":   "上游不认这批 key：401=失效，403=出口 IP 不在白名单",
     "timeout":         "上游生成卡住或太慢：看 p99，必要时提高 UPSTREAM_DEADLINE",
@@ -5061,10 +5302,18 @@ def diag_overview():
              "代码侧全在 DATA_DIR 里，不会自己删",
              "GET /admin/diag")
     if pool.get("dead"):
-        prob("info", "keys_blacklisted",
-             f"{pool['dead']} 把 key 因出口 IP 被反复拒签已拉黑（不再进可用集）",
-             "换代理节点后 POST /admin/cooldown {\"all\":true,\"revive\":true} 一次放回",
-             "GET /admin/pool")
+        d_dis = int(pool.get("dead_disabled") or 0)
+        d_ip = int(pool.get("dead_ip_blocked") or 0)
+        if d_dis:
+            prob("info", "keys_disabled",
+                 f"{d_dis} 把 key 已被上游禁用（换代理无效，需替换账号）",
+                 "确认账号恢复后可用 POST /admin/cooldown {\"all\":true,\"revive\":true} 放回",
+                 "GET /admin/pool")
+        if d_ip:
+            prob("info", "keys_blacklisted",
+                 f"{d_ip} 把 key 因出口 IP 被反复拒签已拉黑（不再进可用集）",
+                 "换代理节点后 POST /admin/cooldown {\"all\":true,\"revive\":true} 一次放回",
+                 "GET /admin/pool")
     # 上游副本的准入拒收：网关内部重试消化掉，下游看不到错，所以它在 failures 里
     # 一条都不出现（线上 2 万多次 rate_limited 里绝大多数是这个）。不给它一个位置
     # 的话，只能从 pool_offenders 的 last_error 里一行行猜。
@@ -5123,6 +5372,11 @@ def diag_overview():
             "block_paths": BLOCK_PATHS, "context_precheck": CONTEXT_PRECHECK,
             "dead_blacklist": DEAD_BLACKLIST,
             "model_limits": dict(MODEL_LIMITS),
+            "models_cache_ttl": MODELS_CACHE_TTL,
+            "balance_cooldown": BALANCE_COOLDOWN,
+            "upstream_5xx_retry": UPSTREAM_5XX_RETRY,
+            "sse_keepalive_interval": SSE_KEEPALIVE_INTERVAL,
+            "state_save_debounce": STATE_SAVE_DEBOUNCE,
         },
         "resources": {"fd": fd, "persist": ps2},
         "rollup": ROLLUP.stats() if ROLLUP is not None else None,
@@ -6056,7 +6310,7 @@ class Handler(BaseHTTPRequestHandler):
             n = sum(1 for s in targets if s.dead or s.dead_hits)
             for s in targets:
                 POOL.revive(s)
-            POOL._save_state()
+            POOL._save_state(immediate=True)
             log(f"[pool] 放回 {n} 把被拉黑的 key")
             return self._json(200, {"ok": True, "revived": n,
                                     "applied": [s.masked for s in targets][:50]})
@@ -6066,7 +6320,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 s.cool_until = 0.0
                 s.last_error = ""
-        POOL._save_state()
+        POOL._save_state(immediate=True)
         return self._json(200, {"ok": True, "applied": [s.masked for s in targets], "seconds": secs})
 
     def _admin_reload(self):
@@ -6142,7 +6396,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = "".join(
             f"<tr><td><code>{p['key']}</code></td>"
             f"<td>{p['inflight']}/{p['limit']}</td>"
-            f"<td>{'<span class=bad>已拉黑</span>' if p.get('dead') else ('<span class=bad>冷却 %ds</span>' % p['cooldown_left'] if p['cooling'] else '<span class=ok>可用</span>')}</td>"
+            f"<td>{'<span class=bad>已禁用</span>' if (p.get('dead') and p.get('dead_reason') == 'disabled') else ('<span class=bad>已拉黑</span>' if p.get('dead') else ('<span class=bad>冷却 %ds</span>' % p['cooldown_left'] if p['cooling'] else '<span class=ok>可用</span>'))}</td>"
             f"<td>{p['requests']}</td><td>{p['errors']}</td>"
             f"<td class=dim>{p['last_error'] or '-'}</td></tr>"
             for p in st["pool"])
@@ -6250,21 +6504,34 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                           err=f"context_length_exceeded（预检 ~{est} > {lim}）")
             return self._json(400, ctx, extra={"X-Estimated-Tokens": str(est),
                                                "X-Model-Limit": str(lim)})
+        # /v1/models 命中本地缓存直接回，省号池并发也避免全冷却时刷 429
+        is_models_get = (method == "GET" and path.rstrip("/") == "/v1/models")
+        if is_models_get:
+            cached = _get_cached_models(path, allow_stale=False)
+            if cached is not None:
+                c_status, c_hdrs, c_raw = cached
+                self._send_cached(c_status, c_hdrs, c_raw)
+                POOL.bump("ok")
+                self._log_req(path, model, t0, c_status, True, stream=False,
+                              usage_missing="not_applicable")
+                return
         POOL.bump("total")
         max_try = max(2, len(POOL.states))
         last_err = ""
         last_upstream = None  # (status, headers, body) 所有 key 都不可用时原样回给客户端
-        dead_tries = 0        # 本次请求里撞到「key 失效/出口被拒」的次数
+        dead_tries = 0        # 本次请求里撞到「key 失效/出口被拒/账号禁用」的次数
         rate_tries = 0        # 本次请求里撞到上游 429 的次数
         net_tries = 0         # 本次请求里连不上上游的次数
         timeout_tries = 0     # 本次请求里「上游一直不吐数据」的次数
         hdr_tries = 0         # 本次请求里「连响应头都没等到」的次数
         adm_tries = 0         # 本次请求里「上游副本拒收（准入控制）」的次数
+        srv_tries = 0         # 本次请求里「上游临时 502/503/504」的次数
         deadline = t0 + UPSTREAM_DEADLINE
         # 下游要非流式、但上游非流式会憋到生成完才吐字节 —— 改走流式再本地拼回来。
         # 聚合失败过一次就退回非流式，别在同一条请求上反复折腾。
         kind = agg_kind(path) if (NONSTREAM_VIA_STREAM and not stream_req) else ""
         stream_body, agg_failed, agg_tries = None, False, 0
+        sse_started = False   # 若发过 SSE 注释心跳，下游已收到 200 chunked 头
 
         for attempt in range(max_try):
             left = deadline - time.time()
@@ -6274,8 +6541,20 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             try:
                 st = POOL.acquire(timeout=max(1, min(120, left)))
             except NoKeyAvailable as e:
+                if is_models_get:
+                    stale = _get_cached_models(path, allow_stale=True)
+                    if stale is not None:
+                        c_status, c_hdrs, c_raw = stale
+                        self._send_cached(c_status, c_hdrs, c_raw)
+                        POOL.bump("ok")
+                        self._log_req(path, model, t0, c_status, True, stream=False,
+                                      usage_missing="not_applicable")
+                        return
                 POOL.bump("failed")
                 self._log_req(path, model, t0, 429, False, err=f"pool exhausted: {e}")
+                if sse_started:
+                    self._sse_finish_error(f"pool exhausted: {e}")
+                    return
                 return self._err(429, f"pool exhausted: {e}", "rate_limit_error",
                                  {"Retry-After": str(getattr(e, "retry_after", 60))})
             conn = None
@@ -6286,6 +6565,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     stream_body = to_stream_body(body)[0]
                 if stream_body is not None:
                     send_body, via_stream = stream_body, True
+            elif kind and agg_failed:
+                send_body = _clamp_nonstream_tokens(body)
             phase = "header"        # header = 还没等到响应头；body = 头到了在收正文
             hdr_to = UPSTREAM_TIMEOUT   # 兜底：真出意外时日志里也有个数字
             try:
@@ -6321,7 +6602,49 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                         max(1.0, min(hdr_to, left)))
                     conn = lease.conn
                     conn.request(method, target, body=send_body or None, headers=headers)
-                resp = conn.getresponse()
+                # 等待响应头：对下游流式请求可选发 `: keepalive\n\n` 防反代超时断连
+                resp = None
+                if stream_req and SSE_KEEPALIVE_INTERVAL > 0:
+                    hb_stop = threading.Event()
+                    hb_holder = {"resp": None, "err": None}
+
+                    def _wait_hdr(c=conn):
+                        try:
+                            hb_holder["resp"] = c.getresponse()
+                        except Exception as ex:
+                            hb_holder["err"] = ex
+                        finally:
+                            hb_stop.set()
+
+                    wt = threading.Thread(target=_wait_hdr, daemon=True)
+                    wt.start()
+                    while not hb_stop.wait(SSE_KEEPALIVE_INTERVAL):
+                        if not sse_started:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Transfer-Encoding", "chunked")
+                            self._cors()
+                            self._rid_header()
+                            self.end_headers()
+                            sse_started = True
+                        try:
+                            hb = b": keepalive\n\n"
+                            self.wfile.write(b"%x\r\n" % len(hb) + hb + b"\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            hb_stop.set()
+                            lease.drop()
+                            conn = None
+                            POOL.note_neterr(st, "client disconnected")
+                            self._log_req(path, model, t0, 499, False,
+                                          err="client disconnected", stream=True, key=st.key)
+                            return
+                    if hb_holder["err"] is not None:
+                        raise hb_holder["err"]
+                    resp = hb_holder["resp"]
+                else:
+                    resp = conn.getresponse()
                 phase = "body"
                 # 响应头到了 = 上游「接了这个请求」。非流式请求的体是憋完才发，
                 # 所以这一刻等价于「首字节」；流式请求真正的首字在 _pipe_stream
@@ -6373,16 +6696,37 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         if adm_tries > 1 and ADMISSION_BACKOFF > 0:
                             time.sleep(ADMISSION_BACKOFF)
                         continue
-                    if resp.status == 429:
+                    if _is_key_disabled(code, reason):
+                        # 账号已被上游封禁：立即标记为 disabled 死号，换下一把
+                        dead_tries += 1
+                        POOL.mark_dead(st, reason, kind="disabled")
+                        last_err = reason
+                        last_upstream = (resp.status, resp.getheaders(), raw)
+                        lease.keep(resp)
+                        conn = None
+                        if dead_tries >= DEAD_TRY_LIMIT:
+                            log(f"[!] 本次已 {dead_tries} 把 key 失效/被禁用，"
+                                f"放弃本次请求，保留剩余 key 可用")
+                            break
+                        continue
+                    if _is_balance_empty(code, reason):
+                        should_cool = True
+                        secs = BALANCE_COOLDOWN
+                        if resp.status == 429:
+                            POOL.bump("rate_limited")
+                            rate_tries += 1
+                        else:
+                            dead_tries += 1
+                    elif resp.status == 429:
                         POOL.bump("rate_limited")
                         should_cool = True
                         rate_tries += 1
                         # 上游限流 ≠ 这把 key 废了。以前 429 走默认 COOLDOWN(24h)，
                         # 一次请求就能把 432 把 key 全部冷却一天还落盘。这里改用
-                        # RATE_COOLDOWN 短冷却；只有明确「额度耗尽」才交给 cool_seconds
-                        # 走长冷却（secs 保持 None）。
+                        # Retry-After 或 RATE_COOLDOWN 短冷却；只有明确「额度耗尽」才长冷却。
                         if not self._match_codes(f"{code} {reason}".lower()):
-                            secs = RATE_COOLDOWN
+                            ra = _parse_retry_after(resp)
+                            secs = ra if ra is not None else RATE_COOLDOWN
                     elif _is_key_dead(code, reason):
                         # 上游不认这把 key（Unauthorized / invalid api key…）：
                         # 冷却它、换下一把。直接回 401 的话，号池里只要有一把废 key，
@@ -6416,7 +6760,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                       stream=stream_req, key=st.key)
                         lease.keep(resp)      # 体读完了，连接可以还回池子
                         conn = None
-                        self._pipe_raw(resp, raw)
+                        if sse_started:
+                            self._sse_finish_error(reason)
+                        else:
+                            self._pipe_raw(resp, raw)
                         return
                     POOL.cooldown(st, reason,
                                   cool_seconds(code, reason) if secs is None else secs)
@@ -6433,12 +6780,29 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         break
                     continue  # 换下一个 key
 
+                # 上游临时 5xx（502/503/504，如 bad_response_status_code）：不冷却 key，短退避重试
+                if resp.status in (502, 503, 504) and UPSTREAM_5XX_RETRY > 0 and srv_tries < UPSTREAM_5XX_RETRY:
+                    raw = resp.read()
+                    uperr = err_message(raw) or f"HTTP {resp.status}"
+                    srv_tries += 1
+                    last_err = uperr
+                    last_upstream = (resp.status, resp.getheaders(), raw)
+                    POOL.note_neterr(st, uperr)
+                    lease.keep(resp)
+                    conn = None
+                    log(f"[retry] {path} 上游 {resp.status}（{uperr[:60]}），"
+                        f"短退避重试 {srv_tries}/{UPSTREAM_5XX_RETRY}")
+                    if UPSTREAM_5XX_BACKOFF > 0:
+                        time.sleep(min(UPSTREAM_5XX_BACKOFF * srv_tries, max(0.0, deadline - time.time() - 1.0)))
+                    continue
+
                 # 正常响应：流式 or 一次性
                 if self._is_stream(resp):
                     if stream_req:
                         usage, complete, sfix, s_ttft = self._pipe_stream(
                             resp, path, parsed_body,
-                            deadline=deadline, sock=conn.sock, t0=t0)
+                            deadline=deadline, sock=conn.sock, t0=t0,
+                            headers_sent=sse_started)
                         if complete:
                             lease.keep(resp)
                             conn = None
@@ -6526,7 +6890,15 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 uperr = "" if resp.status < 400 else err_message(raw)
                 if resp.status == 400 and uperr:
                     note_model_limit(model, uperr)
-                self._pipe_raw(resp, raw)
+                if is_models_get and resp.status == 200:
+                    _put_cached_models(path, resp.status, resp.getheaders(), raw)
+                if sse_started:
+                    if resp.status >= 400:
+                        self._sse_finish_error(uperr or f"HTTP {resp.status}")
+                    else:
+                        self._sse_finish_raw(raw)
+                else:
+                    self._pipe_raw(resp, raw)
                 POOL.bump("ok" if resp.status < 400 else "failed")
                 self._log_req(path, model, t0, resp.status, resp.status < 400, usage=usage,
                               stream=stream_req, key=st.key, err=uperr, ttft=ttfb,
@@ -6605,19 +6977,31 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 POOL.release(st)
 
         POOL.bump("failed")
+        if sse_started:
+            err_msg = last_err or (f"upstream rejected {dead_tries} keys" if dead_tries else "upstream error")
+            self._log_req(path, model, t0, 502 if not net_tries and not timeout_tries and not hdr_tries else 504,
+                          False, err=err_msg, stream=stream_req)
+            self._sse_finish_error(err_msg)
+            return
         if last_upstream:
             status, hdrs, raw = last_upstream
             if dead_tries > 0:
-                # 走到这里说明每一把试过的 key 都被上游拒了（失效或出口 IP 不允许）。
+                # 走到这里说明每一把试过的 key 都被上游拒了（失效、禁用、欠费或出口 IP 不允许）。
                 # 这是网关侧的数据/出口问题，不是下游的 gateway token 错了 ——
                 # 用 503 说清楚，免得下游对着 401 反复查自己的密钥。
                 self._log_req(path, model, t0, 503, False,
                               err=f"{dead_tries} keys rejected: {last_err}",
                               stream=stream_req)
-                kind = ("key 可能已失效或过期（看 /health 的 pool_vs_file，"
-                        "必要时 POST /admin/reload 或重新导入带 api_key 的数据）"
-                        if "forbidden" not in (last_err or "").lower() else
-                        "出口 IP 不在 key 白名单（换代理节点，或给 key 加 allow_ips）")
+                le = (last_err or "").lower()
+                if _is_key_disabled("", le):
+                    kind = "上游账号已被禁用（换代理无效，需更换账号）"
+                elif _is_balance_empty("", le):
+                    kind = "上游账号余额/额度不足（需充值或更换账号）"
+                elif "forbidden" in le or "ip_not_allowed" in le:
+                    kind = "出口 IP 不在 key 白名单（换代理节点，或给 key 加 allow_ips）"
+                else:
+                    kind = ("key 可能已失效或过期（看 /health 的 pool_vs_file，"
+                            "必要时 POST /admin/reload 或重新导入带 api_key 的数据）")
                 return self._err(503,
                                  f"upstream rejected {dead_tries} keys in a row "
                                  f"(last: {last_err}). {kind}",
@@ -6701,7 +7085,28 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         except Exception as e:
             log(f"[!] 下游已断开，写聚合结果失败：{type(e).__name__}: {e}")
 
-    def _pipe_stream(self, resp, path="", req=None, deadline=None, sock=None, t0=None):
+    def _sse_finish_error(self, message, etype="upstream_error"):
+        """SSE 心跳已经发出（200 chunked 头已落线）后再出错，按 SSE error 事件收尾。"""
+        payload = json.dumps({"error": {"message": str(message)[:500], "type": etype}},
+                             ensure_ascii=False).encode("utf-8")
+        frame = b"data: " + payload + b"\n\ndata: [DONE]\n\n"
+        try:
+            self.wfile.write(b"%x\r\n" % len(frame) + frame + b"\r\n0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def _sse_finish_raw(self, raw):
+        """SSE 心跳已发但上游意外返回了非流式 JSON，直接以单个 data 帧 + [DONE] 收尾。"""
+        frame = b"data: " + raw + b"\n\ndata: [DONE]\n\n"
+        try:
+            self.wfile.write(b"%x\r\n" % len(frame) + frame + b"\r\n0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def _pipe_stream(self, resp, path="", req=None, deadline=None, sock=None, t0=None,
+                     headers_sent=False):
         """边转发 SSE 边抠 usage，并把缓存字段补成 OpenAI 格式后再发。
 
         返回 (usage, complete, fix, ttft)。complete=False 表示上游中途断气（下游拿到的是截断内容），
@@ -6728,15 +7133,16 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
           否则下游读到的是「连接被掐」，有的客户端宽容地当 EOF，
           正好落进上面那个「流结束却没有 finish_reason」的判断。
         """
-        self.send_response(resp.status)
-        for k, v in resp.getheaders():
-            if k.lower() in STRIP_HEADERS:
-                continue
-            self.send_header(k, v)
-        self.send_header("Transfer-Encoding", "chunked")
-        self._cors()
-        self._rid_header()
-        self.end_headers()
+        if not headers_sent:
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() in STRIP_HEADERS:
+                    continue
+                self.send_header(k, v)
+            self.send_header("Transfer-Encoding", "chunked")
+            self._cors()
+            self._rid_header()
+            self.end_headers()
         usage, buf = None, b""
         complete, ended = False, False
         over = False            # 是不是被总预算掐掉的（区别于上游自己断气）
@@ -7106,6 +7512,10 @@ def main():
         print("\n[*] 已停止", flush=True)
     finally:
         # 把请求日志队列里剩的写完再退出，别丢最后几条
+        try:
+            POOL.flush_state()
+        except Exception as e:
+            log(f"[!] 退出收尾：号池状态落盘失败：{type(e).__name__}: {e}")
         try:
             REQLOG.stop()
         except Exception as e:

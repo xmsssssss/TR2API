@@ -353,6 +353,7 @@ def gw_env():
             "KEYS_FILE": KEYS, "STATE_FILE": STATE, "POLICY_FILE": POLICY,
             "TOKENS_FILE": TOKENS, "REQ_FILE": REQ,
             "BAD_BODY_FILE": os.path.join(TMP, "bad.jsonl"),
+            "MODELS_CACHE_TTL": "0",
             "PROXY_FILE": PROXY_FILE, "PROXY": "",
             "ADMIN_TOKEN": ADMIN, "KEY_LIMIT": "10", "COOLDOWN": "86400",
             "HEALTH_WARMUP": "999", "NET_TRY_LIMIT": "2", "TIMEOUT_RETRY_LIMIT": "0"}
