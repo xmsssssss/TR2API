@@ -3547,27 +3547,26 @@ KEY_DEAD_MARKERS = ("unauthorized", "invalid api key", "invalid_api_key",
 DEAD_KEY_COOLDOWN = int(os.environ.get("DEAD_KEY_COOLDOWN", str(6 * 3600)))
 # 一次请求里最多连续撞几把失效 key 就放弃，免得整个池子都是废 key 时卡很久。
 DEAD_TRY_LIMIT = int(os.environ.get("DEAD_TRY_LIMIT", "6"))
-# 上游连接超时。上游抖的时候不要挂 10 分钟，宁可早失败。
-UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "120"))
+# 上游连接 / 正文读空闲超时。上游慢的时候不要过早砍断。
+UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "240"))
 # 连续几次「网络层失败」（连不上 / SSL EOF / 超时）就放弃本次请求。
 # 这类故障换 key 也没用（全都走同一个出口），逐把重试只会让客户端干等到超时。
 NET_TRY_LIMIT = int(os.environ.get("NET_TRY_LIMIT", "3"))
-# 单个下游请求的总墙钟预算（秒）。以前没有上限：每把 key 各 120s 读超时，
-# 3 把就是 361s 才回 502 —— 下游早就自己超时了，网关还在挨个空转。
-UPSTREAM_DEADLINE = int(os.environ.get("UPSTREAM_DEADLINE", "240"))
-# 「连响应头都没等到」的单独超时。流式请求上游是立刻回头、再慢慢吐字的，
-# 所以 N 秒还不见响应头 = 这把 key 的通道不通/排队排死，换一把比干等划算得多。
+# 单个下游请求的总墙钟预算（秒）。
+UPSTREAM_DEADLINE = int(os.environ.get("UPSTREAM_DEADLINE", "480"))
+# 「连响应头都没等到」的单独超时。流式请求上游会先做 prefill 再回头，
+# 慢模型首字可能要 30~90s+，默认放宽到 120s 避免反复掐断重发。
 # 非流式上游是憋完才发头，这种情况不用这个超时（见 _proxy 里的 hdr_to）。
-UPSTREAM_HEADER_TIMEOUT = int(os.environ.get("UPSTREAM_HEADER_TIMEOUT", "25"))
+UPSTREAM_HEADER_TIMEOUT = int(os.environ.get("UPSTREAM_HEADER_TIMEOUT", "120"))
 # 但上游的 prefill 是在发响应头之前做的（实测流式请求的 t_head ≈ t_first），
 # 提示词越大等头越久：262KB 体 ≈ 17s，624KB ≈ 49s，1MB ≈ 58s。
 # 所以等头超时按体积加：base + 体积 / BYTES_PER_SEC，否则大请求会被当成「通道不通」。
 UPSTREAM_HEADER_BPS = int(os.environ.get("UPSTREAM_HEADER_BPS", "10000"))
-# 一次请求里最多换几把 key 等响应头。25s × 4 ≈ 100s，还在预算之内。
-HEADER_TRY_LIMIT = int(os.environ.get("HEADER_TRY_LIMIT", "4"))
+# 一次请求里最多换几把 key 等响应头。120s × 3 = 360s，仍在 480s 总预算之内。
+HEADER_TRY_LIMIT = int(os.environ.get("HEADER_TRY_LIMIT", "3"))
 # 读超时最多重试几次（0 = 一次超时直接放弃）。超时的含义是「上游慢/卡住」，
 # 不是这把 key 坏了：换一把 key 重发同一个生成，多半还是超时。
-TIMEOUT_RETRY_LIMIT = int(os.environ.get("TIMEOUT_RETRY_LIMIT", "1"))
+TIMEOUT_RETRY_LIMIT = int(os.environ.get("TIMEOUT_RETRY_LIMIT", "2"))
 # 非流式请求改成「上游走流式 + 本地拼回非流式」。
 # 实测上游非流式是憋完整个回答才吐第一个字节（响应头和 body 同时到），
 # 所以 socket 读超时实际等于「生成长度上限」：超过 120s 的回答必被砍断，

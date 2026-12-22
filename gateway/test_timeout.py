@@ -289,8 +289,10 @@ def main():
     spec.loader.exec_module(m)
     hs = [(n, round(m.header_timeout(n), 1))
           for n in (2000, 262144, 624000, 1036000)]
-    ok = (hs[0][1] <= 30 and 45 <= hs[1][1] <= 60
-          and 80 <= hs[2][1] <= 100 and 120 <= hs[3][1] <= 150)
+    base = m.UPSTREAM_HEADER_TIMEOUT
+    bps = max(1, m.UPSTREAM_HEADER_BPS)
+    ok = (all(abs(v - (base + n / bps)) <= 0.2 for n, v in hs)
+          and hs[0][1] < hs[1][1] < hs[2][1] < hs[3][1])
     print(f"[9] header_timeout by body size: {hs} -> {'OK' if ok else 'FAIL'}")
     if not ok:
         fails.append(f"header_timeout scaling wrong: {hs}")
