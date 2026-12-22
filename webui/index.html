@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>TokenRouter 注册平台</title>
+<title>TokenRouter 控制台</title>
 <style>
   :root{
     --bg:#0b0f16; --panel:#121826; --panel2:#0f1521; --line:#1e2938;
@@ -154,8 +154,8 @@
 <div class="wrap">
   <header>
     <div>
-      <h1><span class="dot"></span>TokenRouter 注册平台</h1>
-      <div class="sub">邮箱注册 · go-captcha 滑动 · cap.js PoW · 自动建 Key · 自动续期</div>
+      <h1><span class="dot"></span>TokenRouter 控制台</h1>
+      <div class="sub">号池网关 · OpenAI 兼容 · 自动续期 · 诊断监控</div>
     </div>
     <div style="text-align:right">
       <div class="sub" id="health">后端：检测中…</div>
@@ -175,15 +175,15 @@
   </div>
 
   <nav class="tabs" id="tabs">
-    <button data-tab="reg" class="on">注册</button>
+    <button data-tab="reg" hidden>注册</button>
     <button data-tab="stats">账号统计<span class="cnt" id="tabStatCnt"></span></button>
     <button data-tab="keys">已生成密钥<span class="cnt" id="tabKeyCnt"></span></button>
-    <button data-tab="api">OpenAI 接口</button>
+    <button data-tab="api" class="on">OpenAI 接口</button>
     <button data-tab="ai">AI 接入</button>
   </nav>
 
-  <!-- ============================================================ 注册 -->
-  <div class="tabpage" id="page-reg">
+  <!-- ============================================================ 注册（已隐藏） -->
+  <div class="tabpage" id="page-reg" hidden>
     <div class="grid">
       <section class="card">
         <h2>注册参数</h2>
@@ -366,7 +366,7 @@
   </div>
 
   <!-- ============================================================ OpenAI 接口 -->
-  <div class="tabpage" id="page-api" hidden>
+  <div class="tabpage" id="page-api">
     <section class="card">
       <div class="flexhead">
         <h2>OpenAI 兼容接口</h2>
@@ -391,6 +391,7 @@
                  placeholder="socks5h://127.0.0.1:1080（留空 = 直连）" />
           <button id="saveProxy" class="mini">保存</button>
           <button id="testProxy" class="ghost mini">连通性测试</button>
+          <button id="clearProxy" class="ghost mini" title="清除代理并切回直连">直连</button>
         </div>
       </div>
       <div class="hint" id="proxyHint">—</div>
@@ -433,6 +434,26 @@
       <div class="hint">这个比例是<b>默认值</b>：没单独设的对外 key 都按它算。
         某条 key 想用自己的比例，去下面「对外 key」表里那一行改。</div>
       <div class="hint" id="policyHint">—</div>
+      <div class="row" style="margin-top:16px;align-items:flex-end;border-top:1px dashed var(--line);padding-top:12px">
+        <div style="flex:2;min-width:220px">
+          <div class="check" style="margin-top:0">
+            <input id="earlyHbEnabled" type="checkbox" />
+            <label for="earlyHbEnabled" style="margin:0;color:var(--txt)">提前发送流式心跳（默认关闭，测试用）</label>
+          </div>
+          <div class="hint" style="margin-top:4px">
+            关闭时保持原行为；开启后流式请求在随机 [最小, 最大] 秒内未收到上游响应时，先发一条无正文心跳事件（下游可能计入首包，本网关仍记录真实首字 ttft）。
+            心跳发出后上游若报错将转为流内 error 事件，可能影响下游自动重试。
+          </div>
+        </div>
+        <div style="max-width:120px">
+          <label for="earlyHbMin">最小延迟 (s)</label>
+          <input id="earlyHbMin" type="number" min="0" max="300" step="0.1" value="0.5" />
+        </div>
+        <div style="max-width:120px">
+          <label for="earlyHbMax">最大延迟 (s)</label>
+          <input id="earlyHbMax" type="number" min="0" max="300" step="0.1" value="2.0" />
+        </div>
+      </div>
     </section>
 
     <section class="card" style="margin-top:16px">
@@ -486,21 +507,27 @@
       </div>
     </section>
 
-    <div class="grid" style="margin-top:16px">
-      <section class="card">
-        <h2>curl 示例</h2>
-        <pre id="curlBox">加载中…</pre>
-        <div class="actions"><button class="ghost mini" onclick="copyText(document.getElementById('curlBox').textContent)">复制</button></div>
-      </section>
-      <section class="card">
-        <h2>Python（openai SDK）</h2>
-        <pre id="pyBox">加载中…</pre>
-        <div class="actions"><button class="ghost mini" onclick="copyText(document.getElementById('pyBox').textContent)">复制</button></div>
-      </section>
-    </div>
-
     <section class="card" style="margin-top:16px">
-      <h2>号池明细</h2>
+      <div class="flexhead">
+        <h2>号池明细</h2>
+        <div class="actions" style="margin:0;align-items:center">
+          <select id="poolState" style="width:auto;padding:5px 9px;font-size:12.5px">
+            <option value="all">全部状态</option>
+            <option value="available">可用</option>
+            <option value="cooling">冷却中</option>
+            <option value="dead">已拉黑/禁用</option>
+            <option value="disabled">仅已禁用</option>
+            <option value="ip_blocked">仅出口被拒</option>
+          </select>
+          <select id="poolSort" style="width:auto;padding:5px 9px;font-size:12.5px">
+            <option value="default">默认顺序</option>
+            <option value="errors">按错误数降序</option>
+            <option value="requests">按请求数降序</option>
+            <option value="cooldown">按冷却剩余降序</option>
+          </select>
+          <input id="poolSearch" type="text" placeholder="搜索 key / 错误" style="width:180px;padding:5px 10px;font-size:12.5px" />
+        </div>
+      </div>
       <div id="poolWrap" class="muted">加载中…</div>
     </section>
   </div>
@@ -554,7 +581,9 @@ const STEP_DEFS = [
 ];
 let taskIds = [], pollTimer = null, currentBatch = null;
 let KEYS_CACHE = [], STATS_CACHE = null, API_CACHE = null, REQ_CACHE = null;
-const PAGER = { acct: { page: 1, size: 10 }, keys: { page: 1, size: 10 }, req: { page: 1, size: 20 } };
+const PAGER = { acct: { page: 1, size: 10 }, keys: { page: 1, size: 10 }, req: { page: 1, size: 20 }, pool: { page: 1, size: 20 } };
+let POOL_SEARCH_TIMER = null;
+let API_REQ_SEQ = 0, API_LOADING = false;
 
 /* ------------------------------------------------------------ 分页 */
 function pageSlice(list, key) {
@@ -591,6 +620,7 @@ function setPage(key, page) {
   if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
   else if (key === "keys") renderKeys();
   else if (key === "req") { if (REQ_CACHE) { renderReqs(REQ_CACHE); if (TREND_CACHE) drawTrend(TREND_CACHE); } }
+  else if (key === "pool") loadApi(false);
 }
 function setPageSize(key, size) {
   PAGER[key].size = Math.max(1, parseInt(size, 10) || 10);
@@ -598,6 +628,7 @@ function setPageSize(key, size) {
   if (key === "acct") { if (STATS_CACHE) renderStats(STATS_CACHE); }
   else if (key === "keys") renderKeys();
   else if (key === "req") { if (REQ_CACHE) { renderReqs(REQ_CACHE); if (TREND_CACHE) drawTrend(TREND_CACHE); } }
+  else if (key === "pool") loadApi(false);
 }
 function fmtNum(n) {
   const v = Number(n || 0);
@@ -690,6 +721,7 @@ function kpi(k, v, s, cls) {
 const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi,
                       ai: loadAiDoc };
 function showTab(name) {
+  if (name === "reg") name = "api";
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tabpage").forEach((p) => (p.hidden = p.id !== "page-" + name));
   try { localStorage.setItem("tr.tab", name); } catch (e) {}
@@ -701,7 +733,7 @@ $("#tabs").addEventListener("click", (e) => {
 });
 function activeTab() {
   const b = document.querySelector("#tabs button.on");
-  return b ? b.dataset.tab : "reg";
+  return b ? b.dataset.tab : "api";
 }
 
 /* ------------------------------------------------------------ AI 接入（/ai.md） */
@@ -1272,26 +1304,67 @@ function renderKeys() {
 }
 
 /* ------------------------------------------------------------ OpenAI 接口 */
-async function loadApi() {
+function poolPagerBar(total, page, size, totalPages) {
+  if (total <= size && totalPages <= 1) {
+    return `<div class="pager"><span>共 <b>${total}</b> 条</span></div>`;
+  }
+  const from = (page - 1) * size + 1;
+  const to = Math.min(total, page * size);
+  const btn = (t, pg, dis) =>
+    `<button class="ghost mini"${dis ? " disabled" : ""} onclick="setPage('pool',${pg})">${t}</button>`;
+  return `<div class="pager">
+    <span>共 <b>${total}</b> 条 · 第 ${from}-${to}</span>
+    ${btn("«", 1, page === 1)}${btn("‹", page - 1, page === 1)}
+    <span><b>${page}</b>/${totalPages}</span>
+    ${btn("›", page + 1, page === totalPages)}${btn("»", totalPages, page === totalPages)}
+    <select onchange="setPageSize('pool',this.value)">
+      ${[10, 20, 50, 100].map((x) => `<option value="${x}"${x === size ? " selected" : ""}>${x} / 页</option>`).join("")}
+    </select>
+  </div>`;
+}
+
+async function loadApi(withReqs = true) {
+  const seq = ++API_REQ_SEQ;
+  const p = PAGER.pool;
+  const qs = new URLSearchParams({
+    pool_page: String(p.page),
+    pool_size: String(p.size),
+    pool_state: ($("#poolState") && $("#poolState").value) || "all",
+    pool_sort: ($("#poolSort") && $("#poolSort").value) || "default",
+    pool_q: ($("#poolSearch") && $("#poolSearch").value.trim()) || "",
+  });
+  if (withReqs) loadReqs();
+  API_LOADING = true;
   try {
-    const r = await fetch("/api/openai");
+    const r = await fetch("/api/openai?" + qs.toString());
     const d = await r.json();
+    if (seq !== API_REQ_SEQ) return;
     API_CACHE = d;
     renderApi(d);
   } catch (e) {
+    if (seq !== API_REQ_SEQ) return;
     $("#kpiApi").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  } finally {
+    if (seq === API_REQ_SEQ) API_LOADING = false;
   }
-  loadReqs();
 }
 
 /* ------------------------------------------------------------ 上游代理 */
+let PROXY_DIRTY = false;
+let PROXY_CUR = {};
 function renderProxy(p) {
   const box = $("#proxyInput");
   const hint = $("#proxyHint");
   if (!box || !hint) return;
-  // 输入框里给「可编辑」的形态：带认证的写上占位符，否则留空会把密码抹掉
-  box.value = p.desc && p.desc !== "直连" ? (p.auth ? "" : p.desc) : "";
-  if (p.auth) box.placeholder = p.desc;      // 有密码时 desc 里已经是 ***，不回填
+  PROXY_CUR = p || {};
+  // 用户正在输入或已修改时，不要在 15s 自动轮询里冲掉输入框
+  if (!PROXY_DIRTY && document.activeElement !== box) {
+    // 带认证代理不回填密码，用 placeholder 提示当前地址
+    box.value = p.desc && p.desc !== "直连" ? (p.auth ? "" : p.desc) : "";
+    box.placeholder = p.auth && p.desc
+      ? `当前 ${p.desc}（留空保持不变，点「直连」清除）`
+      : "socks5h://127.0.0.1:1080（留空 = 直连）";
+  }
   const bits = [];
   if (p.kind === "invalid") bits.push(`<span style="color:var(--err)">配置无效：${escapeHtml(p.error || "")}</span>`);
   else if (!p.enabled) bits.push("当前：<b>直连</b>（不经过任何代理）");
@@ -1300,7 +1373,9 @@ function renderProxy(p) {
     if (p.remote_dns) bits.push("域名交给代理解析");
     if (p.auth) bits.push("带认证");
   }
-  bits.push(p.from_env ? "来自环境变量 PROXY（改这里会覆盖它）" : `存于 ${escapeHtml(p.file)}`);
+  if (p.from_env) bits.push("来自环境变量 PROXY（页面改完重启会回到环境变量）");
+  else if (p.env_override_on_restart) bits.push('<span style="color:var(--warn)">环境变量 PROXY 仍存在，重启后会覆盖此处设置</span>');
+  else bits.push(`存于 ${escapeHtml(p.file)}`);
   hint.innerHTML = bits.join(" · ");
 }
 
@@ -1310,31 +1385,47 @@ function renderProxyTest(t) {
   if (t.ok) {
     el.innerHTML = `到上游握手 <b style="color:var(--ok)">成功</b> · ${t.connect_ms}ms · 经 ${escapeHtml(t.proxy)}`;
   } else {
-    el.innerHTML = `<span style="color:var(--err)">到上游握手失败</span> · 经 ${escapeHtml(t.proxy || "?")} · ` +
+    el.innerHTML = `<span style="color:var(--err)">到上游握手失败</span>${t.stage ? ` [${escapeHtml(t.stage)}]` : ""} · 经 ${escapeHtml(t.proxy || "?")} · ` +
       `<code>${escapeHtml((t.error || "").slice(0, 120))}</code>`;
   }
 }
 
-async function saveProxy(withTest) {
+async function saveProxy(opts) {
+  const mode = typeof opts === "object" ? opts : { test: !!opts, test_only: false, clear: false };
   const raw = ($("#proxyInput").value || "").trim();
-  $("#proxyHint").textContent = "保存中…";
+  // 当前是带认证代理且输入框留空：点「保存」不要误清空成直连
+  if (!mode.test_only && !mode.clear && !raw && PROXY_CUR && PROXY_CUR.auth && PROXY_CUR.enabled) {
+    if (!mode.test) {
+      toast("当前为带认证代理，留空未改动；如需切回直连请点「直连」按钮");
+      return;
+    }
+  }
+  const body = mode.test_only
+    ? { proxy: raw, test_only: true }
+    : { proxy: mode.clear ? "" : raw, test: !!mode.test };
+  $("#proxyHint").textContent = mode.test_only ? "测试中（不会改动当前配置）…" : "保存中…";
   try {
     const r = await fetch("/api/gateway/proxy", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ proxy: raw, test: !!withTest }),
+      body: JSON.stringify(body),
     });
     const d = await r.json();
     if (!r.ok || !d.ok) {
       $("#proxyHint").innerHTML = `<span style="color:var(--err)">${escapeHtml(d.error || ("HTTP " + r.status))}</span>`;
       return;
     }
-    renderProxy(d.proxy || {});
-    if (d.warning) toast(d.warning);
-    else toast("代理已切换");
+    if (!mode.test_only) {
+      PROXY_DIRTY = false;
+      renderProxy(d.proxy || {});
+      if (d.warning) toast(d.warning);
+      else toast(mode.clear || !raw ? "已切回直连" : "代理已保存并生效");
+      loadApi(false);
+    } else if (d.test) {
+      toast(d.test.ok ? `代理连通成功 (${d.test.connect_ms}ms)` : "代理连通失败");
+    }
     if (d.test) renderProxyTest(d.test);
-    loadApi();          // 出口换了，模型数和号池信息跟着刷新
   } catch (e) {
-    $("#proxyHint").innerHTML = `<span style="color:var(--err)">保存失败：${escapeHtml(e.message)}</span>`;
+    $("#proxyHint").innerHTML = `<span style="color:var(--err)">${mode.test_only ? "测试" : "保存"}失败：${escapeHtml(e.message)}</span>`;
   }
 }
 
@@ -1361,43 +1452,72 @@ function renderApi(d) {
     kpi("累计请求", d.total_requests ?? 0, `成功 ${d.ok_requests ?? 0}`, "") +
     kpi("限流 / 失败", `${d.rate_limited ?? 0} / ${d.failed ?? 0}`, `冷却 ${d.cooldown_seconds ?? "-"}s`, "");
 
-  const keyHint = tok.enabled ? ((tok.tokens[0] || {}).token || "sk-<你的对外 key>") : "sk-anything";
-  $("#curlBox").textContent =
-`curl ${base}/chat/completions \\
-  -H "Authorization: Bearer ${keyHint}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'`;
-  $("#pyBox").textContent =
-`from openai import OpenAI
-
-client = OpenAI(base_url="${base}", api_key="${keyHint}")
-r = client.chat.completions.create(
-    model="gpt-4o-mini",
-    messages=[{"role": "user", "content": "hi"}],
-)
-print(r.choices[0].message.content)`;
-
   const pool = d.pool || [];
-  const deadN = d.dead_keys || pool.filter((p) => p.dead).length;
-  $("#poolWrap").innerHTML = pool.length
-    ? ((deadN
-        ? `<div class="hint" style="margin:0 0 8px">有 <b>${deadN}</b> 把 key 因出口 IP
-           被上游反复拒签已拉黑（不再进可用集）。换过代理节点后可以放回：
-           <button class="ghost mini" onclick="reviveKeys('')">全部放回</button></div>`
-        : "") +
-       `<table><thead><tr><th>Key</th><th>在飞</th><th>请求</th><th>错误</th><th>状态</th><th>最后错误</th></tr></thead>
-       <tbody>${pool.map((p) => `<tr>
-        <td><code>${escapeHtml(p.key)}</code></td>
-        <td class="muted">${p.inflight}/${p.limit}</td>
-        <td class="muted">${p.requests}</td>
-        <td class="muted">${p.errors}</td>
-        <td>${p.dead ? `<span class="badge err">已拉黑</span>
-             <button class="ghost mini" onclick="reviveKeys('${escapeHtml(p.key)}')">放回</button>`
-                     : p.cooling ? `<span class="badge err">冷却 ${Math.round(p.cooldown_left / 60)}m</span>`
-                       : '<span class="badge ok">可用</span>'}</td>
-        <td class="muted">${escapeHtml(p.last_error || "—")}</td>
-      </tr>`).join("")}</tbody></table>`)
+  const totalKeys = d.pool_total ?? d.keys ?? pool.length;
+  const filteredKeys = d.pool_filtered ?? pool.length;
+  const poolPage = d.pool_page || 1;
+  const poolSize = d.pool_size || PAGER.pool.size;
+  const poolPages = d.pool_pages || 1;
+  const deadN = d.dead_keys || 0;
+  const deadDis = d.dead_disabled || 0;
+  const deadIp = d.dead_ip_blocked || 0;
+  const deadHint = deadN
+    ? `<div class="hint" style="margin:0 0 8px">有 <b>${deadN}</b> 把不可用` +
+      `（${deadDis ? `账号禁用 ${deadDis}` : ""}${deadDis && deadIp ? " · " : ""}${deadIp ? `出口被拒 ${deadIp}` : ""}）。` +
+      `确认恢复或换过代理后可以放回：` +
+      `<button class="ghost mini" onclick="reviveKeys('')">全部放回</button></div>`
+    : "";
+  $("#poolWrap").innerHTML = totalKeys
+    ? (deadHint +
+       (pool.length
+         ? `<table><thead><tr><th>Key</th><th>在飞</th><th>请求</th><th>错误</th><th>状态</th><th>最后错误</th><th>操作</th></tr></thead>
+            <tbody>${pool.map((p) => `<tr>
+             <td><code>${escapeHtml(p.key)}</code></td>
+             <td class="muted">${p.inflight}/${p.limit}</td>
+             <td class="muted">${p.requests}</td>
+             <td class="muted">${p.errors}</td>
+             <td>${p.dead
+               ? `<span class="badge err">${p.dead_reason === "disabled" ? "已禁用" : "已拉黑"}</span>
+                  <button class="ghost mini" onclick="reviveKeys('${escapeHtml(p.key)}')">放回</button>`
+               : p.cooling
+                 ? `<span class="badge warn">冷却 ${Math.round(p.cooldown_left / 60)}m</span>`
+                 : '<span class="badge ok">可用</span>'}</td>
+             <td class="muted">${escapeHtml(p.last_error || "—")}</td>
+             <td style="white-space:nowrap">
+               <button class="ghost mini" onclick="testKey('pool','${escapeHtml(p.key)}',this)">测试</button>
+             </td>
+           </tr>`).join("")}</tbody></table>` +
+           poolPagerBar(filteredKeys, poolPage, poolSize, poolPages)
+         : '<span class="muted">当前筛选条件下没有匹配的 key</span>'))
     : '<span class="muted">号池为空</span>';
+}
+
+async function testKey(kind, key, btn) {
+  const origText = btn ? btn.textContent : "测试";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中…";
+  }
+  try {
+    const r = await fetch("/api/gateway/test-key", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, key }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      const reply = (d.reply || "").trim();
+      toast(`测试成功 (${d.ms ?? 0}ms · ${d.model || "-"})${reply ? "：" + reply.slice(0, 40) : ""}`);
+    } else {
+      toast(`测试失败 (${d.status || "ERR"} · ${d.ms ?? 0}ms)：${(d.error || "未知错误").slice(0, 80)}`);
+    }
+  } catch (e) {
+    toast("测试失败：" + String(e.message || e));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
 }
 
 async function reviveKeys(key) {
@@ -1444,6 +1564,13 @@ function renderPolicy(p) {
   $("#freeOnly").checked = !!p.free_only;
   $("#freePat").value = (p.pattern || []).join(",");
   setRatioInputs(p.cache_ratio === undefined ? 1 : p.cache_ratio, false);
+  if ($("#earlyHbEnabled")) $("#earlyHbEnabled").checked = !!p.early_heartbeat_enabled;
+  if ($("#earlyHbMin") && document.activeElement !== $("#earlyHbMin")) {
+    $("#earlyHbMin").value = p.early_heartbeat_min == null ? "0.5" : String(p.early_heartbeat_min);
+  }
+  if ($("#earlyHbMax") && document.activeElement !== $("#earlyHbMax")) {
+    $("#earlyHbMax").value = p.early_heartbeat_max == null ? "2.0" : String(p.early_heartbeat_max);
+  }
   $("#policyHint").innerHTML = p.free_only
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
@@ -1469,6 +1596,9 @@ async function applyPolicy() {
     free_only: $("#freeOnly").checked,
     pattern: ($("#freePat").value || "").trim() || "free",
     cache_ratio: fmtRatio($("#cacheRatioNum").value),
+    early_heartbeat_enabled: $("#earlyHbEnabled") ? $("#earlyHbEnabled").checked : false,
+    early_heartbeat_min: $("#earlyHbMin") ? Number($("#earlyHbMin").value || 0.5) : 0.5,
+    early_heartbeat_max: $("#earlyHbMax") ? Number($("#earlyHbMax").value || 2.0) : 2.0,
   };
   try {
     const r = await fetch("/api/gateway/policy", {
@@ -1510,6 +1640,7 @@ function renderTokens(tok) {
         <td class="muted">${t.uses || 0}</td>
         <td class="muted">${escapeHtml((t.last_used || "—").replace("T", " ").slice(5, 16))}</td>
         <td style="white-space:nowrap">
+          <button class="ghost mini" onclick="testKey('token','${escapeHtml(t.token)}',this)">测试</button>
           <button class="ghost mini" onclick="copyText('${escapeHtml(t.token)}')">复制</button>
           <button class="ghost mini" onclick="delToken('${escapeHtml(t.token)}')">删除</button>
         </td>
@@ -1573,9 +1704,12 @@ async function clearTokens() {
 }
 
 /* ------------------------------------------------------------ 请求记录 */
+let REQ_LOADING = false;
 async function loadReqs() {
+  if (REQ_LOADING) return;
+  REQ_LOADING = true;
   try {
-    const r = await fetch("/api/gateway/requests?n=300");
+    const r = await fetch("/api/gateway/requests?n=200");
     const d = await r.json();
     if (!d.ok) throw new Error(d.error || "读取失败");
     REQ_CACHE = d;
@@ -1583,6 +1717,8 @@ async function loadReqs() {
     loadTrend();
   } catch (e) {
     $("#kpiReq").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  } finally {
+    REQ_LOADING = false;
   }
 }
 
@@ -1993,7 +2129,13 @@ $("#impFile").addEventListener("change", async (e) => {
 
 $("#refreshStats").addEventListener("click", loadStats);
 $("#refreshKeys").addEventListener("click", loadKeys);
-$("#refreshApi").addEventListener("click", loadApi);
+$("#refreshApi").addEventListener("click", () => loadApi(true));
+$("#poolState").addEventListener("change", () => { PAGER.pool.page = 1; loadApi(false); });
+$("#poolSort").addEventListener("change", () => { PAGER.pool.page = 1; loadApi(false); });
+$("#poolSearch").addEventListener("input", () => {
+  clearTimeout(POOL_SEARCH_TIMER);
+  POOL_SEARCH_TIMER = setTimeout(() => { PAGER.pool.page = 1; loadApi(false); }, 250);
+});
 $("#refreshReq").addEventListener("click", loadReqs);
 $("#trendWin").addEventListener("change", loadTrend);
 $("#trendCv").addEventListener("mousemove", trendHover);
@@ -2008,8 +2150,15 @@ window.addEventListener("resize", () => {
 });
 $("#genToken").addEventListener("click", genToken);
 $("#savePolicy").addEventListener("click", applyPolicy);
-$("#saveProxy").addEventListener("click", () => saveProxy(true));
-$("#testProxy").addEventListener("click", () => saveProxy(false));
+$("#proxyInput").addEventListener("input", () => { PROXY_DIRTY = true; });
+$("#saveProxy").addEventListener("click", () => saveProxy({ test: false, test_only: false, clear: false }));
+$("#testProxy").addEventListener("click", () => saveProxy({ test: true, test_only: true, clear: false }));
+$("#clearProxy").addEventListener("click", () => {
+  if (!confirm("清除上游代理并切回直连？")) return;
+  $("#proxyInput").value = "";
+  PROXY_DIRTY = false;
+  saveProxy({ test: false, test_only: false, clear: true });
+});
 $("#cacheRatio").addEventListener("input", (e) => setRatioInputs(e.target.value));
 $("#cacheRatioNum").addEventListener("input", (e) => setRatioInputs(e.target.value, true));
 $("#cacheRatioNum").addEventListener("change", (e) => setRatioInputs(e.target.value));
@@ -2060,16 +2209,17 @@ $("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent)
   }
   loadAuthStatus();
   setInterval(loadAuthStatus, 60000);
-  let saved = "reg";
-  try { saved = localStorage.getItem("tr.tab") || "reg"; } catch (e) {}
-  if (!document.getElementById("page-" + saved)) saved = "reg";
+  let saved = "api";
+  try { saved = localStorage.getItem("tr.tab") || "api"; } catch (e) {}
+  if (saved === "reg" || !document.getElementById("page-" + saved)) saved = "api";
   showTab(saved);
 
   setInterval(() => {
+    if (document.hidden) return;
     const t = activeTab();
     if (t === "stats") loadStats();
     else if (t === "keys") loadKeys();
-    else if (t === "api") loadApi();
+    else if (t === "api" && !API_LOADING) loadApi(true);
   }, 15000);
 })();
 </script>

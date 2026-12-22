@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -857,7 +858,7 @@ def probe_models(base, force=False):
                                  headers={"Authorization": "Bearer " + tok})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=25) as r:
+        with opener.open(req, timeout=10) as r:
             d = json.loads(r.read().decode("utf-8") or "{}")
         with MODELS_LOCK:
             MODELS_CACHE.update({"at": now, "ok": True,
@@ -870,6 +871,39 @@ def probe_models(base, force=False):
             return dict(MODELS_CACHE)
 
 
+def _filter_pool_rows(rows, state="all", q="", sort_by="default"):
+    """对号池明细做筛选、搜索、排序，避免把几千条全量扔给前端卡死浏览器。"""
+    st = (state or "all").strip().lower()
+    kw = (q or "").strip().lower()
+    out = []
+    for s in rows:
+        is_dead = bool(s.get("dead"))
+        dr = s.get("dead_reason") or ("ip_blocked" if is_dead else "")
+        is_cool = (not is_dead) and bool(s.get("cooling"))
+        if st == "available" and (is_dead or is_cool):
+            continue
+        elif st == "cooling" and not is_cool:
+            continue
+        elif st == "dead" and not is_dead:
+            continue
+        elif st == "disabled" and not (is_dead and dr == "disabled"):
+            continue
+        elif st == "ip_blocked" and not (is_dead and dr != "disabled"):
+            continue
+        if kw:
+            hay = f"{s.get('key') or ''} {s.get('last_error') or ''}".lower()
+            if kw not in hay:
+                continue
+        out.append(s)
+    if sort_by == "errors":
+        out.sort(key=lambda x: (-(x.get("errors") or 0), -(x.get("requests") or 0)))
+    elif sort_by == "requests":
+        out.sort(key=lambda x: (-(x.get("requests") or 0), -(x.get("errors") or 0)))
+    elif sort_by == "cooldown":
+        out.sort(key=lambda x: (-(x.get("cooldown_left") or 0), -(x.get("errors") or 0)))
+    return out
+
+
 def openai_info(handler):
     base = _local_base(handler)
     gw = _gw()
@@ -878,7 +912,33 @@ def openai_info(handler):
     if not gw:
         out.update({"pool_loaded": False})
         return out
+    qs = handler.path.split("?", 1)[1] if "?" in handler.path else ""
+    qparams = urllib.parse.parse_qs(qs)
+    def _qp(name, default=""):
+        return (qparams.get(name) or [default])[0]
+    try:
+        pool_page = max(1, int(_qp("pool_page", "1")))
+    except Exception:
+        pool_page = 1
+    try:
+        pool_size = max(1, min(200, int(_qp("pool_size", "20"))))
+    except Exception:
+        pool_size = 20
+    pool_state = _qp("pool_state", "all")
+    pool_q = _qp("pool_q", "")
+    pool_sort = _qp("pool_sort", "default")
+    inc_pool = _qp("include_pool", "1").lower() not in ("0", "false", "no")
+
     st = gw.POOL.stats()
+    all_rows = st.get("pool") or []
+    filtered = _filter_pool_rows(all_rows, pool_state, pool_q, pool_sort) if inc_pool else []
+    total_filtered = len(filtered)
+    total_pages = max(1, (total_filtered + pool_size - 1) // pool_size)
+    if pool_page > total_pages:
+        pool_page = total_pages
+    start = (pool_page - 1) * pool_size
+    page_rows = filtered[start:start + pool_size] if inc_pool else []
+
     out.update({
         "pool_loaded": True,
         "upstream": gw.UPSTREAM,
@@ -891,18 +951,26 @@ def openai_info(handler):
         "cooldown_seconds": st["cooldown_seconds"],
         "total_requests": st["total_requests"], "ok_requests": st["ok"],
         "rate_limited": st["rate_limited"], "failed": st["failed"],
+        "dead_keys": st.get("dead") or 0,
+        "dead_disabled": st.get("dead_disabled") or 0,
+        "dead_ip_blocked": st.get("dead_ip_blocked") or 0,
+        "pool_total": len(all_rows),
+        "pool_filtered": total_filtered if inc_pool else len(all_rows),
+        "pool_page": pool_page,
+        "pool_size": pool_size,
+        "pool_pages": total_pages,
         "pool": [{"key": s.get("key"), "inflight": s.get("inflight") or 0,
                   "limit": s.get("limit") or 0,
                   "cooling": bool(s.get("cooling")),
-                  "dead": bool(s.get("dead")),          # 出口 IP 被拒签太多，已拉黑
+                  "dead": bool(s.get("dead")),
+                  "dead_reason": s.get("dead_reason") or "",
                   "dead_hits": s.get("dead_hits") or 0,
                   "cooldown_left": s.get("cooldown_left") or 0,
                   "cooldown_count": s.get("cooldown_count") or 0,
                   "requests": s.get("requests") or 0,
                   "errors": s.get("errors") or 0,
                   "last_error": (s.get("last_error") or "")[:160]}
-                 for s in (st.get("pool") or [])],
-        "dead_keys": st.get("dead") or 0,
+                 for s in page_rows],
     })
     out["models"] = probe_models(_loopback_base(handler))
     return out
@@ -1353,6 +1421,18 @@ class Handler(BaseHTTPRequestHandler):
             gw = _gw()
             if not gw:
                 return self._json({"ok": False, "error": "网关未加载"}, 500)
+            if body.get("test_only"):
+                raw = body.get("proxy")
+                if raw is not None and str(raw).strip():
+                    cfg = gw.parse_proxy(str(raw).strip())
+                    if cfg["kind"] == "invalid":
+                        return self._json({"ok": False, "error": cfg["error"],
+                                           "proxy": gw.proxy_public()}, 400)
+                else:
+                    cfg = gw.proxy_cfg()
+                test_res = gw._diag_upstream_probe(timeout=8, cfg=cfg)
+                return self._json({"ok": True, "test_only": True,
+                                   "proxy": gw.proxy_public(), "test": test_res})
             if "proxy" not in body:
                 return self._json({"ok": False,
                                    "error": "缺少 proxy 字段；空字符串表示直连"}, 400)
@@ -1367,6 +1447,141 @@ class Handler(BaseHTTPRequestHandler):
             # 出口换了，模型探测结果也可能变
             MODELS_CACHE.update({"at": 0.0})
             return self._json(info)
+        if path == "/api/gateway/test-key":
+            # 手动测试对外 key 或号池 key：先取一个可用模型，再发 chat/completions（内容 "hi"）
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            kind = (body.get("kind") or "token").strip().lower()  # "token" | "pool"
+            target_key = (body.get("key") or body.get("token") or "").strip()
+            model = (body.get("model") or "").strip()
+            t0 = time.time()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if kind == "pool":
+                # 直接用指定的号池 key 打上游，避免影响其他 key 或误判池子调度
+                hit = None
+                for s in gw.POOL.states:
+                    if target_key and target_key in (s.key, s.masked):
+                        hit = s
+                        break
+                if hit is None:
+                    return self._json({"ok": False, "error": "号池中未找到该 key"}, 404)
+                parsed = urllib.parse.urlsplit(gw.UPSTREAM)
+                host = parsed.hostname
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                prefix = parsed.path.rstrip("/")
+                conn = None
+                try:
+                    if not model:
+                        conn = gw.make_conn(parsed.scheme, host, port, timeout=15)
+                        conn.request("GET", prefix + "/v1/models",
+                                     headers={"Authorization": f"Bearer {hit.key}",
+                                              "Accept": "application/json"})
+                        mr = conn.getresponse()
+                        mraw = mr.read()
+                        conn.close()
+                        conn = None
+                        if mr.status != 200:
+                            msg = gw.err_message(mraw) or f"HTTP {mr.status}"
+                            return self._json({"ok": False, "status": mr.status, "model": "",
+                                               "ms": int((time.time() - t0) * 1000),
+                                               "error": msg})
+                        md = json.loads(mraw.decode("utf-8", "replace") or "{}")
+                        items = [m.get("id") for m in (md.get("data") or [])
+                                 if isinstance(m, dict) and m.get("id")]
+                        pol = gw.policy()
+                        if pol.get("free_only"):
+                            pats = pol.get("pattern") or ["free"]
+                            free_items = [x for x in items if any(p in x.lower() for p in pats)]
+                            model = free_items[0] if free_items else (items[0] if items else "")
+                        else:
+                            model = items[0] if items else ""
+                    if not model:
+                        return self._json({"ok": False, "status": 0, "model": "",
+                                           "ms": int((time.time() - t0) * 1000),
+                                           "error": "未找到可用模型"})
+                    payload = json.dumps({
+                        "model": model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                    }).encode("utf-8")
+                    conn = gw.make_conn(parsed.scheme, host, port, timeout=30)
+                    conn.request("POST", prefix + "/v1/chat/completions", body=payload,
+                                 headers={"Authorization": f"Bearer {hit.key}",
+                                          "Content-Type": "application/json",
+                                          "Accept": "application/json"})
+                    cr = conn.getresponse()
+                    craw = cr.read()
+                    ms = int((time.time() - t0) * 1000)
+                    if cr.status == 200:
+                        cd = json.loads(craw.decode("utf-8", "replace") or "{}")
+                        reply = ""
+                        ch = cd.get("choices") or []
+                        if ch and isinstance(ch[0], dict):
+                            msg = ch[0].get("message") or {}
+                            reply = str(msg.get("content") or msg.get("reasoning_content") or "").strip()[:120]
+                        return self._json({"ok": True, "status": 200, "model": model,
+                                           "ms": ms, "reply": reply})
+                    msg = gw.err_message(craw) or f"HTTP {cr.status}"
+                    return self._json({"ok": False, "status": cr.status, "model": model,
+                                       "ms": ms, "error": msg})
+                except Exception as e:
+                    return self._json({"ok": False, "status": 0, "model": model,
+                                       "ms": int((time.time() - t0) * 1000),
+                                       "error": f"{type(e).__name__}: {e}"})
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            # kind == "token": 走本机回环 /v1/chat/completions，完整验证对外 key + 网关链路
+            base = _loopback_base(self)
+            tok = target_key
+            if not tok and getattr(gw, "TOKENS", None):
+                tok = gw.TOKENS[0].get("token") or ""
+            hdrs = {"Content-Type": "application/json"}
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+            try:
+                if not model:
+                    mr = urllib.request.Request(base + "/v1/models", headers=hdrs)
+                    with opener.open(mr, timeout=15) as r:
+                        md = json.loads(r.read().decode("utf-8", "replace") or "{}")
+                    items = [m.get("id") for m in (md.get("data") or [])
+                             if isinstance(m, dict) and m.get("id")]
+                    model = items[0] if items else ""
+                if not model:
+                    return self._json({"ok": False, "status": 0, "model": "",
+                                       "ms": int((time.time() - t0) * 1000),
+                                       "error": "未获取到可用模型"})
+                payload = json.dumps({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                }).encode("utf-8")
+                req = urllib.request.Request(base + "/v1/chat/completions",
+                                             data=payload, method="POST", headers=hdrs)
+                with opener.open(req, timeout=30) as r:
+                    raw = r.read()
+                    cd = json.loads(raw.decode("utf-8", "replace") or "{}")
+                ms = int((time.time() - t0) * 1000)
+                reply = ""
+                ch = cd.get("choices") or []
+                if ch and isinstance(ch[0], dict):
+                    msg = ch[0].get("message") or {}
+                    reply = str(msg.get("content") or msg.get("reasoning_content") or "").strip()[:120]
+                return self._json({"ok": True, "status": 200, "model": model,
+                                   "ms": ms, "reply": reply})
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                msg = gw.err_message(raw) or f"HTTP {e.code}"
+                return self._json({"ok": False, "status": e.code, "model": model,
+                                   "ms": int((time.time() - t0) * 1000), "error": msg})
+            except Exception as e:
+                return self._json({"ok": False, "status": 0, "model": model,
+                                   "ms": int((time.time() - t0) * 1000),
+                                   "error": f"{type(e).__name__}: {e}"})
         if path == "/api/gateway/revive":
             # 死号放回：出口 IP 换了之后，页面上一键把被拉黑的 key 重新放回池子
             gw = _gw()
@@ -1393,12 +1608,16 @@ class Handler(BaseHTTPRequestHandler):
             if not gw:
                 return self._json({"ok": False, "error": "网关未加载"}, 500)
             fo = body.get("free_only")
+            eh_en = body.get("early_heartbeat_enabled")
             try:
                 # 缓存口径固定「按上游命中缩放」，这里只传默认比例；
                 # 每条对外 key 的比例走 /api/gateway/token 的 ratio 动作。
                 p = gw.save_policy(free_only=(None if fo is None else bool(fo)),
                                    pattern=body.get("pattern"),
-                                   cache_ratio=body.get("cache_ratio"))
+                                   cache_ratio=body.get("cache_ratio"),
+                                   early_heartbeat_enabled=(None if eh_en is None else bool(eh_en)),
+                                   early_heartbeat_min=body.get("early_heartbeat_min"),
+                                   early_heartbeat_max=body.get("early_heartbeat_max"))
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             except gw.PolicyWriteError as e:

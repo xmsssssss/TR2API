@@ -13,7 +13,7 @@
 !gateway/**
 !webui
 !webui/**
-!README.md
+# (README.md 已移除)
 !requirements.txt
 !docker-entrypoint.sh
 

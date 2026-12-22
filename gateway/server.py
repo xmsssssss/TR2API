@@ -2543,6 +2543,24 @@ _policy = {"free_only": True, "pattern": ["free"], "cache_ratio": 1.0,
            "cache_mode": "scale"}
 
 
+def _early_hb_delay():
+    """读取当前策略里的提前心跳配置，返回 (enabled, delay_seconds)。"""
+    p = _policy
+    enabled = bool(p.get("early_heartbeat_enabled", bool(EARLY_HEARTBEAT_ENABLED)))
+    if not enabled:
+        return False, 0.0
+    lo = float(p.get("early_heartbeat_min", EARLY_HEARTBEAT_MIN))
+    hi = float(p.get("early_heartbeat_max", EARLY_HEARTBEAT_MAX))
+    if lo < 0:
+        lo = 0.0
+    if hi < lo:
+        hi = lo
+    if hi <= 0:
+        return False, 0.0
+    import random
+    return True, random.uniform(lo, hi)
+
+
 def load_policy():
     """gateway/policy.json：
     {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1}
@@ -2586,8 +2604,22 @@ def load_policy():
     if legacy in ("rate", "pass"):
         log(f"[!] policy.json 里的 cache_mode={legacy!r} 已废弃：缓存下发口径固定为 "
             f"scale（下游 = round(上游真实命中 × {cr:g})，上游没命中就是 0）")
+    eh_en = d.get("early_heartbeat_enabled")
+    if eh_en is None:
+        eh_en = bool(EARLY_HEARTBEAT_ENABLED)
+    try:
+        eh_min = max(0.0, float(d.get("early_heartbeat_min", EARLY_HEARTBEAT_MIN)))
+    except (TypeError, ValueError):
+        eh_min = max(0.0, EARLY_HEARTBEAT_MIN)
+    try:
+        eh_max = max(eh_min, float(d.get("early_heartbeat_max", EARLY_HEARTBEAT_MAX)))
+    except (TypeError, ValueError):
+        eh_max = max(eh_min, EARLY_HEARTBEAT_MAX)
     _policy = {"free_only": bool(fo), "pattern": pats or ["free"],
-               "cache_ratio": cr, "cache_mode": "scale"}
+               "cache_ratio": cr, "cache_mode": "scale",
+               "early_heartbeat_enabled": bool(eh_en),
+               "early_heartbeat_min": round(eh_min, 2),
+               "early_heartbeat_max": round(eh_max, 2)}
     return _policy
 
 
@@ -2695,7 +2727,8 @@ def policy_storage():
             "note": POLICY_FILE_NOTE, "reason": ""}
 
 
-def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None):
+def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None,
+                early_heartbeat_enabled=None, early_heartbeat_min=None, early_heartbeat_max=None):
     global _policy
     d = dict(_policy)
     if free_only is not None:
@@ -2716,6 +2749,26 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None)
         if cr is None:
             raise ValueError("cache_ratio 必须是 0~1 之间的数字")
         d["cache_ratio"] = cr
+    if early_heartbeat_enabled is not None:
+        d["early_heartbeat_enabled"] = bool(early_heartbeat_enabled)
+    if early_heartbeat_min is not None:
+        try:
+            v = float(early_heartbeat_min)
+        except (TypeError, ValueError):
+            raise ValueError("early_heartbeat_min 必须是 >= 0 的数字")
+        if v < 0 or v > 300:
+            raise ValueError("early_heartbeat_min 必须在 0~300 秒之间")
+        d["early_heartbeat_min"] = round(v, 2)
+    if early_heartbeat_max is not None:
+        try:
+            v = float(early_heartbeat_max)
+        except (TypeError, ValueError):
+            raise ValueError("early_heartbeat_max 必须是 >= 0 的数字")
+        if v < 0 or v > 300:
+            raise ValueError("early_heartbeat_max 必须在 0~300 秒之间")
+        d["early_heartbeat_max"] = round(v, 2)
+    if d.get("early_heartbeat_max", 0) < d.get("early_heartbeat_min", 0):
+        d["early_heartbeat_max"] = d.get("early_heartbeat_min", 0)
     _policy = d                       # 先让本进程按新值走，落盘成不成都不白设
     tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
@@ -2913,8 +2966,8 @@ def _load_proxy_file():
 
 def _save_proxy_file(raw):
     """落盘，返回 (ok, 错误说明)。写不进去只影响「重启后还在」，不挡当前生效。"""
+    tmp = f"{PROXY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        tmp = f"{PROXY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"proxy": raw, "updated_at": _now_str()}, f,
                       ensure_ascii=False, indent=2)
@@ -2922,6 +2975,12 @@ def _save_proxy_file(raw):
         return True, ""
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
 
 
 def proxy_cfg():
@@ -2953,14 +3012,19 @@ def proxy_desc(cfg=None, mask=True):
     return f"{cfg['scheme']}://{auth}{hp}"
 
 
+_PROXY_FROM_ENV = bool(os.environ.get("PROXY", "").strip())
+
+
 def proxy_public():
     """给网页 / 接口看的代理状态：不含密码。"""
     cfg = proxy_cfg()
+    env_raw = os.environ.get("PROXY", "").strip()
     out = {k: cfg.get(k) for k in ("kind", "scheme", "host", "port", "auth",
                                    "remote_dns", "error")}
     out.update({"desc": proxy_desc(cfg), "enabled": cfg["kind"] not in ("direct",),
                 "file": PROXY_FILE, "file_exists": os.path.exists(PROXY_FILE),
-                "from_env": bool(os.environ.get("PROXY", "").strip())})
+                "from_env": bool(env_raw and cfg.get("raw") == env_raw),
+                "env_override_on_restart": bool(env_raw and cfg.get("raw") != env_raw)})
     return out
 
 
@@ -3182,11 +3246,67 @@ class _SocksHTTPSConn(http.client.HTTPSConnection):
             pass
 
 
+class _HTTPSProxyHTTPConn(http.client.HTTPConnection):
+    """经 HTTPS 代理（TLS 到代理）连明文 HTTP 目标（CONNECT 隧道）。"""
+
+    def __init__(self, proxy_host, proxy_port, timeout=600, context=None):
+        super().__init__(proxy_host, proxy_port, timeout=timeout)
+        self._proxy_ctx = context or ssl.create_default_context()
+
+    def connect(self):
+        raw = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
+                self.sock = self._proxy_ctx.wrap_socket(raw, server_hostname=self.host)
+            except Exception:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+                raise
+            self._tunnel()
+        else:
+            self.sock = raw
+
+
+class _HTTPSProxyHTTPSConn(http.client.HTTPSConnection):
+    """经 HTTPS 代理（TLS 到代理）再 CONNECT 隧道 + 二次 TLS 到上游目标。"""
+
+    def __init__(self, proxy_host, proxy_port, timeout=600, context=None):
+        super().__init__(proxy_host, proxy_port, timeout=timeout, context=context)
+        self._proxy_ctx = context or ssl.create_default_context()
+
+    def connect(self):
+        raw = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._proxy_ctx.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            raise
+        if self._tunnel_host:
+            self._tunnel()
+            target_host = self._tunnel_host
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=target_host)
+        else:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
 def make_conn(scheme, host, port, timeout=600, cfg=None):
     """建上游连接。
 
-    留空=直连；http(s) 代理走 CONNECT 隧道；socks5 / socks5h / socks4 / socks4a
-    先握手到目标再把 socket 交给 http.client。
+    留空=直连；http(s) 代理走 CONNECT 隧道（https:// 代理先与代理做 TLS 再发 CONNECT）；
+    socks5 / socks5h / socks4 / socks4a 先握手到目标再把 socket 交给 http.client。
     """
     cfg = proxy_cfg() if cfg is None else cfg
     kind = cfg.get("kind")
@@ -3196,7 +3316,10 @@ def make_conn(scheme, host, port, timeout=600, cfg=None):
     if kind == "invalid":
         raise OSError(f"代理配置无效：{cfg.get('error') or cfg.get('raw') or '?'}")
     if kind == "http":
-        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        if cfg.get("tls"):
+            cls = _HTTPSProxyHTTPSConn if scheme == "https" else _HTTPSProxyHTTPConn
+        else:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         c = cls(cfg["host"], cfg["port"], timeout=timeout)
         hdrs = {}
         if cfg.get("auth"):
@@ -3506,8 +3629,14 @@ UPSTREAM_5XX_BACKOFF = float(os.environ.get("UPSTREAM_5XX_BACKOFF", "0.4"))
 # /v1/models 缓存秒数（0=关闭）；全池冷却时也允许兜底返回过期缓存
 MODELS_CACHE_TTL = int(os.environ.get("MODELS_CACHE_TTL", "300"))
 # 流式等响应头超时前发送 SSE 注释心跳（防止反代 30~60s 无字节断连，0=关闭）
-# 注意：SSE 注释 `: keepalive\n\n` 不会影响模型输出，也不伪造有效 token 的 TTFT
+# 注意：SSE 注释 `: keepalive\n\n` 不会影响模型输出，也不计入有效 token 的 TTFT
 SSE_KEEPALIVE_INTERVAL = float(os.environ.get("SSE_KEEPALIVE_INTERVAL", "15"))
+# 可选：流式请求提前发送无正文 SSE 心跳事件（如空 delta / ping 注释，用于兼容只看首包字节的下游测试）
+# 默认关闭（0）：开启后若在设定窗口内上游未返回，会先回 200 chunked + 心跳；
+# 注意心跳发出后若上游报错，会改成流内 error 事件，可能影响下游自动重试，且本网关仍记录真实首字 ttft。
+EARLY_HEARTBEAT_ENABLED = int(os.environ.get("EARLY_HEARTBEAT_ENABLED", "0"))
+EARLY_HEARTBEAT_MIN = float(os.environ.get("EARLY_HEARTBEAT_MIN", "0.5"))
+EARLY_HEARTBEAT_MAX = float(os.environ.get("EARLY_HEARTBEAT_MAX", "2.0"))
 # pool_state.json 异步防抖落盘间隔（秒），0=同步立即写
 STATE_SAVE_DEBOUNCE = float(os.environ.get("STATE_SAVE_DEBOUNCE", "1.0"))
 # 非流式生成 max_tokens 上限（upstream 超过 65536 会回 400）
@@ -5097,12 +5226,22 @@ def _diag_upstream_probe(timeout=10, cfg=None):
         return {"ok": True, "host": host, "port": port, "scheme": parsed.scheme,
                 "connect_ms": ms, "proxy": pdesc}
     except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        ml = msg.lower()
+        if "407" in ml or "认证失败" in msg or "用户名或密码" in msg:
+            stage = "proxy_auth"
+            hint = f"代理认证失败（{pdesc}）：检查用户名/密码是否正确"
+        elif "连不上代理" in msg or "connection refused" in ml:
+            stage = "proxy_connect"
+            hint = f"连不上代理 {pdesc}：检查代理进程是否运行、地址和端口是否正确"
+        elif pdesc != "直连":
+            stage = "upstream_handshake"
+            hint = f"经 {pdesc} 到上游握手失败：确认代理连通性、DNS 与出口网络"
+        else:
+            stage = "upstream_handshake"
+            hint = "到上游的 TCP/TLS 握手失败：查 PROXY / DNS / 出口网络"
         return {"ok": False, "host": host, "port": port, "scheme": parsed.scheme,
-                "error": f"{type(e).__name__}: {e}", "proxy": pdesc,
-                "hint": (f"经 {pdesc} 到上游握手失败：先确认代理本身活着"
-                         f"（/admin/proxy?test=1），再查 DNS / 出口网络"
-                         if pdesc != "直连" else
-                         "到上游的 TCP/TLS 握手失败：查 PROXY / DNS / 出口网络")}
+                "stage": stage, "error": msg, "proxy": pdesc, "hint": hint}
     finally:
         if conn is not None:
             try:
@@ -5376,6 +5515,9 @@ def diag_overview():
             "balance_cooldown": BALANCE_COOLDOWN,
             "upstream_5xx_retry": UPSTREAM_5XX_RETRY,
             "sse_keepalive_interval": SSE_KEEPALIVE_INTERVAL,
+            "early_heartbeat_enabled": bool(_policy.get("early_heartbeat_enabled", False)),
+            "early_heartbeat_min": _policy.get("early_heartbeat_min", EARLY_HEARTBEAT_MIN),
+            "early_heartbeat_max": _policy.get("early_heartbeat_max", EARLY_HEARTBEAT_MAX),
             "state_save_debounce": STATE_SAVE_DEBOUNCE,
         },
         "resources": {"fd": fd, "persist": ps2},
@@ -6262,10 +6404,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _admin_proxy_post(self, body):
-        """换代理。body: {"proxy": "socks5h://user:pass@host:1080", "test": true}
+        """换代理或仅测试。body: {"proxy": "socks5h://user:pass@host:1080", "test": true, "test_only": false}
 
-        proxy 留空 = 回到直连。配置不合法时什么都不改（400 + 原因），
-        免得一个手滑把整个网关的上游打成不通。
+        proxy 留空 = 回到直连。test_only=true 时仅用传入代理探测，不修改当前生效配置。
+        配置不合法时什么都不改（400 + 原因），免得一个手滑把整个网关的上游打成不通。
         """
         try:
             j = json.loads(body.decode("utf-8", "replace")) if body else {}
@@ -6273,6 +6415,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, f"body 不是 JSON：{e}")
         if not isinstance(j, dict):
             return self._err(400, "body 必须是 JSON 对象")
+        if j.get("test_only"):
+            if "proxy" in j and j.get("proxy") is not None and str(j.get("proxy") or "").strip():
+                raw = str(j.get("proxy") or "").strip()
+                cfg = parse_proxy(raw)
+                if cfg["kind"] == "invalid":
+                    return self._json(400, {"ok": False, "error": cfg["error"], "proxy": proxy_public()})
+            else:
+                # 留空时测当前已生效的代理（包括带认证的代理，不会误清成直连）
+                cfg = proxy_cfg()
+            res = _diag_upstream_probe(timeout=8, cfg=cfg)
+            return self._json(200, {"ok": True, "test_only": True, "proxy": proxy_public(), "test": res})
         if "proxy" not in j:
             return self._err(400, '缺少 proxy 字段；留空字符串表示直连')
         ok, info = set_proxy(str(j.get("proxy") or ""))
@@ -6344,7 +6497,10 @@ class Handler(BaseHTTPRequestHandler):
             p = save_policy(free_only=(None if fo is None else bool(fo)),
                             pattern=d.get("pattern"),
                             cache_ratio=d.get("cache_ratio"),
-                            cache_mode=d.get("cache_mode"))
+                            cache_mode=d.get("cache_mode"),
+                            early_heartbeat_enabled=(None if d.get("early_heartbeat_enabled") is None else bool(d.get("early_heartbeat_enabled"))),
+                            early_heartbeat_min=d.get("early_heartbeat_min"),
+                            early_heartbeat_max=d.get("early_heartbeat_max"))
         except ValueError as e:
             return self._json(400, {"ok": False, "error": str(e)})
         except PolicyWriteError as e:
@@ -6602,9 +6758,14 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                                         max(1.0, min(hdr_to, left)))
                     conn = lease.conn
                     conn.request(method, target, body=send_body or None, headers=headers)
-                # 等待响应头：对下游流式请求可选发 `: keepalive\n\n` 防反代超时断连
+                # 等待响应头：
+                # 1) 若开启提前心跳（early_heartbeat_enabled），先随机等待 [min, max] 秒，
+                #    上游提前返回则取消心跳保留真实 HTTP 状态码；超时未回则发送无正文 SSE 心跳事件。
+                # 2) 后续等待期间仍按 SSE_KEEPALIVE_INTERVAL 发 `: keepalive\n\n` 防反代超时断连。
                 resp = None
-                if stream_req and SSE_KEEPALIVE_INTERVAL > 0:
+                eh_on, eh_wait = _early_hb_delay() if stream_req else (False, 0.0)
+                use_wait_thread = stream_req and (SSE_KEEPALIVE_INTERVAL > 0 or eh_on)
+                if use_wait_thread:
                     hb_stop = threading.Event()
                     hb_holder = {"resp": None, "err": None}
 
@@ -6616,9 +6777,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         finally:
                             hb_stop.set()
 
-                    wt = threading.Thread(target=_wait_hdr, daemon=True)
-                    wt.start()
-                    while not hb_stop.wait(SSE_KEEPALIVE_INTERVAL):
+                    def _send_sse_frame(payload_bytes):
+                        nonlocal sse_started
                         if not sse_started:
                             self.send_response(200)
                             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -6628,10 +6788,27 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             self._rid_header()
                             self.end_headers()
                             sse_started = True
+                        self.wfile.write(b"%x\r\n" % len(payload_bytes) + payload_bytes + b"\r\n")
+                        self.wfile.flush()
+
+                    wt = threading.Thread(target=_wait_hdr, daemon=True)
+                    wt.start()
+                    first_hb_done = not eh_on
+                    next_wait = eh_wait if eh_on else SSE_KEEPALIVE_INTERVAL
+                    while not hb_stop.wait(next_wait):
                         try:
-                            hb = b": keepalive\n\n"
-                            self.wfile.write(b"%x\r\n" % len(hb) + hb + b"\r\n")
-                            self.wfile.flush()
+                            if not first_hb_done:
+                                first_hb_done = True
+                                if _is_resp_path(path):
+                                    hb = b": keepalive\n\n"
+                                else:
+                                    hb = (b'data: {"id":"chatcmpl-hb","object":"chat.completion.chunk",'
+                                          b'"created":' + str(int(time.time())).encode() +
+                                          b',"model":' + json.dumps(model).encode("utf-8") +
+                                          b',"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n')
+                                _send_sse_frame(hb)
+                            else:
+                                _send_sse_frame(b": keepalive\n\n")
                         except OSError:
                             hb_stop.set()
                             lease.drop()
@@ -6640,6 +6817,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             self._log_req(path, model, t0, 499, False,
                                           err="client disconnected", stream=True, key=st.key)
                             return
+                        next_wait = SSE_KEEPALIVE_INTERVAL
+                        if SSE_KEEPALIVE_INTERVAL <= 0:
+                            hb_stop.wait()
+                            break
                     if hb_holder["err"] is not None:
                         raise hb_holder["err"]
                     resp = hb_holder["resp"]
