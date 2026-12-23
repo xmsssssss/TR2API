@@ -941,7 +941,8 @@ def openai_info(handler):
 
     out.update({
         "pool_loaded": True,
-        "upstream": gw.UPSTREAM,
+        "upstream": gw.current_upstream(),
+        "upstreams": gw.upstream_public(),
         "proxy": gw.proxy_public(),
         "tokens": gw.tokens_public(),
         "policy": gw.policy(),
@@ -1447,6 +1448,39 @@ class Handler(BaseHTTPRequestHandler):
             # 出口换了，模型探测结果也可能变
             MODELS_CACHE.update({"at": 0.0})
             return self._json(info)
+        if path == "/api/gateway/upstream":
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            action = str(body.get("action") or "").strip().lower()
+            if action == "test" or body.get("test_only"):
+                ok, info = gw.probe_upstreams(apply_best=bool(body.get("apply", True)))
+                MODELS_CACHE.update({"at": 0.0})
+                return self._json(info, 200 if ok else 409)
+            has_cfg = any(k in body for k in ("urls", "mode", "manual_url", "interval", "probe_model"))
+            if has_cfg:
+                ok, info = gw.save_upstream_config(
+                    urls=body.get("urls") if "urls" in body else None,
+                    mode=body.get("mode") if "mode" in body else None,
+                    manual_url=body.get("manual_url") if "manual_url" in body else None,
+                    interval=body.get("interval") if "interval" in body else None,
+                    probe_model=body.get("probe_model") if "probe_model" in body else None,
+                )
+                if not ok:
+                    return self._json(info, 400)
+                if body.get("test"):
+                    tok, tinfo = gw.probe_upstreams(apply_best=True)
+                    if tok:
+                        info = tinfo
+                    else:
+                        info["test_error"] = tinfo.get("error")
+                MODELS_CACHE.update({"at": 0.0})
+                return self._json(info)
+            if body.get("test"):
+                ok, info = gw.probe_upstreams(apply_best=True)
+                MODELS_CACHE.update({"at": 0.0})
+                return self._json(info, 200 if ok else 409)
+            return self._json({"ok": True, "upstream": gw.upstream_public()})
         if path == "/api/gateway/test-key":
             # 手动测试对外 key 或号池 key：先取一个可用模型，再发 chat/completions（内容 "hi"）
             gw = _gw()
@@ -1466,7 +1500,7 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 if hit is None:
                     return self._json({"ok": False, "error": "号池中未找到该 key"}, 404)
-                parsed = urllib.parse.urlsplit(gw.UPSTREAM)
+                parsed = urllib.parse.urlsplit(gw.current_upstream())
                 host = parsed.hostname
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
                 prefix = parsed.path.rstrip("/")

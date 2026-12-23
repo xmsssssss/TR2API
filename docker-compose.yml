@@ -21,6 +21,10 @@ services:
 
       # 上游代理。留空=直连；接了下面的 mihomo 就写 http://mihomo:7890
       PROXY: "${PROXY:-}"
+      # 多上游 URL 候选（留空默认三个官方入口，定时测速按首字+总时长择优，全失败兜底第一个）
+      UPSTREAM_URLS: "${UPSTREAM_URLS:-}"
+      UPSTREAM_CHECK_INTERVAL: "${UPSTREAM_CHECK_INTERVAL:-300}"
+      UPSTREAM_PROBE_TIMEOUT: "${UPSTREAM_PROBE_TIMEOUT:-25}"
       # key 带 allow_ips 时，出口必须落在白名单里，否则上游 403
       NO_PROXY: "localhost,127.0.0.1,::1"
 

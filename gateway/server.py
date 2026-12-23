@@ -50,6 +50,16 @@ except Exception:
 PORT = int(os.environ.get("PORT", "8800"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 UPSTREAM = os.environ.get("UPSTREAM", "https://api.tokenrouter.com").rstrip("/")
+DEFAULT_UPSTREAMS = [
+    "https://api.tokenrouter.com",
+    "https://api-edge.tokenrouter.com",
+    "https://api.gateway.tokenrouter.com",
+]
+UPSTREAM_URLS_ENV = os.environ.get("UPSTREAM_URLS", "").strip()
+UPSTREAM_FILE = os.environ.get("UPSTREAM_FILE") or os.path.join(GW_DATA, "upstreams.json")
+UPSTREAM_CHECK_INTERVAL = int(os.environ.get("UPSTREAM_CHECK_INTERVAL", "300"))
+UPSTREAM_PROBE_TIMEOUT = int(os.environ.get("UPSTREAM_PROBE_TIMEOUT", "25"))
+UPSTREAM_PROBE_MODEL = os.environ.get("UPSTREAM_PROBE_MODEL", "").strip()
 KEY_LIMIT = int(os.environ.get("KEY_LIMIT", "10"))
 COOLDOWN = int(os.environ.get("COOLDOWN", str(24 * 3600)))
 GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").strip()
@@ -3061,6 +3071,541 @@ def set_proxy(raw, persist=True):
     return True, info
 
 
+# ------------------------------------------------------------------ 多上游 URL 自动择优
+_UPSTREAM_LOCK = threading.RLock()
+_UPSTREAM_PROBE_LOCK = threading.Lock()
+_UPSTREAM_STATE = None
+_UPSTREAM_LOOP_STARTED = False
+
+
+def _normalize_upstream_url(raw):
+    s = str(raw or "").strip().rstrip("/")
+    if not s:
+        return ""
+    p = urllib.parse.urlsplit(s)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    # 去掉末尾重复 /v1，因为网关请求路径本身已带 /v1/*
+    path = p.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-3].rstrip("/")
+    netloc = p.netloc
+    return urllib.parse.urlunsplit((p.scheme, netloc, path, "", "")).rstrip("/")
+
+
+def _normalize_upstream_list(items):
+    out = []
+    seen = set()
+    if isinstance(items, str):
+        items = re.split(r"[\s,;]+", items)
+    for it in (items or []):
+        u = _normalize_upstream_url(it)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _default_upstream_urls():
+    env_urls = _normalize_upstream_list(UPSTREAM_URLS_ENV)
+    if env_urls:
+        return env_urls
+    raw_up_env = os.environ.get("UPSTREAM", "").strip()
+    if raw_up_env:
+        u = _normalize_upstream_url(raw_up_env)
+        if u and u not in DEFAULT_UPSTREAMS:
+            return [u]
+    return list(DEFAULT_UPSTREAMS)
+
+
+def _load_upstream_file():
+    try:
+        with open(UPSTREAM_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_upstream_file(cfg):
+    tmp = f"{UPSTREAM_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(UPSTREAM_FILE) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, UPSTREAM_FILE)
+        return True, ""
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def _init_upstream_state():
+    global _UPSTREAM_STATE, UPSTREAM
+    with _UPSTREAM_LOCK:
+        if _UPSTREAM_STATE is not None:
+            return _UPSTREAM_STATE
+        d = _load_upstream_file()
+        env_urls = _normalize_upstream_list(UPSTREAM_URLS_ENV)
+        env_single = os.environ.get("UPSTREAM", "").strip()
+        if env_urls:
+            urls = env_urls
+            from_env = True
+        elif d.get("urls"):
+            urls = _normalize_upstream_list(d.get("urls")) or _default_upstream_urls()
+            from_env = False
+        else:
+            urls = _default_upstream_urls()
+            from_env = bool(env_single)
+        if not urls:
+            urls = list(DEFAULT_UPSTREAMS)
+        mode = str(d.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "manual"):
+            mode = "auto"
+        try:
+            interval = int(d.get("interval", UPSTREAM_CHECK_INTERVAL))
+        except (TypeError, ValueError):
+            interval = UPSTREAM_CHECK_INTERVAL
+        interval = max(0, min(86400, interval))
+        probe_model = str(d.get("probe_model") or UPSTREAM_PROBE_MODEL or "").strip()
+        manual_url = _normalize_upstream_url(d.get("manual_url") or "")
+        if manual_url and manual_url not in urls:
+            manual_url = urls[0]
+        active = manual_url if (mode == "manual" and manual_url) else urls[0]
+        # 保留上次测速结果（如果有）
+        prev_results = d.get("results") if isinstance(d.get("results"), list) else []
+        _UPSTREAM_STATE = {
+            "urls": urls,
+            "mode": mode,
+            "manual_url": manual_url or urls[0],
+            "active": active,
+            "interval": interval,
+            "probe_model": probe_model,
+            "from_env": from_env,
+            "testing": False,
+            "last_check_ts": float(d.get("last_check_ts") or 0.0),
+            "last_check_at": str(d.get("last_check_at") or ""),
+            "last_reason": str(d.get("last_reason") or "默认第一个"),
+            "results": prev_results,
+        }
+        UPSTREAM = active
+        return _UPSTREAM_STATE
+
+
+def current_upstream():
+    """当前生效的上游 base URL（无尾斜杠、不含 /v1）。"""
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        return st["active"]
+
+
+def _set_active_upstream(url, reason=""):
+    global UPSTREAM
+    changed = False
+    old = ""
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        if url and url != st["active"]:
+            old = st["active"]
+            st["active"] = url
+            UPSTREAM = url
+            changed = True
+        if reason:
+            st["last_reason"] = reason
+    if changed:
+        try:
+            CONNS.clear()
+        except Exception:
+            pass
+        try:
+            with _MODELS_RESP_LOCK:
+                _MODELS_RESP_CACHE.clear()
+        except Exception:
+            pass
+        log(f"[upstream] 切换上游：{old} → {url}" + (f"（{reason}）" if reason else ""))
+    return changed
+
+
+def upstream_public():
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        return {
+            "active": st["active"],
+            "mode": st["mode"],
+            "manual_url": st["manual_url"],
+            "urls": list(st["urls"]),
+            "interval": st["interval"],
+            "probe_model": st["probe_model"],
+            "from_env": bool(st["from_env"]),
+            "testing": bool(st["testing"]),
+            "last_check_ts": st["last_check_ts"],
+            "last_check_at": st["last_check_at"],
+            "last_reason": st["last_reason"],
+            "results": [dict(r) for r in (st.get("results") or [])],
+            "file": UPSTREAM_FILE,
+            "file_exists": os.path.exists(UPSTREAM_FILE),
+        }
+
+
+def _persist_upstream_state():
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        cfg = {
+            "urls": list(st["urls"]),
+            "mode": st["mode"],
+            "manual_url": st["manual_url"],
+            "interval": st["interval"],
+            "probe_model": st["probe_model"],
+            "last_check_ts": st["last_check_ts"],
+            "last_check_at": st["last_check_at"],
+            "last_reason": st["last_reason"],
+            "results": list(st.get("results") or []),
+            "updated_at": _now_str(),
+        }
+    return _save_upstream_file(cfg)
+
+
+def save_upstream_config(urls=None, mode=None, manual_url=None, interval=None,
+                         probe_model=None, persist=True):
+    """更新多上游配置。返回 (ok, info)。"""
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        new_urls = list(st["urls"])
+        new_mode = st["mode"]
+        new_manual = st["manual_url"]
+        new_interval = st["interval"]
+        new_model = st["probe_model"]
+        if urls is not None:
+            parsed = _normalize_upstream_list(urls)
+            if not parsed:
+                return False, {"ok": False, "error": "至少配置一个合法的 http(s):// 上游 URL"}
+            new_urls = parsed
+        if mode is not None:
+            m = str(mode).strip().lower()
+            if m not in ("auto", "manual"):
+                return False, {"ok": False, "error": "mode 必须是 auto 或 manual"}
+            new_mode = m
+        if manual_url is not None and str(manual_url).strip():
+            mu = _normalize_upstream_url(manual_url)
+            if not mu:
+                return False, {"ok": False, "error": "manual_url 不是合法的 http(s):// URL"}
+            if mu not in new_urls:
+                new_urls.append(mu)
+            new_manual = mu
+        if new_manual not in new_urls:
+            new_manual = new_urls[0]
+        if interval is not None:
+            try:
+                iv = int(interval)
+            except (TypeError, ValueError):
+                return False, {"ok": False, "error": "interval 必须是整数（秒，0 表示关闭自动测速）"}
+            new_interval = max(0, min(86400, iv))
+        if probe_model is not None:
+            new_model = str(probe_model).strip()
+
+        st["urls"] = new_urls
+        st["mode"] = new_mode
+        st["manual_url"] = new_manual
+        st["interval"] = new_interval
+        st["probe_model"] = new_model
+        st["from_env"] = False
+        target = new_manual if new_mode == "manual" else (st["active"] if st["active"] in new_urls else new_urls[0])
+        reason = "手动指定" if new_mode == "manual" else ("列表变更，重置为第一个" if target != st["active"] else st["last_reason"])
+
+    _set_active_upstream(target, reason=reason)
+    ok, err = (True, "")
+    if persist:
+        ok, err = _persist_upstream_state()
+    info = {"ok": True, "persisted": ok, "persist_error": err, "upstream": upstream_public()}
+    if not ok:
+        info["warning"] = f"已生效，但写不进 {UPSTREAM_FILE}（{err}）"
+    return True, info
+
+
+def _pick_probe_key():
+    """只借用一把可用 key（不占用并发计数，避免测速卡住池子）。"""
+    try:
+        with POOL.cond:
+            now = time.time()
+            for s in POOL.states:
+                if not s.dead and s.cool_until <= now:
+                    return s.key
+            for s in POOL.states:
+                if not s.dead:
+                    return s.key
+    except Exception:
+        pass
+    return ""
+
+
+def _pick_probe_model_for_url(base_url, key, timeout=10):
+    st = _init_upstream_state()
+    if st.get("probe_model"):
+        return st["probe_model"]
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    conn = None
+    try:
+        conn = make_conn(parsed.scheme, host, port, timeout=timeout)
+        conn.request("GET", prefix + "/v1/models",
+                     headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return ""
+        j = json.loads(raw.decode("utf-8", "replace") or "{}")
+        items = [m.get("id") for m in (j.get("data") or [])
+                 if isinstance(m, dict) and m.get("id")]
+        if not items:
+            return ""
+        pol = policy()
+        if pol.get("free_only"):
+            pats = pol.get("pattern") or ["free"]
+            free_items = [x for x in items if any(p in x.lower() for p in pats)]
+            if free_items:
+                return free_items[0]
+        return items[0]
+    except Exception:
+        return ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _probe_single_upstream(url, key="", model="", timeout=None):
+    """测速单个上游 URL：优先流式 chat 测首字时间（TTFT）与总回答时间。
+
+    无可用 key 或无可用模型时退回 /v1/models 或 TCP/TLS 握手，保证始终返回可排序结果。
+    """
+    timeout = max(5, int(timeout or UPSTREAM_PROBE_TIMEOUT))
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    res = {
+        "url": url,
+        "ok": False,
+        "kind": "connect",
+        "model": model or "",
+        "status": 0,
+        "ttft_ms": None,
+        "total_ms": None,
+        "score_ms": None,
+        "error": "",
+        "checked_at": _now_str(),
+    }
+    if not host:
+        res["error"] = "invalid url"
+        return res
+
+    t0 = time.time()
+    conn = None
+    try:
+        # 1) 有 key 时优先做轻量流式 chat 测 TTFT + 总时长
+        if key:
+            use_model = model or _pick_probe_model_for_url(url, key, timeout=min(10, timeout))
+            if use_model:
+                res["kind"] = "chat"
+                res["model"] = use_model
+                payload = json.dumps({
+                    "model": use_model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 8,
+                    "stream": True,
+                }).encode("utf-8")
+                conn = make_conn(parsed.scheme, host, port, timeout=timeout)
+                conn.request("POST", prefix + "/v1/chat/completions", body=payload,
+                             headers={
+                                 "Authorization": f"Bearer {key}",
+                                 "Content-Type": "application/json",
+                                 "Accept": "text/event-stream",
+                                 "Accept-Encoding": "identity",
+                             })
+                resp = conn.getresponse()
+                res["status"] = resp.status
+                if resp.status == 200:
+                    first_ts = None
+                    buf = b""
+                    deadline = t0 + timeout
+                    while time.time() < deadline:
+                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            line = line.strip()
+                            if not line.startswith(b"data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == b"[DONE]":
+                                continue
+                            try:
+                                j = json.loads(data.decode("utf-8", "replace"))
+                                ch = (j.get("choices") or [{}])[0]
+                                delta = ch.get("delta") or {}
+                                if first_ts is None and (
+                                    delta.get("content") or delta.get("reasoning_content")
+                                ):
+                                    first_ts = time.time()
+                            except Exception:
+                                if first_ts is None and data:
+                                    first_ts = time.time()
+                    total_ms = int((time.time() - t0) * 1000)
+                    ttft_ms = int(((first_ts or time.time()) - t0) * 1000)
+                    res["ok"] = True
+                    res["ttft_ms"] = ttft_ms
+                    res["total_ms"] = total_ms
+                    # 首字时间权重 65%，总回答时间权重 35%
+                    res["score_ms"] = int(ttft_ms * 0.65 + total_ms * 0.35)
+                    return res
+                raw = resp.read()
+                res["total_ms"] = int((time.time() - t0) * 1000)
+                res["error"] = (err_message(raw) or f"HTTP {resp.status}")[:160]
+                return res
+
+            # 拿不到模型列表时退回 /v1/models 延迟探测
+            res["kind"] = "models"
+            conn = make_conn(parsed.scheme, host, port, timeout=min(12, timeout))
+            conn.request("GET", prefix + "/v1/models",
+                         headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            ms = int((time.time() - t0) * 1000)
+            res["status"] = resp.status
+            res["total_ms"] = ms
+            if resp.status == 200:
+                res["ok"] = True
+                res["ttft_ms"] = ms
+                res["score_ms"] = ms
+                return res
+            res["error"] = (err_message(raw) or f"HTTP {resp.status}")[:160]
+            return res
+
+        # 2) 无 key 时只做 TCP/TLS 握手探测
+        res["kind"] = "connect"
+        conn = make_conn(parsed.scheme, host, port, timeout=min(10, timeout))
+        conn.connect()
+        ms = int((time.time() - t0) * 1000)
+        res["ok"] = True
+        res["ttft_ms"] = ms
+        res["total_ms"] = ms
+        res["score_ms"] = ms
+        return res
+    except Exception as e:
+        res["total_ms"] = int((time.time() - t0) * 1000)
+        res["error"] = f"{type(e).__name__}: {e}"[:160]
+        return res
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def probe_upstreams(apply_best=True, timeout=None):
+    """并发测速所有配置的上游 URL，选出首字快且回答短的那个；全失败兜底第一个。"""
+    if not _UPSTREAM_PROBE_LOCK.acquire(blocking=False):
+        return False, {"ok": False, "error": "测速正在进行中，请稍候", "upstream": upstream_public()}
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        st["testing"] = True
+        urls = list(st["urls"])
+        mode = st["mode"]
+        manual_url = st["manual_url"]
+        probe_model = st["probe_model"]
+    try:
+        key = _pick_probe_key()
+        results = [None] * len(urls)
+
+        def _worker(idx, u):
+            results[idx] = _probe_single_upstream(u, key=key, model=probe_model, timeout=timeout)
+
+        threads = [threading.Thread(target=_worker, args=(i, u), daemon=True)
+                   for i, u in enumerate(urls)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        order = {u: i for i, u in enumerate(urls)}
+        ok_items = [r for r in results if r and r.get("ok")]
+        kind_rank = {"chat": 0, "models": 1, "connect": 2}
+        ok_items.sort(key=lambda r: (
+            kind_rank.get(r.get("kind"), 9),
+            r.get("score_ms") if r.get("score_ms") is not None else 10**9,
+            r.get("ttft_ms") if r.get("ttft_ms") is not None else 10**9,
+            r.get("total_ms") if r.get("total_ms") is not None else 10**9,
+            order.get(r.get("url"), 999),
+        ))
+        best = ok_items[0]["url"] if ok_items else urls[0]
+        if ok_items:
+            top = ok_items[0]
+            reason = (f"自动择优 {top['url']}（{top['kind']} 首字 {top['ttft_ms']}ms / "
+                      f"总计 {top['total_ms']}ms）")
+        else:
+            reason = f"全部上游测速失败，兜底第一个 {urls[0]}"
+
+        now_ts = time.time()
+        now_at = _now_str()
+        with _UPSTREAM_LOCK:
+            st["results"] = [r for r in results if r is not None]
+            st["last_check_ts"] = now_ts
+            st["last_check_at"] = now_at
+            st["last_reason"] = reason if mode == "auto" else f"手动固定 {manual_url}（已更新测速）"
+        if apply_best and mode == "auto":
+            _set_active_upstream(best, reason=reason)
+        elif apply_best and mode == "manual":
+            _set_active_upstream(manual_url, reason=st["last_reason"])
+        _persist_upstream_state()
+        return True, {"ok": True, "best": best, "upstream": upstream_public()}
+    finally:
+        with _UPSTREAM_LOCK:
+            st["testing"] = False
+        _UPSTREAM_PROBE_LOCK.release()
+
+
+def start_upstream_loop():
+    """启动后台定时测速线程（先延迟一小会，避免阻塞首屏启动）。"""
+    global _UPSTREAM_LOOP_STARTED
+    with _UPSTREAM_LOCK:
+        if _UPSTREAM_LOOP_STARTED:
+            return None
+        _UPSTREAM_LOOP_STARTED = True
+    _init_upstream_state()
+
+    def _run():
+        time.sleep(5)
+        while True:
+            st = _init_upstream_state()
+            with _UPSTREAM_LOCK:
+                interval = st["interval"]
+                n_urls = len(st["urls"])
+            if interval > 0 and n_urls > 1:
+                try:
+                    probe_upstreams(apply_best=True)
+                except Exception as e:
+                    log(f"[!] 上游自动测速异常：{type(e).__name__}: {e}")
+                time.sleep(max(15, interval))
+            else:
+                time.sleep(10)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return t
+
+
 def _socks_recv(sock, n):
     buf = b""
     while len(buf) < n:
@@ -3481,7 +4026,7 @@ def probe_key(st, path="/v1/models", timeout=15):
     is_transport_error=True 表示本地网络/代理层的问题（SSL EOF、超时、连接重置），
     跟 key 本身无关，调用方不应该据此冷却 key。
     """
-    parsed = urllib.parse.urlsplit(UPSTREAM)
+    parsed = urllib.parse.urlsplit(current_upstream())
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     prefix = parsed.path.rstrip("/")
@@ -5212,7 +5757,7 @@ def _diag_upstream_probe(timeout=10, cfg=None):
     是在第一次 request()/connect() 时才建 —— 只调 make_conn 然后 close 的话，
     这个检查永远是绿的（死端口也绿），那是最糟的一种体检。
     """
-    parsed = urllib.parse.urlsplit(UPSTREAM)
+    parsed = urllib.parse.urlsplit(current_upstream())
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     pdesc = proxy_desc(cfg)
@@ -5495,7 +6040,7 @@ def diag_overview():
                         "failed": REQLOG.agg["failed"],
                         "log_dropped": REQLOG._dropped},
         "config": {
-            "upstream": UPSTREAM, "proxy": proxy_desc(),
+            "upstream": current_upstream(), "upstream_pool": upstream_public(), "proxy": proxy_desc(),
             "keys_file": KEYS_FILE, "req_file": REQ_FILE,
             "effort_fix": EFFORT_FIX, "shape_fix": SHAPE_FIX, "safe_retry": SAFE_RETRY,
             "debug_body": DEBUG_BODY, "bad_body_file": BAD_BODY_FILE,
@@ -6221,7 +6766,7 @@ class Handler(BaseHTTPRequestHandler):
             st = POOL.stats()
             ps = policy_storage()
             return self._json(200, {
-                "ok": True, "upstream": UPSTREAM, "keys": st["keys"],
+                "ok": True, "upstream": current_upstream(), "upstreams": upstream_public(), "keys": st["keys"],
                 "limit_per_key": st["limit_per_key"], "cooldown_seconds": st["cooldown_seconds"],
                 "available": st["available"], "cooling": st["cooling"], "inflight": st["inflight"],
                 "dead": st.get("dead", 0),
@@ -6272,6 +6817,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._diag(path)
         if path == "/admin/proxy":
             return self._admin_proxy_get()
+        if path == "/admin/upstream":
+            return self._admin_upstream_get()
         if path == "/admin/pool":
             return self._json(200, POOL.stats())
         if path == "/admin/tokens":
@@ -6311,6 +6858,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._diag(path, body)
         if path == "/admin/proxy":
             return self._admin_proxy_post(body)
+        if path == "/admin/upstream":
+            return self._admin_upstream_post(body)
         if path == "/admin/cooldown":
             return self._admin_cooldown(body)
         if path == "/admin/reload":
@@ -6401,6 +6950,49 @@ class Handler(BaseHTTPRequestHandler):
         if str((qs.get("test") or ["0"])[0]).lower() in ("1", "true", "yes", "on"):
             out["test"] = _diag_upstream_probe(timeout=8)
         return self._json(200, out)
+
+    def _admin_upstream_get(self):
+        """多上游 URL 配置与测速状态；带 ?test=1 会立即并发测速一次。"""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if str((qs.get("test") or ["0"])[0]).lower() in ("1", "true", "yes", "on"):
+            ok, info = probe_upstreams(apply_best=True)
+            return self._json(200 if ok else 409, info)
+        return self._json(200, {"ok": True, "upstream": upstream_public()})
+
+    def _admin_upstream_post(self, body):
+        """更新多上游配置或触发测速。body: {urls, mode, manual_url, interval, probe_model, test}"""
+        try:
+            j = json.loads(body.decode("utf-8", "replace")) if body else {}
+        except Exception as e:
+            return self._err(400, f"body 不是 JSON：{e}")
+        if not isinstance(j, dict):
+            return self._err(400, "body 必须是 JSON 对象")
+        action = str(j.get("action") or "").strip().lower()
+        if action == "test" or j.get("test_only"):
+            ok, info = probe_upstreams(apply_best=bool(j.get("apply", True)))
+            return self._json(200 if ok else 409, info)
+        has_cfg = any(k in j for k in ("urls", "mode", "manual_url", "interval", "probe_model"))
+        if has_cfg:
+            ok, info = save_upstream_config(
+                urls=j.get("urls") if "urls" in j else None,
+                mode=j.get("mode") if "mode" in j else None,
+                manual_url=j.get("manual_url") if "manual_url" in j else None,
+                interval=j.get("interval") if "interval" in j else None,
+                probe_model=j.get("probe_model") if "probe_model" in j else None,
+            )
+            if not ok:
+                return self._json(400, info)
+            if j.get("test"):
+                tok, tinfo = probe_upstreams(apply_best=True)
+                if tok:
+                    info = tinfo
+                else:
+                    info["test_error"] = tinfo.get("error")
+            return self._json(200, info)
+        if j.get("test"):
+            ok, info = probe_upstreams(apply_best=True)
+            return self._json(200 if ok else 409, info)
+        return self._json(200, {"ok": True, "upstream": upstream_public()})
 
     def _admin_proxy_post(self, body):
         """换代理或仅测试。body: {"proxy": "socks5h://user:pass@host:1080", "test": true, "test_only": false}
@@ -6565,7 +7157,7 @@ th{{color:#8b9bb4;font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}
 code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 .kpi{{display:flex;gap:22px;margin-top:12px;flex-wrap:wrap}} .kpi b{{color:#22d3ee;font-size:18px}}
 </style></head><body>
-<h1>TokenRouter 号池</h1><div class="dim">上游 {UPSTREAM} · 每 key 上限 {st['limit_per_key']} 并发 · 429 冷却 {st['cooldown_seconds']}s</div>
+<h1>TokenRouter 号池</h1><div class="dim">上游 {current_upstream()} · 每 key 上限 {st['limit_per_key']} 并发 · 429 冷却 {st['cooldown_seconds']}s</div>
 <div class="kpi"><div>可用 <b>{st['available']}</b></div><div>冷却 <b>{st['cooling']}</b></div>
 <div>在飞 <b>{st['inflight']}</b></div><div>总请求 <b>{st['total_requests']}</b></div>
 <div>成功 <b>{st['ok']}</b></div><div>429 <b>{st['rate_limited']}</b></div>
@@ -6615,7 +7207,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
 
     # --- 核心代理
     def _proxy(self, method, path, body):
-        parsed = urllib.parse.urlsplit(UPSTREAM)
+        parsed = urllib.parse.urlsplit(current_upstream())
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         prefix = parsed.path.rstrip("/")
@@ -7684,6 +8276,7 @@ def main():
         f"（Markdown，带密钥和全部接口，实时生成 · 换地址设 PUBLIC_BASE）")
     start_health_loop(POOL)
     watch_keys(POOL)
+    start_upstream_loop()
     srv = GatewayServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     try:

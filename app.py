@@ -130,6 +130,7 @@ def main():
     # keys.json 一变就重载。注册/导入会不断改写这个文件，网关死守启动时的快照
     # 就会拿一批已作废的旧 key 转发 —— 下游全 401（这就是那次现场的成因）。
     gw.watch_keys(gw.POOL)
+    gw.start_upstream_loop()
 
     # 续期/新注册后热加载号池，新 key 立刻可用
     web.ON_RENEW.append(lambda: gw.reload_pool(gw.POOL))
@@ -152,8 +153,10 @@ def main():
     print(f"    注册机 UI      http://{host}:{port}/", flush=True)
     print(f"    OpenAI 接口    http://{host}:{port}/v1   (base_url)", flush=True)
     print(f"    号池监控页     http://{host}:{port}/pool", flush=True)
+    up_pub = gw.upstream_public()
     print(f"[*] 号池 {len(pool.states)} 个 key · 每 key {gw.KEY_LIMIT} 并发 · "
-          f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {gw.UPSTREAM} · "
+          f"429 短冷却 {gw.RATE_COOLDOWN}s · 上游 {up_pub['active']}"
+          f"（共 {len(up_pub['urls'])} 个候选 · {up_pub['mode']} · 每 {up_pub['interval']}s 测速） · "
           f"代理 {gw.proxy_desc()}", flush=True)
     # 启动时把当前策略打出来：想核对「缓存比例是不是又被谁改回 1」就看这行
     pol = gw.policy()

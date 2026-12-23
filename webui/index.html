@@ -385,6 +385,44 @@
 
     <section class="card" style="margin-top:16px">
       <div class="flexhead">
+        <h2>上游地址（多 URL 自动择优）</h2>
+        <div class="actions" style="margin:0">
+          <button id="saveUpstream" class="mini">保存</button>
+          <button id="testUpstream" class="ghost mini">立即测速</button>
+        </div>
+      </div>
+      <div class="hint" id="upstreamHint">—</div>
+      <div class="row" style="margin-top:10px;align-items:flex-end">
+        <div style="flex:3;min-width:260px">
+          <label for="upstreamUrls">候选 URL（每行一个，顺序即兜底优先级）</label>
+          <textarea id="upstreamUrls" rows="3" style="width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px"
+                    placeholder="https://api.tokenrouter.com&#10;https://api-edge.tokenrouter.com&#10;https://api.gateway.tokenrouter.com"></textarea>
+        </div>
+        <div style="flex:1;min-width:150px">
+          <label for="upstreamMode">选择策略</label>
+          <select id="upstreamMode" style="width:100%">
+            <option value="auto">自动测速择优（推荐）</option>
+            <option value="manual">手动固定</option>
+          </select>
+        </div>
+        <div style="max-width:140px">
+          <label for="upstreamInterval">测速间隔 (秒)</label>
+          <input id="upstreamInterval" type="number" min="0" max="86400" step="10" value="300" />
+        </div>
+        <div style="flex:1;min-width:170px">
+          <label for="upstreamManual">手动指定 URL</label>
+          <select id="upstreamManual" style="width:100%"></select>
+        </div>
+      </div>
+      <div id="upstreamTable" class="muted" style="margin-top:10px"></div>
+      <div class="hint" style="margin-top:6px">
+        每隔设定秒数并发探测候选上游（优先轻量流式请求测首字时间 TTFT 和总回答时间，权重 65% / 35%）；
+        全部失败时自动兜底第一个。设 <code>0</code> 关闭自动测速。
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
         <h2>上游代理</h2>
         <div class="actions" style="margin:0">
           <input id="proxyInput" type="text" style="width:330px"
@@ -1349,6 +1387,125 @@ async function loadApi(withReqs = true) {
   }
 }
 
+/* ------------------------------------------------------------ 多上游 URL */
+let UPSTREAM_DIRTY = false;
+function renderUpstreams(u) {
+  const hint = $("#upstreamHint");
+  const ta = $("#upstreamUrls");
+  const modeSel = $("#upstreamMode");
+  const ivInp = $("#upstreamInterval");
+  const manSel = $("#upstreamManual");
+  const tbl = $("#upstreamTable");
+  if (!hint || !u) return;
+  const urls = Array.isArray(u.urls) ? u.urls : [];
+  if (!UPSTREAM_DIRTY) {
+    if (ta && document.activeElement !== ta) ta.value = urls.join("\n");
+    if (modeSel && document.activeElement !== modeSel) modeSel.value = u.mode || "auto";
+    if (ivInp && document.activeElement !== ivInp) ivInp.value = u.interval == null ? "300" : String(u.interval);
+    if (manSel && document.activeElement !== manSel) {
+      manSel.innerHTML = urls.map((x) => `<option value="${escapeHtml(x)}">${escapeHtml(x)}</option>`).join("");
+      manSel.value = u.manual_url || urls[0] || "";
+    }
+  }
+  if (manSel && modeSel) manSel.disabled = modeSel.value !== "manual";
+  const bits = [];
+  bits.push(`当前生效：<code>${escapeHtml(u.active || "—")}</code>`);
+  bits.push(u.mode === "manual" ? "手动固定" : "自动择优");
+  if (u.testing) bits.push('<span style="color:var(--warn)">测速中…</span>');
+  else if (u.last_check_at) bits.push(`上次测速 ${escapeHtml(u.last_check_at)}`);
+  if (u.last_reason) bits.push(escapeHtml(u.last_reason));
+  if (u.from_env) bits.push("初始来自环境变量");
+  hint.innerHTML = bits.join(" · ");
+
+  const resMap = {};
+  (u.results || []).forEach((r) => { if (r && r.url) resMap[r.url] = r; });
+  if (tbl) {
+    tbl.innerHTML = urls.length
+      ? `<table><thead><tr><th>候选 URL</th><th>状态</th><th>探测方式</th><th>首字 (TTFT)</th><th>总耗时</th><th>评分</th><th>说明</th></tr></thead>
+          <tbody>${urls.map((url, idx) => {
+            const r = resMap[url];
+            const isAct = url === u.active;
+            const badge = isAct
+              ? '<span class="badge ok">当前使用</span>'
+              : (r ? (r.ok ? '<span class="badge">可用</span>' : '<span class="badge err">失败</span>') : '<span class="badge">待测</span>');
+            const st = r ? (r.ok ? `${r.ttft_ms ?? "-"} ms` : "—") : "—";
+            const tot = r && r.total_ms != null ? `${r.total_ms} ms` : "—";
+            const sc = r && r.ok && r.score_ms != null ? `${r.score_ms} ms` : "—";
+            const msg = r ? (r.ok ? (r.model ? `模型 ${r.model}` : "连通") : (r.error || `HTTP ${r.status || 0}`)) : (idx === 0 ? "兜底默认" : "—");
+            return `<tr>
+              <td><code>${escapeHtml(url)}</code>${idx === 0 ? ' <span class="muted" style="font-size:11px">[兜底]</span>' : ""}</td>
+              <td>${badge}</td>
+              <td class="muted">${escapeHtml(r ? (r.kind || "-") : "-")}</td>
+              <td class="muted">${escapeHtml(st)}</td>
+              <td class="muted">${escapeHtml(tot)}</td>
+              <td class="muted">${escapeHtml(sc)}</td>
+              <td class="muted">${escapeHtml(msg)}</td>
+            </tr>`;
+          }).join("")}</tbody></table>`
+      : '<span class="muted">暂无候选 URL</span>';
+  }
+}
+
+async function saveUpstream(runTest = false) {
+  const ta = $("#upstreamUrls");
+  const urls = (ta ? ta.value : "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+  if (!urls.length) {
+    toast("请至少填写一个上游 URL");
+    return;
+  }
+  const body = {
+    urls,
+    mode: ($("#upstreamMode") && $("#upstreamMode").value) || "auto",
+    manual_url: ($("#upstreamManual") && $("#upstreamManual").value) || urls[0],
+    interval: $("#upstreamInterval") ? Number($("#upstreamInterval").value || 0) : 300,
+    test: !!runTest,
+  };
+  $("#upstreamHint").textContent = runTest ? "保存并测速中…" : "保存中…";
+  try {
+    const r = await fetch("/api/gateway/upstream", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      $("#upstreamHint").innerHTML = `<span style="color:var(--err)">${escapeHtml(d.error || ("HTTP " + r.status))}</span>`;
+      return;
+    }
+    UPSTREAM_DIRTY = false;
+    if (d.upstream) renderUpstreams(d.upstream);
+    toast(d.warning || (runTest ? "已保存并完成测速" : "上游配置已保存"));
+    loadApi(false);
+  } catch (e) {
+    $("#upstreamHint").innerHTML = `<span style="color:var(--err)">保存失败：${escapeHtml(e.message)}</span>`;
+  }
+}
+
+async function testUpstreamNow() {
+  const btn = $("#testUpstream");
+  const orig = btn ? btn.textContent : "立即测速";
+  if (btn) { btn.disabled = true; btn.textContent = "测速中…"; }
+  $("#upstreamHint").textContent = "正在并发测速所有候选上游…";
+  try {
+    const r = await fetch("/api/gateway/upstream", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "test", apply: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      toast(d.error || "测速失败");
+      if (d.upstream) renderUpstreams(d.upstream);
+      return;
+    }
+    if (d.upstream) renderUpstreams(d.upstream);
+    toast(`测速完成，当前生效：${(d.upstream && d.upstream.active) || d.best || "-"}`);
+    loadApi(false);
+  } catch (e) {
+    toast("测速失败：" + String(e.message || e));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
 /* ------------------------------------------------------------ 上游代理 */
 let PROXY_DIRTY = false;
 let PROXY_CUR = {};
@@ -1443,6 +1600,7 @@ function renderApi(d) {
       : "探测失败：" + escapeHtml(models.error || "-")}`;
   renderTokens(tok);
   renderPolicy(d.policy || {});
+  renderUpstreams(d.upstreams || { urls: d.upstream ? [d.upstream] : [], active: d.upstream || "" });
   renderProxy(d.proxy || {});
 
   $("#kpiApi").innerHTML =
@@ -2150,6 +2308,15 @@ window.addEventListener("resize", () => {
 });
 $("#genToken").addEventListener("click", genToken);
 $("#savePolicy").addEventListener("click", applyPolicy);
+$("#upstreamUrls").addEventListener("input", () => { UPSTREAM_DIRTY = true; });
+$("#upstreamInterval").addEventListener("input", () => { UPSTREAM_DIRTY = true; });
+$("#upstreamManual").addEventListener("change", () => { UPSTREAM_DIRTY = true; });
+$("#upstreamMode").addEventListener("change", () => {
+  UPSTREAM_DIRTY = true;
+  if ($("#upstreamManual")) $("#upstreamManual").disabled = $("#upstreamMode").value !== "manual";
+});
+$("#saveUpstream").addEventListener("click", () => saveUpstream(false));
+$("#testUpstream").addEventListener("click", testUpstreamNow);
 $("#proxyInput").addEventListener("input", () => { PROXY_DIRTY = true; });
 $("#saveProxy").addEventListener("click", () => saveProxy({ test: false, test_only: false, clear: false }));
 $("#testProxy").addEventListener("click", () => saveProxy({ test: true, test_only: true, clear: false }));
