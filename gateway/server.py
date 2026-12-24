@@ -178,6 +178,19 @@ BLOCK_PATHS = [p.strip().strip("/") for p in
 # 转发前按字符粗估 prompt，超过「已知模型上限」就直接 400，别先花十几秒打到上游再被拒。
 # 上限来源：每次上游回 "maximum context length is N tokens" 就记下来（见 model_limits.json）。
 CONTEXT_PRECHECK = int(os.environ.get("CONTEXT_PRECHECK", "1"))
+# 上下文超限时不再回 400：自动丢掉最早的对话（保留 system/developer 和最后一条），
+# 最后一条还太长就截中间。0 = 关闭，回到「超限直接 400」。
+CONTEXT_TRIM = int(os.environ.get("CONTEXT_TRIM", "1"))
+# 裁到上限的这个比例（网关按字符粗估，留出余量）
+CONTEXT_TRIM_TARGET = float(os.environ.get("CONTEXT_TRIM_TARGET", "0.9"))
+# 上游不认、会直接 400 的请求参数：转发前剔除。上游再回 "Unsupported parameter(s): `x`"
+# 时也会自动学进来并重发一次（只在内存里，重启后靠这个默认值兜）。
+UNSUPPORTED_PARAMS = {p.strip() for p in os.environ.get(
+    "UNSUPPORTED_PARAMS", "enable_thinking,prompt_cache_retention").split(",") if p.strip()}
+# 同一个上游连续几次 403 Forbidden 后，换到别的上游 URL 再试（不冷却 key）
+FORBIDDEN_FAILOVER_AFTER = int(os.environ.get("FORBIDDEN_FAILOVER_AFTER", "2"))
+# Cloudflare 的源站错误：当临时 5xx 处理，短退避重试
+RETRY_5XX_STATUS = (502, 503, 504, 520, 521, 522, 523, 524)
 
 
 def blocked_endpoint(path):
@@ -2484,6 +2497,13 @@ def prepare_request_body(body, path):
     if not isinstance(parsed, dict):
         return body, parsed, [], None
     notes = []
+    if b"\\u0000" in body:
+        _strip_nul(parsed)
+        notes.append("剔除文本里的 NUL(U+0000) 字符")
+    for p in sorted(UNSUPPORTED_PARAMS):
+        if p in parsed:
+            parsed.pop(p, None)
+            notes.append(f"移除上游不支持的 {p}")
     if _is_resp_path(path) and "prompt_cache_key" in parsed:
         parsed.pop("prompt_cache_key", None)
         notes.append("移除上游不支持的 prompt_cache_key")
@@ -3250,6 +3270,25 @@ def upstream_public():
             "file": UPSTREAM_FILE,
             "file_exists": os.path.exists(UPSTREAM_FILE),
         }
+
+
+def _alt_upstream(tried):
+    """挑一个还没试过的备用上游 URL（优先最近测速 ok 且分数低的）；没有返回 ""。"""
+    st = _init_upstream_state()
+    with _UPSTREAM_LOCK:
+        urls = list(st["urls"])
+        res = {r.get("url"): r for r in (st.get("results") or []) if isinstance(r, dict)}
+    cand = [u for u in urls if u not in tried]
+    if not cand:
+        return ""
+
+    def rank(u):
+        r = res.get(u) or {}
+        sc = r.get("score_ms")
+        return (0 if r.get("ok") else 1,
+                sc if isinstance(sc, (int, float)) else 1e12, urls.index(u))
+    cand.sort(key=rank)
+    return cand[0]
 
 
 def _persist_upstream_state():
@@ -4982,6 +5021,17 @@ def note_model_limit(model, text):
     return n
 
 
+_DATA_URL_RE = re.compile(r"data:[\w./+-]+;base64,[A-Za-z0-9+/=_-]{256,}")
+
+
+def learn_unsupported_param(name):
+    """上游点名不支持的参数：记进全局集合，以后转发前直接剔（整体替换，避免遍历时被改）。"""
+    global UNSUPPORTED_PARAMS
+    if name and name not in UNSUPPORTED_PARAMS:
+        UNSUPPORTED_PARAMS = UNSUPPORTED_PARAMS | {name}
+        log(f"[learn] 记住上游不支持参数 {name}，以后转发前自动剔除")
+
+
 def estimate_prompt_tokens(obj):
     """粗估 prompt token 数。ASCII 按 4 字符 1 token，非 ASCII（中日韩）按 1 字符 1 token。
 
@@ -4991,9 +5041,13 @@ def estimate_prompt_tokens(obj):
         text = json.dumps(obj, ensure_ascii=False) if not isinstance(obj, str) else obj
     except Exception:
         return 0
-    ascii_n = sum(1 for ch in text if ord(ch) < 128)
+    # base64 图片不是按字符算 token 的：剔掉，一张按 ~1500 token 计
+    img_n = 0
+    if "base64," in text:
+        text, img_n = _DATA_URL_RE.subn("", text)
+    ascii_n = len(text.encode("ascii", "ignore"))
     other_n = len(text) - ascii_n
-    return int(ascii_n / 4) + other_n
+    return int(ascii_n / 4) + other_n + img_n * 1500
 
 
 def context_guard(model, parsed_body):
@@ -5018,6 +5072,158 @@ def context_guard(model, parsed_body):
         "_estimated_tokens": est,
         "_model_limit": limit,
     }
+
+
+_TRIM_MARK = "\n…[内容过长，网关已截断中间部分]…\n"
+_NO_SHRINK_KEYS = ("type", "role", "id", "call_id", "name", "url", "tool_call_id", "arguments")
+
+
+def _cut_text(s, keep_chars):
+    """留头 25% + 尾 75%（最近的内容更重要），中间换成标记。"""
+    if len(s) <= keep_chars:
+        return s
+    head = max(0, int(keep_chars * 0.25))
+    tail = max(0, keep_chars - head)
+    return s[:head] + _TRIM_MARK + (s[-tail:] if tail else "")
+
+
+def _shrink_strings(o, scale, min_len=2000):
+    """递归把长字符串按 scale 比例截断；data: URL / id / 工具参数不动。"""
+    if isinstance(o, str):
+        if len(o) > min_len and not o.startswith("data:"):
+            return _cut_text(o, max(min_len // 2, int(len(o) * scale)))
+        return o
+    if isinstance(o, list):
+        return [_shrink_strings(x, scale, min_len) for x in o]
+    if isinstance(o, dict):
+        return {k: (v if k in _NO_SHRINK_KEYS else _shrink_strings(v, scale, min_len))
+                for k, v in o.items()}
+    return o
+
+
+def _is_sys_item(m):
+    return (isinstance(m, dict) and str(m.get("role") or "").lower() in ("system", "developer")
+            and str(m.get("type") or "message") == "message")
+
+
+def _drop_orphan_tool_items(items, resp):
+    """丢掉最早消息后，留下「找不到对应调用」的工具结果，上游会 400。"""
+    out = []
+    if resp:
+        calls = {m.get("call_id") for m in items
+                 if isinstance(m, dict) and m.get("type") == "function_call"}
+        for m in items:
+            if (isinstance(m, dict) and m.get("type") == "function_call_output"
+                    and m.get("call_id") not in calls):
+                continue
+            out.append(m)
+    else:
+        ids = set()
+        for m in items:
+            if isinstance(m, dict):
+                if m.get("role") == "assistant":
+                    for tc in (m.get("tool_calls") or []):
+                        if isinstance(tc, dict):
+                            ids.add(tc.get("id"))
+                if m.get("role") == "tool" and m.get("tool_call_id") not in ids:
+                    continue
+            out.append(m)
+    if not any(not _is_sys_item(m) for m in out):
+        return items          # 删光了就等于没内容，宁可保持原样
+    return out
+
+
+def trim_to_context(parsed, path, target):
+    """把请求就地裁到约 target tokens 以内。返回改动说明（空 = 没动）。
+
+    1) 丢最早的消息（system/developer 保留，最后一条保留）；
+    2) 最后一条还是太长 → 截它的长文本中间；
+    3) 还超 → 所有长文本等比例压缩。
+    """
+    if not isinstance(parsed, dict) or target <= 0:
+        return []
+    resp = _is_resp_path(path)
+    key = "input" if resp else "messages"
+    items = parsed.get(key)
+    fixed = estimate_prompt_tokens({k: v for k, v in parsed.items() if k != key})
+    if isinstance(items, str):
+        room, cost = target - fixed, estimate_prompt_tokens(items)
+        if room < 256 or cost <= room:
+            return []
+        parsed[key] = _cut_text(items, max(1000, int(len(items) * room / cost * 0.95)))
+        return [f"{key} 文本过长，截断中间（~{cost}→~{room} tokens）"]
+    if not isinstance(items, list) or not items:
+        return []
+    costs = [estimate_prompt_tokens(m) for m in items]
+    total = fixed + sum(costs)
+    if total <= target:
+        return []
+    before = total
+    notes = []
+    cand = [i for i, m in enumerate(items) if not _is_sys_item(m)]
+    dropped = set()
+    for i in cand[:-1]:                 # 最后一条非 system 的一定留
+        if total <= target:
+            break
+        dropped.add(i)
+        total -= costs[i]
+    kept = [m for i, m in enumerate(items) if i not in dropped]
+    if dropped:
+        kept = _drop_orphan_tool_items(kept, resp)
+        notes.append(f"丢弃最早 {len(dropped)} 条")
+    total = fixed + sum(estimate_prompt_tokens(m) for m in kept)
+    if total > target:
+        lj = [j for j, m in enumerate(kept) if not _is_sys_item(m)]
+        if lj:
+            j = lj[-1]
+            c = estimate_prompt_tokens(kept[j])
+            room = max(256, target - (total - c))
+            if c > room:
+                kept[j] = _shrink_strings(kept[j], room / c * 0.95, min_len=500)
+                notes.append("截断最后一条的长文本")
+            total = fixed + sum(estimate_prompt_tokens(m) for m in kept)
+    if total > target and total > fixed:
+        scale = max(0.02, (target - fixed) / (total - fixed) * 0.95)
+        kept = [m if _is_sys_item(m) else _shrink_strings(m, scale, min_len=500) for m in kept]
+        notes.append("等比压缩所有长文本")
+    parsed[key] = kept
+    if notes:
+        notes.append(f"~{before}→~{fixed + sum(estimate_prompt_tokens(m) for m in kept)} tokens")
+    return notes
+
+
+def _rebuild_bodies(parsed, path, use_safe=False):
+    """parsed 被改过之后，重新生成要发给上游的 body 和兜底 body。"""
+    safe = flatten_request(parsed, path) if SAFE_RETRY else None
+    if use_safe and safe:
+        return safe, safe
+    return json.dumps(parsed, ensure_ascii=False).encode("utf-8"), safe
+
+
+_UNSUP_RE = re.compile(r"unsupported parameters?(?:\(s\))?\s*:", re.I)
+
+
+def unsupported_param_names(text):
+    """从上游 400 里抠出 "Unsupported parameter(s): `a`, `b`" 的参数名。"""
+    m = _UNSUP_RE.search(str(text or ""))
+    if not m:
+        return []
+    chunk = text[m.end():m.end() + 300]
+    chunk = re.split(r"\(request id|\[|\"", chunk)[0]
+    return re.findall(r"`([^`]+)`", chunk)
+
+
+def _strip_nul(o):
+    """上游拒收含 U+0000 的文本（Prompt text cannot contain a NUL）：就地剔掉。"""
+    if isinstance(o, str):
+        return o.replace("\x00", "") if "\x00" in o else o
+    if isinstance(o, list):
+        for i, v in enumerate(o):
+            o[i] = _strip_nul(v)
+    elif isinstance(o, dict):
+        for k, v in list(o.items()):
+            o[k] = _strip_nul(v)
+    return o
 
 
 def _tail_text_lines(path, max_lines, max_bytes=_DIAG_TAIL_MAX_BYTES):
@@ -7241,8 +7447,19 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 self._log_req(path, deny, t0, 403, False,
                               err="model_not_allowed (free only)")
                 return self._json(403, model_denied(deny))
-        # 预检二：上下文明显超上限 → 400，别先花十几秒打到上游再被拒
+        # 预检二：上下文明显超上限 → 先自动裁剪（丢最早消息 / 截长文本）再发，别回 400 给下游；
+        # 裁不动（CONTEXT_TRIM=0 或裁完仍超）才 400，别先花十几秒打到上游再被拒
         ctx = context_guard(model, parsed_body)
+        ctx_trimmed = False
+        if ctx and CONTEXT_TRIM and isinstance(parsed_body, dict):
+            lim0 = int(ctx.get("_model_limit") or 0)
+            tnotes = trim_to_context(parsed_body, path, int(lim0 * CONTEXT_TRIM_TARGET))
+            if tnotes:
+                body, safe_body = _rebuild_bodies(parsed_body, path)
+                ctx_trimmed = True
+                log(f"[trim] {path} 上下文超限（~{ctx.get('_estimated_tokens')} > {lim0}），"
+                    f"已裁剪：{'; '.join(tnotes)}")
+                ctx = context_guard(model, parsed_body)
         if ctx:
             est = ctx.pop("_estimated_tokens", 0)
             lim = ctx.pop("_model_limit", 0)
@@ -7279,6 +7496,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         kind = agg_kind(path) if (NONSTREAM_VIA_STREAM and not stream_req) else ""
         stream_body, agg_failed, agg_tries = None, False, 0
         sse_started = False   # 若发过 SSE 注释心跳，下游已收到 200 chunked 头
+        fb_tries = 0          # 本次请求在当前上游撞到的 403 Forbidden 次数
+        tried_ups = {current_upstream()}   # 本次请求已经用过的上游 URL
+        ctx_retried = bool(ctx_trimmed)    # 上游回上下文超限后只裁剪重发一次
+        unsup_done = set()    # 本次请求已经因「不支持的参数」剔除重发过的参数名
 
         for attempt in range(max_try):
             left = deadline - time.time()
@@ -7513,6 +7734,27 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         # （换代理节点后 probe 会把它放回来）。累计撞够 DEAD_BLACKLIST
                         # 次就拉黑，不再每 10 分钟回池撞一次 —— 池子里正是这 10 把
                         # key 各被拒了 229 次，白耗重试预算。
+                        #
+                        # 但连着几次 Forbidden 更像是「这个上游入口拒了我们」而不是
+                        # key 的问题：先换备用上游 URL 再试，且不冷却 key（否则整池被误伤）。
+                        fb_tries += 1
+                        alt = (_alt_upstream(tried_ups)
+                               if fb_tries >= FORBIDDEN_FAILOVER_AFTER else "")
+                        if alt:
+                            log(f"[failover] {path} 上游 {parsed.netloc} 连续 {fb_tries} 次 "
+                                f"{resp.status}（{reason[:40]}），本次请求改走 {alt}")
+                            tried_ups.add(alt)
+                            parsed = urllib.parse.urlsplit(alt)
+                            host = parsed.hostname
+                            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                            prefix = parsed.path.rstrip("/")
+                            target = prefix + path
+                            fb_tries = 0
+                            last_err = reason
+                            last_upstream = (resp.status, resp.getheaders(), raw)
+                            lease.keep(resp)
+                            conn = None
+                            continue
                         should_cool = True
                         secs = SHORT_COOLDOWN
                         dead_tries += 1
@@ -7552,8 +7794,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                         break
                     continue  # 换下一个 key
 
-                # 上游临时 5xx（502/503/504，如 bad_response_status_code）：不冷却 key，短退避重试
-                if resp.status in (502, 503, 504) and UPSTREAM_5XX_RETRY > 0 and srv_tries < UPSTREAM_5XX_RETRY:
+                # 上游临时 5xx（502/503/504 + Cloudflare 520~524，如 bad_response_status_code /
+                # error code: 524）：不冷却 key，短退避重试；CF 源站类错误顺便换备用上游
+                if resp.status in RETRY_5XX_STATUS and UPSTREAM_5XX_RETRY > 0 and srv_tries < UPSTREAM_5XX_RETRY:
                     raw = resp.read()
                     uperr = err_message(raw) or f"HTTP {resp.status}"
                     srv_tries += 1
@@ -7562,6 +7805,18 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     POOL.note_neterr(st, uperr)
                     lease.keep(resp)
                     conn = None
+                    if resp.status >= 520:
+                        alt = _alt_upstream(tried_ups)
+                        if alt:
+                            log(f"[failover] {path} 上游 {parsed.netloc} 回 {resp.status}，"
+                                f"本次请求改走 {alt}")
+                            tried_ups.add(alt)
+                            parsed = urllib.parse.urlsplit(alt)
+                            host = parsed.hostname
+                            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                            prefix = parsed.path.rstrip("/")
+                            target = prefix + path
+                            continue
                     log(f"[retry] {path} 上游 {resp.status}（{uperr[:60]}），"
                         f"短退避重试 {srv_tries}/{UPSTREAM_5XX_RETRY}")
                     if UPSTREAM_5XX_BACKOFF > 0:
@@ -7626,6 +7881,39 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                     self._pipe_json(raw)
                     return
                 raw = resp.read()
+                # 上游 400 里点名的「不支持的参数」：剔掉重发一次，并记住以后转发前直接剔。
+                if resp.status in (400, 422) and isinstance(parsed_body, dict):
+                    t400 = err_message(raw)
+                    ups = [p for p in unsupported_param_names(t400)
+                           if p in parsed_body and p not in unsup_done]
+                    if ups:
+                        for p in ups:
+                            parsed_body.pop(p, None)
+                            unsup_done.add(p)
+                            learn_unsupported_param(p)
+                        body, safe_body = _rebuild_bodies(parsed_body, path)
+                        stream_body = None
+                        log(f"[retry] {path} 上游不支持参数 {ups}，剔除后重发")
+                        lease.keep(resp)
+                        conn = None
+                        continue
+                    # 上游自己报上下文超限：记下上限，裁剪后重发一次（预检没拦住的时候兜底）
+                    if (CONTEXT_TRIM and not ctx_retried and
+                            ("maximum context length" in t400 or
+                             "context_length_exceeded" in t400)):
+                        lim1 = note_model_limit(model, t400) or MODEL_LIMITS.get(model) or 0
+                        if lim1:
+                            tn = trim_to_context(parsed_body, path,
+                                                 int(lim1 * CONTEXT_TRIM_TARGET))
+                            if tn:
+                                ctx_retried = True
+                                body, safe_body = _rebuild_bodies(parsed_body, path)
+                                stream_body = None
+                                log(f"[trim] {path} 上游回上下文超限（上限 {lim1}），"
+                                    f"已裁剪后重发：{'; '.join(tn)}")
+                                lease.keep(resp)
+                                conn = None
+                                continue
                 # 兜底：形状归一化还没覆盖到的写法，上游会回 serde 那句 400。
                 # 这种 400 换 key / 重发同样的体永远一样，所以把请求压成纯文本再发一次，
                 # 让下游拿到答案而不是一串 deserialize 报错。

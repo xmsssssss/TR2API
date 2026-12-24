@@ -25,6 +25,10 @@ services:
       UPSTREAM_URLS: "${UPSTREAM_URLS:-}"
       UPSTREAM_CHECK_INTERVAL: "${UPSTREAM_CHECK_INTERVAL:-300}"
       UPSTREAM_PROBE_TIMEOUT: "${UPSTREAM_PROBE_TIMEOUT:-25}"
+      CONTEXT_TRIM: "${CONTEXT_TRIM:-1}"
+      CONTEXT_TRIM_TARGET: "${CONTEXT_TRIM_TARGET:-0.9}"
+      UNSUPPORTED_PARAMS: "${UNSUPPORTED_PARAMS:-enable_thinking,prompt_cache_retention}"
+      FORBIDDEN_FAILOVER_AFTER: "${FORBIDDEN_FAILOVER_AFTER:-2}"
       # key 带 allow_ips 时，出口必须落在白名单里，否则上游 403
       NO_PROXY: "localhost,127.0.0.1,::1"
 
