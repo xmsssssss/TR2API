@@ -1178,6 +1178,17 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             return self._json(gw.REQLOG.summary(recent=n))
+        if path == "/api/gateway/daily":
+            gw = _gw()
+            if not gw:
+                return self._json({"ok": False, "error": "网关未加载"}, 500)
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            q = urllib.parse.parse_qs(qs)
+            try:
+                return self._json(gw.DAILY.query(days=(q.get("days") or ["30"])[0]))
+            except Exception as e:
+                return self._json({"ok": False,
+                                   "error": f"{type(e).__name__}: {e}"}, 500)
         if path == "/api/gateway/stats":
             # 趋势图用：直接调网关模块的 diag_stats（同一进程，不用绕 HTTP）。
             # 长窗口（>=1h）它会自动读分钟级 rollup，不受回读行数上限影响。

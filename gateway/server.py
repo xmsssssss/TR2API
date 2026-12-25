@@ -470,6 +470,7 @@ def _blank_agg():
 
 # 先占位：ReqLog 的后台线程一开始跑就会用到它（真实例在下面 Rollup 定义后绑定）。
 ROLLUP = None
+DAILY = None        # 每日请求数统计（DailyStats，在 Rollup 之后绑定）
 
 
 class ReqLog:
@@ -555,6 +556,11 @@ class ReqLog:
             if not _ROLLUP_ERR_LOGGED:      # 请求热路径：坏了也只报一次
                 _ROLLUP_ERR_LOGGED = True
                 log(f"[!] rollup 汇总失败（不影响这次请求，只报第一次）：{type(e).__name__}: {e}")
+        try:
+            if DAILY is not None:
+                DAILY.bump(rec)
+        except Exception:
+            pass
         # 落盘交给后台线程，请求线程不做文件 I/O
         try:
             self._q.put_nowait(json.dumps(rec, ensure_ascii=False))
@@ -588,6 +594,11 @@ class ReqLog:
             try:
                 if ROLLUP is not None:
                     ROLLUP.flush_ready()
+            except Exception:
+                pass
+            try:
+                if DAILY is not None:
+                    DAILY.flush_if_due(force=stopping)
             except Exception:
                 pass
             if stopping and self._q.empty():
@@ -992,6 +1003,197 @@ class Rollup:
 
 
 ROLLUP = Rollup()
+
+
+# ---------------------------------------------------------------- 每日请求数
+# 一天一行的累计：请求数 / 成功 / 失败 / 流式 / token / 总耗时。
+# 不复用 Rollup：它的内存桶写盘后会被弹掉、文件只读尾部 2MB，原始日志又按小时轮转，
+# 都撑不起「过去一个月每天多少请求」。这里单独存一个很小的 JSON（一天几十字节），
+# 历史不依赖任何日志文件，重启也不丢。
+DAILY_FILE = (os.environ.get("DAILY_STATS_FILE")
+              or os.path.join(os.path.dirname(os.path.abspath(REQ_FILE)) or GW_DATA,
+                              "stats-daily.json"))
+DAILY_KEEP_DAYS = int(os.environ.get("DAILY_KEEP_DAYS", "400"))
+DAILY_SAVE_INTERVAL = float(os.environ.get("DAILY_SAVE_INTERVAL", "5"))
+
+
+class DailyStats:
+    FIELDS = ("n", "ok", "fail", "stream", "pt", "ct", "tt", "cache", "sum")
+
+    def __init__(self, path=None, backfill_from=None):
+        self.path = path or DAILY_FILE
+        self.lock = threading.Lock()
+        self.days = {}            # "YYYY-MM-DD" -> {n, ok, fail, stream, pt, ct, tt, cache, sum}
+        self.dirty = False
+        self.last_save = 0.0
+        self.backfilled = 0
+        loaded = self._load()
+        if not loaded and backfill_from:
+            self._backfill(backfill_from)
+
+    @staticmethod
+    def _blank():
+        return {"n": 0, "ok": 0, "fail": 0, "stream": 0,
+                "pt": 0, "ct": 0, "tt": 0, "cache": 0, "sum": 0.0}
+
+    @staticmethod
+    def day_of(ts):
+        return time.strftime("%Y-%m-%d", time.localtime(float(ts)))
+
+    def _add(self, d, ts, ok, stream, pt, ct, tt, cache, secs, n=1, fail=None):
+        b = self.days.get(d)
+        if b is None:
+            b = self.days[d] = self._blank()
+        b["n"] += n
+        if fail is None:
+            b["ok" if ok else "fail"] += n
+        else:
+            b["ok"] += n - fail
+            b["fail"] += fail
+        b["stream"] += stream
+        b["pt"] += pt
+        b["ct"] += ct
+        b["tt"] += tt
+        b["cache"] += cache
+        b["sum"] += secs
+
+    def bump(self, rec):
+        # 口径同 Rollup / diag：只统计 /v1/*
+        if not str(rec.get("path") or "").startswith("/v1"):
+            return
+        try:
+            ts = float(rec.get("ts") or time.time())
+        except Exception:
+            ts = time.time()
+        d = self.day_of(ts)
+        with self.lock:
+            self._add(d, ts, bool(rec.get("ok")), 1 if rec.get("stream") else 0,
+                      int(rec.get("prompt_tokens") or 0),
+                      int(rec.get("completion_tokens") or 0),
+                      int(rec.get("total_tokens") or 0),
+                      int(rec.get("cached_tokens") or 0),
+                      float(rec.get("seconds") or 0))
+            self.dirty = True
+
+    def _load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                j = json.load(f)
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            log(f"[daily] 读 {self.path} 失败，按空重建：{type(e).__name__}: {e}")
+            return False
+        days = j.get("days") if isinstance(j, dict) else None
+        if not isinstance(days, dict):
+            return False
+        for d, b in days.items():
+            if isinstance(b, dict):
+                nb = self._blank()
+                for k in self.FIELDS:
+                    try:
+                        nb[k] = type(nb[k])(b.get(k) or 0)
+                    except Exception:
+                        pass
+                self.days[str(d)] = nb
+        return True
+
+    def _backfill(self, rollup_file):
+        """第一次启动：用已有的分钟级 rollup 文件把历史天数补出来（同一分钟取后写的那份）。"""
+        got = {}
+        try:
+            with open(rollup_file, "rb") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        b = json.loads(ln.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    m = int(b.get("m") or 0)
+                    if m:
+                        got[m] = b
+        except Exception:
+            return
+        with self.lock:
+            for m, b in got.items():
+                tok = b.get("tok") or [0, 0, 0, 0]
+                self._add(self.day_of(m), m, True, int(b.get("stream") or 0),
+                          int(tok[0]), int(tok[1]), int(tok[2]), int(tok[3]),
+                          float(b.get("sum") or 0), n=int(b.get("n") or 0),
+                          fail=int(b.get("fail") or 0))
+            self.backfilled = len(got)
+            self.dirty = bool(got)
+        if got:
+            log(f"[daily] 用 {len(got)} 分钟的 rollup 补出了 {len(self.days)} 天的历史")
+            self.flush_if_due(force=True)
+
+    def flush_if_due(self, force=False):
+        now = time.time()
+        with self.lock:
+            if not self.dirty:
+                return False
+            if not force and now - self.last_save < DAILY_SAVE_INTERVAL:
+                return False
+            keep = sorted(self.days)[-max(1, DAILY_KEEP_DAYS):]
+            for d in [d for d in self.days if d not in keep]:
+                self.days.pop(d, None)
+            snap = json.dumps({"v": 1, "days": self.days}, ensure_ascii=False,
+                              separators=(",", ":"))
+            self.dirty = False
+            self.last_save = now
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(snap)
+            os.replace(tmp, self.path)
+            return True
+        except Exception as e:
+            self.dirty = True
+            log(f"[daily] 写 {self.path} 失败：{type(e).__name__}: {e}")
+            return False
+
+    def query(self, days=30):
+        """最近 days 天（含今天），没请求的天补零，新的在前。"""
+        days = _as_int(days, 30, 1, 3650)
+        today = time.time()
+        out = []
+        with self.lock:
+            snap = {d: dict(b) for d, b in self.days.items()}
+        tot = self._blank()
+        for i in range(days):
+            ts = today - i * 86400
+            d = self.day_of(ts)
+            b = snap.get(d) or self._blank()
+            n = b["n"]
+            row = {"date": d, "today": i == 0, "requests": n, "ok": b["ok"],
+                   "failed": b["fail"],
+                   "success_rate": round(b["ok"] * 100.0 / n, 1) if n else None,
+                   "stream": b["stream"], "prompt_tokens": b["pt"],
+                   "completion_tokens": b["ct"], "total_tokens": b["tt"],
+                   "cached_tokens": b["cache"],
+                   "avg_seconds": round(b["sum"] / n, 2) if n else None}
+            out.append(row)
+            for k in self.FIELDS:
+                tot[k] += b[k]
+        n = tot["n"]
+        active = [r for r in out if r["requests"]]
+        return {"ok": True, "days": days, "rows": out,
+                "total": {"requests": n, "ok": tot["ok"], "failed": tot["fail"],
+                          "success_rate": round(tot["ok"] * 100.0 / n, 1) if n else None,
+                          "prompt_tokens": tot["pt"], "completion_tokens": tot["ct"],
+                          "total_tokens": tot["tt"], "cached_tokens": tot["cache"],
+                          "active_days": len(active),
+                          "avg_per_active_day": round(n / len(active)) if active else 0,
+                          "peak": (max(active, key=lambda r: r["requests"])["date"]
+                                   if active else None)},
+                "file": self.path, "tracked_days": len(snap),
+                "since": min(snap) if snap else None}
+
+
+DAILY = DailyStats(backfill_from=ROLLUP_FILE)
 
 
 def parse_usage(j):
@@ -6459,6 +6661,9 @@ DIAG_HELP = {
                     "top": "分组返回前几名 1..100，默认 20",
                     "model": "只看某个模型", "path": "只看某个路径前缀",
                     "scope": "v1（默认，只统计 /v1/* 真实调用）| all（连 /admin 的鉴权失败一起看）"}},
+        {"method": "GET", "path": "/admin/diag/daily",
+         "what": "每日请求数：按本地日期一天一行（请求/成功/失败/流式/token/平均耗时），不受日志轮转影响",
+         "params": {"days": "最近几天 1..3650，默认 30（没请求的天补零）"}},
         {"method": "GET", "path": "/admin/diag/errors",
          "what": "报错调试：按 kind 分类、按消息归并（次数/首末时间/样本 rid）、原始行",
          "params": {"window": "默认 24h",
@@ -7285,6 +7490,8 @@ class Handler(BaseHTTPRequestHandler):
                 buckets=q("buckets", "12"), top=q("top", "20"),
                 model=str(q("model", "") or ""), path=str(q("path", "") or ""),
                 scope=str(q("scope", "v1") or "v1")))
+        if sub in ("daily", "days", "day"):
+            return self._json(200, DAILY.query(days=q("days", "30")))
         if sub in ("errors", "error"):
             return self._json(200, diag_errors(
                 window=q("window", "24h"), kind=str(q("kind", "") or ""),

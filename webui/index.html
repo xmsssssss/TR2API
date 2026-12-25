@@ -560,6 +560,26 @@
   <div class="tabpage" id="page-usage" hidden>
     <section class="card">
       <div class="flexhead">
+        <h2>每日请求数</h2>
+        <div class="actions" style="display:flex;gap:8px;align-items:center;margin:0">
+          <span id="dailyNote" class="muted" style="font-size:12px"></span>
+          <select id="dailyDays" style="width:auto;padding:5px 9px;font-size:12.5px">
+            <option value="7">近 7 天</option>
+            <option value="14">近 14 天</option>
+            <option value="30" selected>近 30 天</option>
+            <option value="90">近 90 天</option>
+          </select>
+          <button id="refreshDaily" class="ghost mini">刷新</button>
+        </div>
+      </div>
+      <div class="kpis" id="kpiDaily"></div>
+      <div id="dailyTip" class="muted" style="font-size:12px;height:16px;margin:12px 0 4px">&nbsp;</div>
+      <canvas id="dailyCv" height="140" style="width:100%;height:140px"></canvas>
+      <div id="dailyWrap" class="muted" style="margin-top:12px">—</div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="flexhead">
         <h2>token 用量 · 请求记录 · 缓存命中</h2>
         <button id="refreshReq" class="ghost mini">刷新</button>
       </div>
@@ -783,7 +803,7 @@ function kpi(k, v, s, cls) {
 }
 
 /* ------------------------------------------------------------ tabs */
-const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi, usage: () => loadReqs(),
+const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi, usage: () => { loadDaily(); loadReqs(); },
                       ai: loadAiDoc };
 function showTab(name) {
   if (name === "reg") name = "api";
@@ -1901,6 +1921,120 @@ async function clearTokens() {
   await tokenAction({ action: "clear" }, "已清空，现在不校验");
 }
 
+/* ------------------------------------------------------------ 每日请求数 */
+let DAILY_CACHE = null;
+let DAILY_LOADING = false;
+async function loadDaily() {
+  if (DAILY_LOADING) return;
+  DAILY_LOADING = true;
+  try {
+    const days = ($("#dailyDays") && $("#dailyDays").value) || "30";
+    const r = await fetch("/api/gateway/daily?days=" + encodeURIComponent(days));
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "读取失败");
+    DAILY_CACHE = d;
+    renderDaily(d);
+  } catch (e) {
+    $("#kpiDaily").innerHTML = `<span class="muted">读取失败：${escapeHtml(e.message)}</span>`;
+  } finally {
+    DAILY_LOADING = false;
+  }
+}
+
+function renderDaily(d) {
+  const t = d.total || {};
+  const rows = d.rows || [];
+  const today = rows.find((r) => r.today) || {};
+  $("#kpiDaily").innerHTML =
+    kpi("今日请求", fmtNum(today.requests || 0),
+        today.requests ? `成功率 ${today.success_rate}% · 失败 ${today.failed}` : "今天还没有请求", "acc") +
+    kpi(`近 ${d.days} 天合计`, fmtNum(t.requests || 0),
+        `成功率 ${t.success_rate == null ? "—" : t.success_rate + "%"} · 失败 ${fmtNum(t.failed || 0)}`, "") +
+    kpi("日均（有请求的天）", fmtNum(t.avg_per_active_day || 0),
+        `活跃 ${t.active_days || 0} 天`, "") +
+    kpi("峰值日", t.peak || "—",
+        t.peak ? `${fmtNum((rows.find((r) => r.date === t.peak) || {}).requests)} 次` : "", "") +
+    kpi(`近 ${d.days} 天 tokens`, fmtNum((t.prompt_tokens || 0) + (t.completion_tokens || 0)),
+        `输入 ${fmtNum(t.prompt_tokens || 0)} · 输出 ${fmtNum(t.completion_tokens || 0)}`, "");
+  $("#dailyNote").textContent = d.since ? `统计自 ${d.since}` : "还没有统计数据";
+  drawDaily(d);
+  $("#dailyWrap").innerHTML = rows.length
+    ? `<table><thead><tr><th>日期</th><th>请求</th><th>成功</th><th>失败</th><th>成功率</th>
+         <th>流式</th><th>输入</th><th>输出</th><th>缓存</th><th>平均耗时</th></tr></thead><tbody>${
+      rows.map((r) => `<tr>
+        <td>${escapeHtml(r.date)}${r.today ? ' <span class="badge ok">今天</span>' : ""}</td>
+        <td><b>${fmtNum(r.requests)}</b></td>
+        <td class="muted">${fmtNum(r.ok)}</td>
+        <td class="muted">${r.failed ? `<span class="badge err">${fmtNum(r.failed)}</span>` : "0"}</td>
+        <td class="muted">${r.success_rate == null ? "—" : r.success_rate + "%"}</td>
+        <td class="muted">${fmtNum(r.stream)}</td>
+        <td class="muted">${fmtNum(r.prompt_tokens)}</td>
+        <td class="muted">${fmtNum(r.completion_tokens)}</td>
+        <td class="muted">${r.cached_tokens ? fmtNum(r.cached_tokens) : "—"}</td>
+        <td class="muted">${r.avg_seconds == null ? "—" : r.avg_seconds + "s"}</td>
+      </tr>`).join("")}</tbody></table>`
+    : '<span class="muted">还没有数据</span>';
+}
+
+let DAILY_HOVER = -1;
+function drawDaily(d, hover) {
+  const cv = $("#dailyCv");
+  if (!cv || !cv.getContext) return;
+  const rows = (d.rows || []).slice().reverse();      // 旧 → 新
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 600, h = 140;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  if (!rows.length) return;
+  const accent = trendColor("--accent", "#22d3ee"), err = trendColor("--err", "#f87171");
+  const txt = trendColor("--dim", "#8b9bb4");
+  const padL = 40, padB = 18, padT = 6;
+  const pw = w - padL - 6, ph = h - padB - padT;
+  const mx = Math.max(1, ...rows.map((r) => r.requests));
+  const bw = pw / rows.length;
+  g.font = "11px system-ui, sans-serif";
+  g.fillStyle = txt;
+  g.textAlign = "right";
+  g.fillText(fmtNum(mx), padL - 4, padT + 9);
+  g.fillText("0", padL - 4, padT + ph);
+  rows.forEach((r, i) => {
+    const x = padL + i * bw + bw * 0.15, bwi = bw * 0.7;
+    const hh = ph * r.requests / mx, hf = ph * r.failed / mx;
+    g.globalAlpha = i === (hover == null ? DAILY_HOVER : hover) ? 1 : 0.8;
+    g.fillStyle = accent;
+    g.fillRect(x, padT + ph - hh, bwi, Math.max(0, hh - hf));
+    if (hf > 0) { g.fillStyle = err; g.fillRect(x, padT + ph - hf, bwi, hf); }
+    g.globalAlpha = 1;
+  });
+  g.fillStyle = txt;
+  g.textAlign = "center";
+  const step = Math.max(1, Math.ceil(rows.length / Math.max(2, Math.floor(pw / 56))));
+  rows.forEach((r, i) => {
+    if (i % step === 0 || i === rows.length - 1)
+      g.fillText(r.date.slice(5), padL + i * bw + bw / 2, h - 4);
+  });
+}
+
+function dailyHover(ev) {
+  if (!DAILY_CACHE) return;
+  const cv = $("#dailyCv");
+  const rows = (DAILY_CACHE.rows || []).slice().reverse();
+  const rect = cv.getBoundingClientRect();
+  const bw = (rect.width - 46) / rows.length;
+  const i = Math.floor((ev.clientX - rect.left - 40) / bw);
+  if (i < 0 || i >= rows.length) return;
+  const r = rows[i];
+  $("#dailyTip").textContent =
+    `${r.date} · 请求 ${fmtNum(r.requests)} · 失败 ${fmtNum(r.failed)} · ` +
+    `输入 ${fmtNum(r.prompt_tokens)} / 输出 ${fmtNum(r.completion_tokens)} tokens`;
+  if (i !== DAILY_HOVER) { DAILY_HOVER = i; drawDaily(DAILY_CACHE, i); }
+}
+
 /* ------------------------------------------------------------ 请求记录 */
 let REQ_LOADING = false;
 async function loadReqs() {
@@ -2336,6 +2470,13 @@ $("#poolSearch").addEventListener("input", () => {
   POOL_SEARCH_TIMER = setTimeout(() => { PAGER.pool.page = 1; loadApi(false); }, 250);
 });
 $("#refreshReq").addEventListener("click", loadReqs);
+$("#refreshDaily").addEventListener("click", loadDaily);
+$("#dailyDays").addEventListener("change", loadDaily);
+$("#dailyCv").addEventListener("mousemove", dailyHover);
+$("#dailyCv").addEventListener("mouseleave", () => {
+  $("#dailyTip").innerHTML = "&nbsp;";
+  if (DAILY_HOVER !== -1 && DAILY_CACHE) { DAILY_HOVER = -1; drawDaily(DAILY_CACHE, -1); }
+});
 $("#trendWin").addEventListener("change", loadTrend);
 $("#trendCv").addEventListener("mousemove", trendHover);
 $("#trendCv").addEventListener("mouseleave", () => {
@@ -2344,6 +2485,8 @@ $("#trendCv").addEventListener("mouseleave", () => {
 });
 // 窗口尺寸变了要重画：canvas 是按 clientWidth 现算的，不重画会被拉伸成模糊的
 window.addEventListener("resize", () => {
+  const dcv = $("#dailyCv");
+  if (DAILY_CACHE && dcv && dcv.offsetParent) drawDaily(DAILY_CACHE);
   const cv = $("#trendCv");
   if (TREND_CACHE && cv && cv.offsetParent) drawTrend(TREND_CACHE);
 });
@@ -2428,7 +2571,7 @@ $("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent)
     if (t === "stats") loadStats();
     else if (t === "keys") loadKeys();
     else if (t === "api" && !API_LOADING) loadApi(true);
-    else if (t === "usage") loadReqs();
+    else if (t === "usage") { loadReqs(); loadDaily(); }
   }, 15000);
 })();
 </script>
