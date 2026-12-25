@@ -2135,13 +2135,14 @@ function renderReqs(d) {
   const rows = d.recent || [];
   const ps = pageSlice(rows, "req");
   $("#reqWrap").innerHTML = rows.length
-    ? `<table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>耗时</th>
+    ? `<table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>耗时</th><th>首字</th>
          <th>输入</th><th>输出</th><th>缓存</th><th>号池 key</th><th>说明</th></tr></thead>
        <tbody>${ps.rows.map((r) => `<tr>
         <td class="muted">${escapeHtml(r.at || "")}</td>
         <td><code>${escapeHtml(r.model || "—")}</code>${r.stream ? ' <span class="badge">流</span>' : ""}</td>
         <td>${r.ok ? `<span class="badge ok">${r.status}</span>` : `<span class="badge err">${escapeHtml(String(r.status || "—"))}</span>`}</td>
         <td class="muted">${(r.seconds || 0).toFixed ? (r.seconds || 0).toFixed(2) : r.seconds}s</td>
+        <td class="muted">${r.ttft == null ? "—" : Number(r.ttft).toFixed(2) + "s"}${r.ttft_raw != null ? ` <span class="badge" title="面板「首字时间范围」口径；真实首字 ${Number(r.ttft_raw).toFixed(2)}s">真实 ${Number(r.ttft_raw).toFixed(1)}s</span>` : ""}</td>
         <td class="muted">${fmtNum(r.prompt_tokens)}</td>
         <td class="muted">${fmtNum(r.completion_tokens)}</td>
         <td class="muted">${r.cached_tokens ? `<b>${fmtNum(r.cached_tokens)}</b>` : "—"}</td>

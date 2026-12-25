@@ -5644,7 +5644,7 @@ def _diag_norm_msg(s):
 
 def _diag_row(r):
     d = {k: r.get(k) for k in ("rid", "at", "ts", "path", "model", "status", "ok",
-                               "stream", "seconds", "ttft", "prompt_tokens",
+                               "stream", "seconds", "ttft", "ttft_raw", "prompt_tokens",
                                "completion_tokens", "total_tokens", "cached_tokens",
                                "has_usage", "finish", "key", "err")}
     d["kind"] = _diag_kind(r)
@@ -5814,6 +5814,9 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
     # 首字延迟：只统计真测到的行（老日志没有这个字段）。它和总时长是两件事：
     # 总时长 143s + ttft 0.4s = 上游吐字慢；总时长 143s + ttft 120s = 上游不开口。
     tt = [float(r["ttft"]) for r in rows if r.get("ttft") is not None]
+    # 真实首字：被范围口径改写过的行用 ttft_raw，没改写的行 ttft 就是真实值
+    tr = [float(r["ttft_raw"] if r.get("ttft_raw") is not None else r["ttft"])
+          for r in rows if r.get("ttft") is not None]
     toks = {f: sum(int(r.get(f) or 0) for r in rows) for f in USAGE_FIELDS}
     totals = {
         "requests": n, "ok": ok, "failed": n - ok,
@@ -5844,6 +5847,10 @@ def diag_stats(window="1h", group="model", buckets=12, top=20, model="", path=""
         "ttft_sample": len(tt),
         "ttft_p50": _pct(tt, 0.5), "ttft_p95": _pct(tt, 0.95),
         "ttft_max": round(max(tt), 3) if tt else 0.0,
+        # 真实口径（不受「首字时间范围」影响）+ 被改写的条数
+        "ttft_real_p50": _pct(tr, 0.5), "ttft_real_p95": _pct(tr, 0.95),
+        "ttft_real_max": round(max(tr), 3) if tr else 0.0,
+        "ttft_clamped": sum(1 for r in rows if r.get("ttft_raw") is not None),
     }
     tokens = dict(toks)
     tokens["cache_rate"] = (round(tokens["cached_tokens"] * 100.0 / tokens["prompt_tokens"], 1)
@@ -7535,6 +7542,10 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             if ttft is not None:
                 # 面板上的「首字时间范围」在这里生效：快的原样记，慢的按范围随机。
                 rec["ttft"] = round(float(_ttft_clamp(ttft)), 3)
+                # 真实首字永远另存一份：面板口径（ttft）被范围改写过的话，
+                # 事后还能对得上上游到底多久才开口。没改写就不重复写。
+                if rec["ttft"] != round(float(ttft), 3):
+                    rec["ttft_raw"] = round(float(ttft), 3)
             # 没有 usage 时记下「为什么没有」（见 /admin/diag/stats?group=no_usage）。
             # 只有确实拿不到的情况下才写，免得给正常行加噪声。
             if usage_missing and not usage:
