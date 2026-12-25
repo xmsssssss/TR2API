@@ -497,12 +497,14 @@
         <div style="flex:2;min-width:220px">
           <div class="check" style="margin-top:0">
             <input id="ttftClampEnabled" type="checkbox" />
-            <label for="ttftClampEnabled" style="margin:0;color:var(--txt)">首字时间范围（TTFT 记录口径，默认关闭）</label>
+            <label for="ttftClampEnabled" style="margin:0;color:var(--txt)">首字时间范围（下游首包 + 记录口径，默认关闭）</label>
           </div>
           <div class="hint" style="margin-top:4px">
-            实际首字 <b>小于上限</b> 就照实记；<b>大于等于上限</b> 则在 [下限, 上限] 里随机取一个记。
-            只改请求记录 / 统计面板里的 <code>ttft</code>，不影响下游实际响应速度，
-            也不改总时长 <code>seconds</code>（上游真慢，总时长照旧看得出来）。
+            每次请求在 [下限, 上限] 里抽一个目标值：上游在目标之前开口就照实转发；
+            <b>到点还没开口就先发一帧无正文心跳</b>，下游测到的首包时间就是目标值。
+            面板记录的 <code>ttft</code> 与之一致，真实首字另存 <code>ttft_raw</code>。
+            正文仍按真实时刻到达，总时长 <code>seconds</code> 不变。
+            下游若只认「第一个带内容的 chunk」，它测到的还是真实值 —— 心跳只能挪首包。
           </div>
         </div>
         <div style="max-width:120px">

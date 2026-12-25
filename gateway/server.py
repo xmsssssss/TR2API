@@ -2632,31 +2632,24 @@ def _early_hb_delay():
     return True, random.uniform(lo, hi)
 
 
-def _ttft_clamp(v):
-    """把要写进请求记录的首字延迟按策略钳一下，返回新的秒数。
+_TTFT_CTX = threading.local()
 
-    口径（来自面板「首字时间范围」）：
-      · 实际首字 < 范围上限 → 原样返回，别动快的请求；
-      · 实际首字 >= 范围上限 → 在 [下限, 上限] 里随机取一个。
-    只影响「写进 requests.jsonl / 统计面板」的那个数（下游从来没拿到过 ttft，
-    网关的 SSE 里不带这个字段），上游真实的慢也不会被这里掩盖掉：它照旧
-    反映在 `seconds` 总时长上。
+
+def _ttft_target(t0=None):
+    """本次请求的「目标首字」秒数（策略关闭时返回 None）。
+
+    目标在请求开始时（按 t0 认）抽一次、整个请求复用同一个值：
+    发心跳的时机 = 写进请求记录的 ttft = 面板上那个数。三者必须一致，
+    不能各抽各的随机数。
     """
-    if v is None:
-        return v
-    p = _policy
-    if not bool(p.get("ttft_clamp_enabled", TTFT_CLAMP_ENABLED)):
-        return v
+    if not bool(_policy.get("ttft_clamp_enabled", TTFT_CLAMP_ENABLED)):
+        return None
     try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return v
-    try:
-        lo = float(p.get("ttft_clamp_min", TTFT_CLAMP_MIN))
+        lo = float(_policy.get("ttft_clamp_min", TTFT_CLAMP_MIN))
     except (TypeError, ValueError):
         lo = TTFT_CLAMP_MIN
     try:
-        hi = float(p.get("ttft_clamp_max", TTFT_CLAMP_MAX))
+        hi = float(_policy.get("ttft_clamp_max", TTFT_CLAMP_MAX))
     except (TypeError, ValueError):
         hi = TTFT_CLAMP_MAX
     if lo < 0:
@@ -2664,11 +2657,41 @@ def _ttft_clamp(v):
     if hi < lo:
         hi = lo
     if hi <= 0:
-        return v                      # 上限 0 = 没配范围，按关闭处理
-    if f < hi:
-        return v
+        return None                   # 上限 0 = 没配范围，按关闭处理
+    if t0 is not None and getattr(_TTFT_CTX, "t0", None) == t0:
+        cached = getattr(_TTFT_CTX, "target", None)
+        if cached is not None:
+            return cached
     import random
-    return round(random.uniform(lo, hi), 3)
+    t = round(random.uniform(lo, hi), 3)
+    if t0 is not None:
+        _TTFT_CTX.t0 = t0
+        _TTFT_CTX.target = t
+    return t
+
+
+def _ttft_clamp(v, t0=None):
+    """把首字延迟按策略折成「目标值」：真实值 < 目标 → 原样；否则取目标。
+
+    口径（来自面板「首字时间范围」）：
+      · 实际首字 < 目标（随机抽自 [下限, 上限]）→ 原样返回，别动快的请求；
+      · 实际首字 >= 目标 → 返回这个目标值。
+    目标同时在两个地方生效（同一个数）：
+      1) 等首帧时到点还没开口 → 先发一帧无正文心跳，下游的首包时间就是它；
+      2) 写进 requests.jsonl 的 `ttft` 也是它（真实值另存 `ttft_raw`）。
+    所以面板上的数与下游实测（首字节）是这个数；上游真实的慢仍能从
+    `ttft_raw` 和 `seconds` 总时长里查到。
+    """
+    if v is None:
+        return v
+    t = _ttft_target(t0)
+    if t is None:
+        return v
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return v
+    return v if f < t else t
 
 
 def load_policy():
@@ -7541,7 +7564,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             # 事后完全分不出来（只能靠猜）。只在真测到的时候写这个字段。
             if ttft is not None:
                 # 面板上的「首字时间范围」在这里生效：快的原样记，慢的按范围随机。
-                rec["ttft"] = round(float(_ttft_clamp(ttft)), 3)
+                rec["ttft"] = round(float(_ttft_clamp(ttft, t0)), 3)
                 # 真实首字永远另存一份：面板口径（ttft）被范围改写过的话，
                 # 事后还能对得上上游到底多久才开口。没改写就不重复写。
                 if rec["ttft"] != round(float(ttft), 3):
@@ -7719,6 +7742,11 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 2) 后续等待期间仍按 SSE_KEEPALIVE_INTERVAL 发 `: keepalive\n\n` 防反代超时断连。
                 resp = None
                 eh_on, eh_wait = _early_hb_delay() if stream_req else (False, 0.0)
+                # 「首字时间范围」优先：目标值比提前心跳更早到，就先按目标发。
+                # 这样上游连响应头都迟迟不给的场合，下游首包也落在范围内。
+                _tgt_hdr = _ttft_target(t0) if stream_req else None
+                if _tgt_hdr is not None and (not eh_on or _tgt_hdr < eh_wait):
+                    eh_on, eh_wait = True, max(0.0, _tgt_hdr)
                 use_wait_thread = stream_req and (SSE_KEEPALIVE_INTERVAL > 0 or eh_on)
                 if use_wait_thread:
                     hb_stop = threading.Event()
@@ -8366,15 +8394,54 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         # 所以把它挂起，收尾时统一发 —— 顺序变成 ...增量...，finish_reason，[DONE]。
         hold_done = STREAM_FINISH_FIX and chat_shape
 
+        # ——「首字时间范围」真正下发到下游的那一段 ——
+        # 目标值在请求开始时已经抽好（_ttft_target 按 t0 缓存）：
+        #   · 上游在目标之前开口 → 原样转发，下游看到的就是真实首字；
+        #   · 到点还没开口 → 先发一帧无正文心跳，下游的首包时间就是目标值。
+        # 心跳不是「凭空造内容」：chat 发空 delta 帧、responses 发 SSE 注释，
+        # 正文仍然在真实时刻到达，只是下游的「首包」被挪到了范围内。
+        # 只要下游按「收到第一个字节/第一个 chunk」计时，这个口径就生效；
+        # 若下游硬要求「第一个带内容的 chunk」，那它测到的仍是真实值。
+        _hb_tgt = _ttft_target(t_start)
+        _hb_stop = threading.Event()        # 首帧到了/流结束 → 取消心跳
+        _hb_lock = threading.Lock()         # 心跳线程与主循环都会写 wfile
+
+        def _hb_worker(tgt):
+            if _hb_stop.wait(max(0.0, tgt - (time.time() - t_start))):
+                return
+            m = ""
+            if isinstance(req, dict):
+                m = req.get("model") or ""
+            try:
+                if chat_shape:
+                    payload = (b'data: {"id":"chatcmpl-hb","object":"chat.completion.chunk",'
+                               b'"created":' + str(int(time.time())).encode() +
+                               b',"model":' + json.dumps(m).encode("utf-8") +
+                               b',"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n')
+                else:
+                    payload = b": keepalive\n\n"
+                with _hb_lock:
+                    if _hb_stop.is_set():
+                        return
+                    self.wfile.write(b"%x\r\n" % len(payload) + payload + b"\r\n")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
         def _emit(raw):
             if not raw:
                 return True
             try:
-                self.wfile.write(b"%x\r\n" % len(raw) + raw + b"\r\n")
-                self.wfile.flush()
+                with _hb_lock:
+                    self.wfile.write(b"%x\r\n" % len(raw) + raw + b"\r\n")
+                    self.wfile.flush()
+                    _hb_stop.set()          # 下游已经拿到真字节，心跳不用再发
                 return True
             except OSError:
                 return False
+
+        if _hb_tgt is not None:
+            threading.Thread(target=_hb_worker, args=(_hb_tgt,), daemon=True).start()
 
         def _scan(raw):
             """切出 raw 里的整行并处理，返回（可直接写出的字节, 剩余未成行的尾巴）。
@@ -8530,6 +8597,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         except Exception as e:
             log(f"[!] 流式转发异常（{type(e).__name__}: {e}）")
 
+        _hb_stop.set()          # 流读完了，别再让心跳线程往一个收尾中的响应里写
         # —— 收尾：补帧 + 保证 chunked 正常结束 ——
         tail, padded = b"", []
         if hold_done and not saw_finish:
