@@ -493,6 +493,27 @@
           <input id="earlyHbMax" type="number" min="0" max="300" step="0.1" value="2.0" />
         </div>
       </div>
+      <div class="row" style="margin-top:12px;align-items:flex-end;border-top:1px dashed var(--line);padding-top:12px">
+        <div style="flex:2;min-width:220px">
+          <div class="check" style="margin-top:0">
+            <input id="ttftClampEnabled" type="checkbox" />
+            <label for="ttftClampEnabled" style="margin:0;color:var(--txt)">首字时间范围（TTFT 记录口径，默认关闭）</label>
+          </div>
+          <div class="hint" style="margin-top:4px">
+            实际首字 <b>小于上限</b> 就照实记；<b>大于等于上限</b> 则在 [下限, 上限] 里随机取一个记。
+            只改请求记录 / 统计面板里的 <code>ttft</code>，不影响下游实际响应速度，
+            也不改总时长 <code>seconds</code>（上游真慢，总时长照旧看得出来）。
+          </div>
+        </div>
+        <div style="max-width:120px">
+          <label for="ttftClampMin">下限 (s)</label>
+          <input id="ttftClampMin" type="number" min="0" max="600" step="0.1" value="0.5" />
+        </div>
+        <div style="max-width:120px">
+          <label for="ttftClampMax">上限 (s)</label>
+          <input id="ttftClampMax" type="number" min="0" max="600" step="0.1" value="2.0" />
+        </div>
+      </div>
     </section>
 
     <section class="card" style="margin-top:16px">
@@ -1732,6 +1753,13 @@ function renderPolicy(p) {
   if ($("#earlyHbMax") && document.activeElement !== $("#earlyHbMax")) {
     $("#earlyHbMax").value = p.early_heartbeat_max == null ? "2.0" : String(p.early_heartbeat_max);
   }
+  if ($("#ttftClampEnabled")) $("#ttftClampEnabled").checked = !!p.ttft_clamp_enabled;
+  if ($("#ttftClampMin") && document.activeElement !== $("#ttftClampMin")) {
+    $("#ttftClampMin").value = p.ttft_clamp_min == null ? "0.5" : String(p.ttft_clamp_min);
+  }
+  if ($("#ttftClampMax") && document.activeElement !== $("#ttftClampMax")) {
+    $("#ttftClampMax").value = p.ttft_clamp_max == null ? "2.0" : String(p.ttft_clamp_max);
+  }
   $("#policyHint").innerHTML = p.free_only
     ? `当前<b>只放行</b>名字含 <code>${escapeHtml((p.pattern || []).join(" / "))}</code> 的模型；` +
       "其他模型返回 <code>403 model_not_allowed</code>，不消耗号池；<code>/v1/models</code> 也只列出这些。"
@@ -1760,6 +1788,9 @@ async function applyPolicy() {
     early_heartbeat_enabled: $("#earlyHbEnabled") ? $("#earlyHbEnabled").checked : false,
     early_heartbeat_min: $("#earlyHbMin") ? Number($("#earlyHbMin").value || 0.5) : 0.5,
     early_heartbeat_max: $("#earlyHbMax") ? Number($("#earlyHbMax").value || 2.0) : 2.0,
+    ttft_clamp_enabled: $("#ttftClampEnabled") ? $("#ttftClampEnabled").checked : false,
+    ttft_clamp_min: $("#ttftClampMin") ? Number($("#ttftClampMin").value || 0.5) : 0.5,
+    ttft_clamp_max: $("#ttftClampMax") ? Number($("#ttftClampMax").value || 2.0) : 2.0,
   };
   try {
     const r = await fetch("/api/gateway/policy", {
@@ -1770,7 +1801,11 @@ async function applyPolicy() {
     if (!d.ok) throw new Error(d.error || "保存失败");
     renderPolicy(d);
     toast((d.free_only ? "已限制为 " + d.pattern.join("/") + " 模型" : "已解除模型限制") +
-          " · 缓存默认比例 " + fmtRatio(d.cache_ratio));
+          " · 缓存默认比例 " + fmtRatio(d.cache_ratio) +
+          (d.ttft_clamp_enabled
+            ? " · 首字时间钳到 [" + Number(d.ttft_clamp_min).toFixed(2) + ", " +
+              Number(d.ttft_clamp_max).toFixed(2) + "]s"
+            : ""));
     loadApi();
   } catch (e) {
     toast(String(e.message || e));

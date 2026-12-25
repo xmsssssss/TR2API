@@ -1643,6 +1643,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "网关未加载"}, 500)
             fo = body.get("free_only")
             eh_en = body.get("early_heartbeat_enabled")
+            tc_en = body.get("ttft_clamp_enabled")
             try:
                 # 缓存口径固定「按上游命中缩放」，这里只传默认比例；
                 # 每条对外 key 的比例走 /api/gateway/token 的 ratio 动作。
@@ -1651,7 +1652,10 @@ class Handler(BaseHTTPRequestHandler):
                                    cache_ratio=body.get("cache_ratio"),
                                    early_heartbeat_enabled=(None if eh_en is None else bool(eh_en)),
                                    early_heartbeat_min=body.get("early_heartbeat_min"),
-                                   early_heartbeat_max=body.get("early_heartbeat_max"))
+                                   early_heartbeat_max=body.get("early_heartbeat_max"),
+                                   ttft_clamp_enabled=(None if tc_en is None else bool(tc_en)),
+                                   ttft_clamp_min=body.get("ttft_clamp_min"),
+                                   ttft_clamp_max=body.get("ttft_clamp_max"))
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             except gw.PolicyWriteError as e:

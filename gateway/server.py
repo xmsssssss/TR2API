@@ -2632,6 +2632,45 @@ def _early_hb_delay():
     return True, random.uniform(lo, hi)
 
 
+def _ttft_clamp(v):
+    """把要写进请求记录的首字延迟按策略钳一下，返回新的秒数。
+
+    口径（来自面板「首字时间范围」）：
+      · 实际首字 < 范围上限 → 原样返回，别动快的请求；
+      · 实际首字 >= 范围上限 → 在 [下限, 上限] 里随机取一个。
+    只影响「写进 requests.jsonl / 统计面板」的那个数（下游从来没拿到过 ttft，
+    网关的 SSE 里不带这个字段），上游真实的慢也不会被这里掩盖掉：它照旧
+    反映在 `seconds` 总时长上。
+    """
+    if v is None:
+        return v
+    p = _policy
+    if not bool(p.get("ttft_clamp_enabled", TTFT_CLAMP_ENABLED)):
+        return v
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return v
+    try:
+        lo = float(p.get("ttft_clamp_min", TTFT_CLAMP_MIN))
+    except (TypeError, ValueError):
+        lo = TTFT_CLAMP_MIN
+    try:
+        hi = float(p.get("ttft_clamp_max", TTFT_CLAMP_MAX))
+    except (TypeError, ValueError):
+        hi = TTFT_CLAMP_MAX
+    if lo < 0:
+        lo = 0.0
+    if hi < lo:
+        hi = lo
+    if hi <= 0:
+        return v                      # 上限 0 = 没配范围，按关闭处理
+    if f < hi:
+        return v
+    import random
+    return round(random.uniform(lo, hi), 3)
+
+
 def load_policy():
     """gateway/policy.json：
     {"free_only": true, "pattern": ["free"], "cache_ratio": 0.1}
@@ -2686,11 +2725,25 @@ def load_policy():
         eh_max = max(eh_min, float(d.get("early_heartbeat_max", EARLY_HEARTBEAT_MAX)))
     except (TypeError, ValueError):
         eh_max = max(eh_min, EARLY_HEARTBEAT_MAX)
+    tc_en = d.get("ttft_clamp_enabled")
+    if tc_en is None:
+        tc_en = bool(TTFT_CLAMP_ENABLED)
+    try:
+        tc_min = max(0.0, float(d.get("ttft_clamp_min", TTFT_CLAMP_MIN)))
+    except (TypeError, ValueError):
+        tc_min = max(0.0, TTFT_CLAMP_MIN)
+    try:
+        tc_max = max(tc_min, float(d.get("ttft_clamp_max", TTFT_CLAMP_MAX)))
+    except (TypeError, ValueError):
+        tc_max = max(tc_min, TTFT_CLAMP_MAX)
     _policy = {"free_only": bool(fo), "pattern": pats or ["free"],
                "cache_ratio": cr, "cache_mode": "scale",
                "early_heartbeat_enabled": bool(eh_en),
                "early_heartbeat_min": round(eh_min, 2),
-               "early_heartbeat_max": round(eh_max, 2)}
+               "early_heartbeat_max": round(eh_max, 2),
+               "ttft_clamp_enabled": bool(tc_en),
+               "ttft_clamp_min": round(tc_min, 3),
+               "ttft_clamp_max": round(tc_max, 3)}
     return _policy
 
 
@@ -2799,7 +2852,8 @@ def policy_storage():
 
 
 def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None,
-                early_heartbeat_enabled=None, early_heartbeat_min=None, early_heartbeat_max=None):
+                early_heartbeat_enabled=None, early_heartbeat_min=None, early_heartbeat_max=None,
+                ttft_clamp_enabled=None, ttft_clamp_min=None, ttft_clamp_max=None):
     global _policy
     d = dict(_policy)
     if free_only is not None:
@@ -2840,6 +2894,26 @@ def save_policy(free_only=None, pattern=None, cache_ratio=None, cache_mode=None,
         d["early_heartbeat_max"] = round(v, 2)
     if d.get("early_heartbeat_max", 0) < d.get("early_heartbeat_min", 0):
         d["early_heartbeat_max"] = d.get("early_heartbeat_min", 0)
+    if ttft_clamp_enabled is not None:
+        d["ttft_clamp_enabled"] = bool(ttft_clamp_enabled)
+    if ttft_clamp_min is not None:
+        try:
+            v = float(ttft_clamp_min)
+        except (TypeError, ValueError):
+            raise ValueError("ttft_clamp_min 必须是 >= 0 的数字")
+        if v < 0 or v > 600:
+            raise ValueError("ttft_clamp_min 必须在 0~600 秒之间")
+        d["ttft_clamp_min"] = round(v, 3)
+    if ttft_clamp_max is not None:
+        try:
+            v = float(ttft_clamp_max)
+        except (TypeError, ValueError):
+            raise ValueError("ttft_clamp_max 必须是 >= 0 的数字")
+        if v < 0 or v > 600:
+            raise ValueError("ttft_clamp_max 必须在 0~600 秒之间")
+        d["ttft_clamp_max"] = round(v, 3)
+    if d.get("ttft_clamp_max", 0) < d.get("ttft_clamp_min", 0):
+        d["ttft_clamp_max"] = d.get("ttft_clamp_min", 0)
     _policy = d                       # 先让本进程按新值走，落盘成不成都不白设
     tmp = f"{POLICY_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
@@ -4261,6 +4335,12 @@ SSE_KEEPALIVE_INTERVAL = float(os.environ.get("SSE_KEEPALIVE_INTERVAL", "15"))
 EARLY_HEARTBEAT_ENABLED = int(os.environ.get("EARLY_HEARTBEAT_ENABLED", "0"))
 EARLY_HEARTBEAT_MIN = float(os.environ.get("EARLY_HEARTBEAT_MIN", "0.5"))
 EARLY_HEARTBEAT_MAX = float(os.environ.get("EARLY_HEARTBEAT_MAX", "2.0"))
+# 首字时间（TTFT）范围钳制：只改「写进请求记录 / 统计面板的那个数」，不影响下游。
+#   实际首字 < 上限 → 原样记录；实际首字 >= 上限 → 在 [下限, 上限] 里随机取一个。
+# 默认关闭（0）；上限 <= 0 也等于关闭。面板「OpenAI 接口 → 首字时间范围」可改，改完立即生效。
+TTFT_CLAMP_ENABLED = int(os.environ.get("TTFT_CLAMP_ENABLED", "0"))
+TTFT_CLAMP_MIN = float(os.environ.get("TTFT_CLAMP_MIN", "0.5"))
+TTFT_CLAMP_MAX = float(os.environ.get("TTFT_CLAMP_MAX", "2.0"))
 # pool_state.json 异步防抖落盘间隔（秒），0=同步立即写
 STATE_SAVE_DEBOUNCE = float(os.environ.get("STATE_SAVE_DEBOUNCE", "1.0"))
 # 非流式生成 max_tokens 上限（upstream 超过 65536 会回 400）
@@ -6313,6 +6393,9 @@ def diag_overview():
             "early_heartbeat_enabled": bool(_policy.get("early_heartbeat_enabled", False)),
             "early_heartbeat_min": _policy.get("early_heartbeat_min", EARLY_HEARTBEAT_MIN),
             "early_heartbeat_max": _policy.get("early_heartbeat_max", EARLY_HEARTBEAT_MAX),
+            "ttft_clamp_enabled": bool(_policy.get("ttft_clamp_enabled", False)),
+            "ttft_clamp_min": _policy.get("ttft_clamp_min", TTFT_CLAMP_MIN),
+            "ttft_clamp_max": _policy.get("ttft_clamp_max", TTFT_CLAMP_MAX),
             "state_save_debounce": STATE_SAVE_DEBOUNCE,
         },
         "resources": {"fd": fd, "persist": ps2},
@@ -7342,7 +7425,10 @@ class Handler(BaseHTTPRequestHandler):
                             cache_mode=d.get("cache_mode"),
                             early_heartbeat_enabled=(None if d.get("early_heartbeat_enabled") is None else bool(d.get("early_heartbeat_enabled"))),
                             early_heartbeat_min=d.get("early_heartbeat_min"),
-                            early_heartbeat_max=d.get("early_heartbeat_max"))
+                            early_heartbeat_max=d.get("early_heartbeat_max"),
+                            ttft_clamp_enabled=(None if d.get("ttft_clamp_enabled") is None else bool(d.get("ttft_clamp_enabled"))),
+                            ttft_clamp_min=d.get("ttft_clamp_min"),
+                            ttft_clamp_max=d.get("ttft_clamp_max"))
         except ValueError as e:
             return self._json(400, {"ok": False, "error": str(e)})
         except PolicyWriteError as e:
@@ -7447,7 +7533,8 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             # 首字延迟：不记录它，「p95 143s」到底是上游迟迟不开口、还是吐字慢，
             # 事后完全分不出来（只能靠猜）。只在真测到的时候写这个字段。
             if ttft is not None:
-                rec["ttft"] = round(float(ttft), 3)
+                # 面板上的「首字时间范围」在这里生效：快的原样记，慢的按范围随机。
+                rec["ttft"] = round(float(_ttft_clamp(ttft)), 3)
             # 没有 usage 时记下「为什么没有」（见 /admin/diag/stats?group=no_usage）。
             # 只有确实拿不到的情况下才写，免得给正常行加噪声。
             if usage_missing and not usage:
