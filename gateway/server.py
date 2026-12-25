@@ -1200,14 +1200,23 @@ def _hit_max_tokens(req, usage):
     return done >= limit
 
 
-def inject_usage(body):
-    """流式请求自动补 stream_options.include_usage，否则拿不到 token 用量。"""
+def inject_usage(body, path=""):
+    """流式请求自动补 stream_options.include_usage，否则拿不到 token 用量。
+
+    /v1/responses 上游不认 stream_options（400 unsupported Responses fields），
+    用量走 response.completed 事件，所以那条路径不补，客户端带了的还要剔掉。
+    """
     if not body:
         return body, None
     try:
         j = json.loads(body.decode("utf-8"))
     except Exception:
         return body, None
+    if isinstance(j, dict) and path and _is_resp_path(path):
+        if "stream_options" in j:
+            j.pop("stream_options", None)
+            return json.dumps(j, ensure_ascii=False).encode("utf-8"), j
+        return body, j
     if not isinstance(j, dict) or not j.get("stream"):
         return body, j
     so = j.get("stream_options")
@@ -1227,7 +1236,7 @@ def agg_kind(path):
     return ""
 
 
-def to_stream_body(body):
+def to_stream_body(body, path=""):
     """把非流式请求体改成 stream=true + include_usage。失败返回 (None, None)。"""
     try:
         j = json.loads(body.decode("utf-8"))
@@ -1235,7 +1244,7 @@ def to_stream_body(body):
         return None, None
     if not isinstance(j, dict):
         return None, None
-    return inject_usage(json.dumps({**j, "stream": True}, ensure_ascii=False).encode("utf-8"))
+    return inject_usage(json.dumps({**j, "stream": True}, ensure_ascii=False).encode("utf-8"), path)
 
 
 def _read_some(resp, n):
@@ -1704,6 +1713,33 @@ def _tool_ids_after(msgs, i):
     return out
 
 
+def _norm_tool_args(a):
+    """tool_call.arguments 必须是「JSON 对象字符串」，其它写法都修成这个形状。"""
+    if isinstance(a, dict):
+        return json.dumps(a, ensure_ascii=False)
+    if isinstance(a, str):
+        s = a.strip()
+        if not s or s in ("null", "None"):
+            return "{}"
+        try:
+            v = json.loads(s)
+        except Exception:
+            return json.dumps({"input": a}, ensure_ascii=False)
+        if isinstance(v, dict):
+            return a
+        if isinstance(v, str):               # 双重编码："\"{...}\""
+            try:
+                v2 = json.loads(v)
+                if isinstance(v2, dict):
+                    return v
+            except Exception:
+                pass
+        return json.dumps({"input": v}, ensure_ascii=False)
+    if a is None:
+        return "{}"
+    return json.dumps({"input": a}, ensure_ascii=False)
+
+
 def _fix_tool_calls(m, i, msgs, notes):
     """assistant.tool_calls 的每个条目都必须有字符串 id 和 type=function。
 
@@ -1743,9 +1779,11 @@ def _fix_tool_calls(m, i, msgs, notes):
         if not isinstance(fn.get("name"), str) or not fn["name"].strip():
             dropped += 1
             continue
-        if not isinstance(fn.get("arguments"), str):
-            fn["arguments"] = (json.dumps(fn["arguments"], ensure_ascii=False)
-                               if isinstance(fn.get("arguments"), (dict, list)) else "{}")
+        _a0 = fn.get("arguments")
+        _a1 = _norm_tool_args(_a0)
+        if _a1 != _a0:
+            fn["arguments"] = _a1
+            notes.append(f"messages[{i}].tool_calls[{j}].arguments 修成 JSON 对象字符串")
         out = dict(tc)
         out["type"] = "function"
         out["function"] = fn
@@ -2369,7 +2407,7 @@ def _chat_valid(parsed):
                     return False
                 if not isinstance(fn.get("name"), str):
                     return False
-                if not isinstance(fn.get("arguments"), str):
+                if _norm_tool_args(fn.get("arguments")) != fn.get("arguments"):
                     return False
         c = m.get("content")
         if c is None:
@@ -2493,10 +2531,13 @@ def prepare_request_body(body, path):
 
     返回 (body, parsed, 改动说明, 兜底 body)。兜底 body 给 _proxy 在形状 400 时重试用。
     """
-    body, parsed = inject_usage(body)
+    had_so = (b"stream_options" in body) and _is_resp_path(path)
+    body, parsed = inject_usage(body, path)
     if not isinstance(parsed, dict):
         return body, parsed, [], None
     notes = []
+    if had_so:
+        notes.append("移除上游不支持的 stream_options（/v1/responses）")
     if b"\\u0000" in body:
         _strip_nul(parsed)
         notes.append("剔除文本里的 NUL(U+0000) 字符")
@@ -5201,12 +5242,16 @@ def _rebuild_bodies(parsed, path, use_safe=False):
 
 
 _UNSUP_RE = re.compile(r"unsupported parameters?(?:\(s\))?\s*:", re.I)
+_UNSUP_RESP_RE = re.compile(r"unsupported responses fields?\s*:\s*([A-Za-z0-9_.,\s`]+)", re.I)
 
 
 def unsupported_param_names(text):
     """从上游 400 里抠出 "Unsupported parameter(s): `a`, `b`" 的参数名。"""
     m = _UNSUP_RE.search(str(text or ""))
     if not m:
+        m2 = _UNSUP_RESP_RE.search(str(text or ""))
+        if m2:
+            return [x.strip(" `") for x in re.split(r"[,\s]+", m2.group(1)) if x.strip(" `")]
         return []
     chunk = text[m.end():m.end() + 300]
     chunk = re.split(r"\(request id|\[|\"", chunk)[0]
@@ -7530,7 +7575,7 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
             send_body, via_stream = body, False
             if kind and not agg_failed:
                 if stream_body is None:
-                    stream_body = to_stream_body(body)[0]
+                    stream_body = to_stream_body(body, path)[0]
                 if stream_body is not None:
                     send_body, via_stream = stream_body, True
             elif kind and agg_failed:
