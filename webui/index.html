@@ -179,6 +179,7 @@
     <button data-tab="stats">账号统计<span class="cnt" id="tabStatCnt"></span></button>
     <button data-tab="keys">已生成密钥<span class="cnt" id="tabKeyCnt"></span></button>
     <button data-tab="api" class="on">OpenAI 接口</button>
+    <button data-tab="usage">用量统计</button>
     <button data-tab="ai">AI 接入</button>
   </nav>
 
@@ -509,7 +510,34 @@
 
     <section class="card" style="margin-top:16px">
       <div class="flexhead">
-        <h2>请求记录 · token 用量 · 缓存命中</h2>
+        <h2>号池明细</h2>
+        <div class="actions" style="margin:0;align-items:center">
+          <select id="poolState" style="width:auto;padding:5px 9px;font-size:12.5px">
+            <option value="all">全部状态</option>
+            <option value="available">可用</option>
+            <option value="cooling">冷却中</option>
+            <option value="dead">已拉黑/禁用</option>
+            <option value="disabled">仅已禁用</option>
+            <option value="ip_blocked">仅出口被拒</option>
+          </select>
+          <select id="poolSort" style="width:auto;padding:5px 9px;font-size:12.5px">
+            <option value="default">默认顺序</option>
+            <option value="errors">按错误数降序</option>
+            <option value="requests">按请求数降序</option>
+            <option value="cooldown">按冷却剩余降序</option>
+          </select>
+          <input id="poolSearch" type="text" placeholder="搜索 key / 错误" style="width:180px;padding:5px 10px;font-size:12.5px" />
+        </div>
+      </div>
+      <div id="poolWrap" class="muted">加载中…</div>
+    </section>
+  </div>
+
+  <!-- ============================ 用量统计 ============================ -->
+  <div class="tabpage" id="page-usage" hidden>
+    <section class="card">
+      <div class="flexhead">
+        <h2>token 用量 · 请求记录 · 缓存命中</h2>
         <button id="refreshReq" class="ghost mini">刷新</button>
       </div>
       <div class="kpis" id="kpiReq"></div>
@@ -543,30 +571,6 @@
         <div class="hint" style="margin:0 0 8px">最近请求</div>
         <div id="reqWrap" class="muted">—</div>
       </div>
-    </section>
-
-    <section class="card" style="margin-top:16px">
-      <div class="flexhead">
-        <h2>号池明细</h2>
-        <div class="actions" style="margin:0;align-items:center">
-          <select id="poolState" style="width:auto;padding:5px 9px;font-size:12.5px">
-            <option value="all">全部状态</option>
-            <option value="available">可用</option>
-            <option value="cooling">冷却中</option>
-            <option value="dead">已拉黑/禁用</option>
-            <option value="disabled">仅已禁用</option>
-            <option value="ip_blocked">仅出口被拒</option>
-          </select>
-          <select id="poolSort" style="width:auto;padding:5px 9px;font-size:12.5px">
-            <option value="default">默认顺序</option>
-            <option value="errors">按错误数降序</option>
-            <option value="requests">按请求数降序</option>
-            <option value="cooldown">按冷却剩余降序</option>
-          </select>
-          <input id="poolSearch" type="text" placeholder="搜索 key / 错误" style="width:180px;padding:5px 10px;font-size:12.5px" />
-        </div>
-      </div>
-      <div id="poolWrap" class="muted">加载中…</div>
     </section>
   </div>
 
@@ -756,7 +760,7 @@ function kpi(k, v, s, cls) {
 }
 
 /* ------------------------------------------------------------ tabs */
-const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi,
+const TAB_LOADERS = { stats: () => { loadStats(); loadMail(); loadBatches(); }, keys: loadKeys, api: loadApi, usage: () => loadReqs(),
                       ai: loadAiDoc };
 function showTab(name) {
   if (name === "reg") name = "api";
@@ -1371,7 +1375,6 @@ async function loadApi(withReqs = true) {
     pool_sort: ($("#poolSort") && $("#poolSort").value) || "default",
     pool_q: ($("#poolSearch") && $("#poolSearch").value.trim()) || "",
   });
-  if (withReqs) loadReqs();
   API_LOADING = true;
   try {
     const r = await fetch("/api/openai?" + qs.toString());
@@ -2387,6 +2390,7 @@ $("#copyKey").addEventListener("click", () => copyText($("#resKey").textContent)
     if (t === "stats") loadStats();
     else if (t === "keys") loadKeys();
     else if (t === "api" && !API_LOADING) loadApi(true);
+    else if (t === "usage") loadReqs();
   }, 15000);
 })();
 </script>
