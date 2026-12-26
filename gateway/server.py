@@ -7949,10 +7949,13 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 2) 后续等待期间仍按 SSE_KEEPALIVE_INTERVAL 发 `: keepalive\n\n` 防反代超时断连。
                 resp = None
                 eh_on, eh_wait = _early_hb_delay() if stream_req else (False, 0.0)
-                # 「首字时间范围」优先：目标值比提前心跳更早到，就先按目标发。
-                # 这样上游连响应头都迟迟不给的场合，下游首包也落在范围内。
+                # 「首字时间范围」优先，不是「取更早的那个」：
+                # 两者都开时若让提前心跳先发（它通常是 0.5~2s），下游首包就被
+                # 拽到目标值前面，面板记的还是目标值 —— 又变成「面板骗人」。
+                # 所以只要首字范围开着，首个心跳时刻就由它决定（防反代断连
+                # 也不受影响：目标值上限也远小于 30~60s 的反代阈值）。
                 _tgt_hdr = _ttft_target(t0) if stream_req else None
-                if _tgt_hdr is not None and (not eh_on or _tgt_hdr < eh_wait):
+                if _tgt_hdr is not None:
                     eh_on, eh_wait = True, max(0.0, _tgt_hdr)
                 use_wait_thread = stream_req and (SSE_KEEPALIVE_INTERVAL > 0 or eh_on)
                 if use_wait_thread:
@@ -8609,7 +8612,9 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
         # 正文仍然在真实时刻到达，只是下游的「首包」被挪到了范围内。
         # 只要下游按「收到第一个字节/第一个 chunk」计时，这个口径就生效；
         # 若下游硬要求「第一个带内容的 chunk」，那它测到的仍是真实值。
-        _hb_tgt = _ttft_target(t_start)
+        # headers_sent=True 说明 _proxy 等响应头时已经发过心跳（下游已经收到
+        # 首包），这里不用再补一帧 —— 否则下游会多收一个空 chunk。
+        _hb_tgt = _ttft_target(t_start) if not headers_sent else None
         _hb_stop = threading.Event()        # 首帧到了/流结束 → 取消心跳
         _hb_lock = threading.Lock()         # 心跳线程与主循环都会写 wfile
 
