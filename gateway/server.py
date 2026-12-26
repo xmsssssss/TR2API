@@ -7954,9 +7954,13 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 # 拽到目标值前面，面板记的还是目标值 —— 又变成「面板骗人」。
                 # 所以只要首字范围开着，首个心跳时刻就由它决定（防反代断连
                 # 也不受影响：目标值上限也远小于 30~60s 的反代阈值）。
+                # 注意换算是「剩余秒数」：目标值是相对 t0 的绝对时刻，而
+                # `wait()` 从此刻开始计时。直接传目标值会多等掉「建立连接 /
+                # 读 body / 鉴权」那段（实测多 1s，下游首包也跟着晚 1s）。
                 _tgt_hdr = _ttft_target(t0) if stream_req else None
                 if _tgt_hdr is not None:
-                    eh_on, eh_wait = True, max(0.0, _tgt_hdr)
+                    eh_on = True
+                    eh_wait = max(0.0, _tgt_hdr - (time.time() - t0))
                 use_wait_thread = stream_req and (SSE_KEEPALIVE_INTERVAL > 0 or eh_on)
                 if use_wait_thread:
                     hb_stop = threading.Event()
@@ -7993,13 +7997,24 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                             if not first_hb_done:
                                 first_hb_done = True
                                 if _is_resp_path(path):
-                                    hb = b": keepalive\n\n"
+                                    # responses 路径不能发 `: keepalive` —— SSE 注释
+                                    # 会被解析器整行丢弃，下游一个事件都收不到，
+                                    # 首字照样是上游真实值（实测 SDK 5.49s 才拿到
+                                    # 第一个 response.created，等于没开这个功能）。
+                                    hb = (b'event: response.created\n'
+                                          b'data: {"type":"response.created","response":{'
+                                          b'"id":"resp_hb","object":"response","status":'
+                                          b'"in_progress","model":' +
+                                          json.dumps(model).encode("utf-8") +
+                                          b',"output":[]},"sequence_number":0}\n\n')
                                 else:
                                     hb = (b'data: {"id":"chatcmpl-hb","object":"chat.completion.chunk",'
                                           b'"created":' + str(int(time.time())).encode() +
                                           b',"model":' + json.dumps(model).encode("utf-8") +
-                                          b',"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n')
+                                          b',"choices":[{"index":0,"delta":{"role":"assistant",'
+                                          b'"content":"\xe2\x80\x8b"},"finish_reason":null}]}\n\n')
                                 _send_sse_frame(hb)
+                                log(f"[hb] {path} 首帧心跳已发 t+{time.time() - t0:.2f}s")
                             else:
                                 _send_sse_frame(b": keepalive\n\n")
                         except OSError:
@@ -8626,12 +8641,28 @@ code{{color:#7ee787;font:12px ui-monospace,Consolas,monospace}}
                 m = req.get("model") or ""
             try:
                 if chat_shape:
+                    # 关键：首帧必须带一个非空 content，否则等于白发。
+                    # delta 为空时（旧写法），openai SDK / 大多数面板都把这一帧
+                    # 当「还没开口」直接跳过，下游看到的首字仍是上游真实值 ——
+                    # 实测首个非空 content 8.5s，跟没开这个功能一样。
+                    # 这里塞一个零宽空格 U+200B：算正文（计时器会停），显示上
+                    # 看不见，正文继续按真实时刻到达。
                     payload = (b'data: {"id":"chatcmpl-hb","object":"chat.completion.chunk",'
                                b'"created":' + str(int(time.time())).encode() +
                                b',"model":' + json.dumps(m).encode("utf-8") +
-                               b',"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n')
+                               b',"choices":[{"index":0,"delta":{"role":"assistant",'
+                               b'"content":"\xe2\x80\x8b"},"finish_reason":null}]}\n\n')
                 else:
-                    payload = b": keepalive\n\n"
+                    # responses 路径发合法事件，不能发 `: keepalive` ——
+                    # SSE 注释会被解析器整行丢弃，下游什么都不会收到。
+                    # 形状对齐真上游：event: + data:，data 里带 type/sequence_number。
+                    payload = (b'event: response.created\n'
+                               b'data: {"type":"response.created","response":{"id":"resp_hb",'
+                               b'"object":"response","created_at":' +
+                               str(int(time.time())).encode() +
+                               b',"status":"in_progress","model":' +
+                               json.dumps(m).encode("utf-8") +
+                               b',"output":[]},"sequence_number":0}\n\n')
                 with _hb_lock:
                     if _hb_stop.is_set():
                         return
